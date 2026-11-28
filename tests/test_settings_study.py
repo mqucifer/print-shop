@@ -6,6 +6,10 @@ bolted through it and latched at its end. Every model is scripted, every slice a
 reply a fake that stiffens with walls and infill as the real ones do, and every ledger a
 temporary one: nothing reaches LiteLLM, Orca, the bench, the printer or the Mac's ledger. The
 real Orca's slices are `test_settings_study_slicer.py`'s.
+
+Each loop here reads what its scripted model asks (`strategy=None`), as these test the loop's
+own workings: the strategy the model proposes inside (mqucifer/print-shop#384) is
+`test_study_strategy.py`'s.
 """
 
 from __future__ import annotations
@@ -181,7 +185,7 @@ def test_the_defaults_are_read_first_and_two_of_its_own_before_it_recommends(
                         "lessons": [{"text": "a bar pulled across its layers needs 3 walls",
                                      "shown_by": ["defaults", "c1"]}]})],
     )
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.ended == "recommended" and result.recommended == "c2"
     assert [r.candidate.name for r in result.readings] == [DEFAULTS, "c1", "c2"]
     # The defaults were read before the model's first turn, and shown to it.
@@ -206,7 +210,7 @@ def test_a_candidate_that_fails_a_case_or_was_never_read_isnt_recommended(
                   [("recommend", {"candidate": "c9", "reason": "?"})],
                   [("recommend", {"candidate": "none", "reason": "?"})],
                   [("recommend", {"candidate": "c1", "reason": "the least time that passes"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     said = [c.result for c in result.calls if c.tool == "recommend"]
     assert said[0].startswith("refused: defaults doesn't pass every case: standing: its core "
                               "in the part")
@@ -220,7 +224,7 @@ def test_each_reading_says_where_the_worst_figure_is_which_way_and_the_trade_off
 ) -> None:
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     first, second = (c.result for c in result.calls if c.tool == "wait")
     assert first.startswith("c1: 3 walls, 25% infill\n  Orca: 35 min 30 s, 25.5 g "
                             "(+2.0 min, +2.0 g against the defaults)")
@@ -240,7 +244,7 @@ def test_the_same_candidate_is_read_once(part: StudyPart) -> None:
     part.slicing = fake_slicing(seen)
     model = Model([THREE_WALLS, WAIT], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     assert [c.name for c in seen] == [DEFAULTS, "c1", "c2"]
     again = [c.result for c in result.calls if c.tool == "read"][1]
     assert again.startswith("that's c1, read already")
@@ -261,7 +265,7 @@ def test_what_neither_side_reads_is_refused_with_its_bound(
 ) -> None:
     model = Model([("read", {"why": "w", **asked})], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.calls[0].result.startswith("refused:")
     assert refusal in result.calls[0].result
     assert result.recommended == "c1"
@@ -274,7 +278,7 @@ def test_arguments_not_of_the_tools_shape_are_refused_never_a_crash(part: StudyP
                   [("recommend", {"candidate": "c1", "reason": "r", "lessons": [7]})],
                   [("recommend", {"candidate": "c1", "reason": "r",
                                   "lessons": ["3 walls carry it across its layers"]})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     said = [c.result for c in result.calls if c.tool != "wait"]
     assert said[2] == "refused: region 1 is an object"
     assert said[3].startswith("refused: each lesson is")
@@ -284,7 +288,7 @@ def test_arguments_not_of_the_tools_shape_are_refused_never_a_crash(part: StudyP
 
 def test_past_its_limits_it_ends_with_the_table_and_no_recommendation(part: StudyPart) -> None:
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT])
-    result = run(StudyLoop(chat=model, max_calls=2), part)
+    result = run(StudyLoop(strategy=None, chat=model, max_calls=2), part)
     assert result.ended == "past its limit of 2 calls, with no recommendation"
     assert result.recommended is None and len(result.readings) == 3
     text = table(result, "bar", [c.name for c in CASES])
@@ -294,7 +298,7 @@ def test_past_its_limits_it_ends_with_the_table_and_no_recommendation(part: Stud
 def test_it_reads_no_more_than_its_most_candidates(part: StudyPart) -> None:
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT], [BOLT, WAIT],
                   [("recommend", {"candidate": "c2", "reason": "r"})])
-    result = run(StudyLoop(chat=model, max_candidates=2), part)
+    result = run(StudyLoop(strategy=None, chat=model, max_candidates=2), part)
     assert [c.result for c in result.calls if c.tool == "read"][2].startswith(
         "refused: 2 candidates of your own is the most")
     assert result.recommended == "c2"
@@ -304,7 +308,7 @@ def test_a_model_that_cant_be_reached_is_an_ending_with_what_was_read(part: Stud
     def broken(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         raise ConnectionError("no route")
 
-    result = run(StudyLoop(chat=broken), part)
+    result = run(StudyLoop(strategy=None, chat=broken), part)
     assert result.ended.startswith("the model couldn't be reached: ConnectionError")
     assert [r.candidate.name for r in result.readings] == [DEFAULTS]
 
@@ -377,7 +381,7 @@ def test_where_orca_cant_slice_the_defaults_nothing_is_studied(part: StudyPart) 
 
     part.slicing = refuses
     model = Model()
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.ended.startswith("the profile's own settings couldn't be sliced, so nothing "
                                    "was studied: Orca couldn't slice it: RuntimeError: Plate 1")
     assert not model.shown and result.model_calls == 0
@@ -536,7 +540,7 @@ def _studied(part: StudyPart) -> Any:
                   [("recommend", {"candidate": "c1", "reason": "it passes for the least time",
                                   "lessons": [{"text": "3 walls carry a bar across its layers",
                                                "shown_by": ["defaults", "c1"]}]})])
-    return run(StudyLoop(chat=model, model="scripted"), part)
+    return run(StudyLoop(strategy=None, chat=model, model="scripted"), part)
 
 
 def test_the_table_compares_each_with_the_defaults_and_says_what_it_rests_on(
@@ -609,7 +613,7 @@ def test_past_studies_gives_the_kept_lessons_and_what_earlier_studies_recommende
     part.earlier = ("rail (rail.stl), study s: recommended 4 walls",)
     model = Model([("past_studies", {})], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     said = result.calls[0].result
     assert "Kept lessons for parts with these keys (long_and_narrow, joint:bolted):" in said
     assert "- lesson 4: 3 walls carry a bar across its layers" in said
@@ -644,7 +648,7 @@ def test_a_region_orca_didnt_build_as_asked_fails_as_not_as_sliced_and_isnt_read
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT], [BOLT, WAIT],
                   [("recommend", {"candidate": "c3", "reason": "the ring holds the bolt"})],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     ring = result.readings[3]
     assert not ring.passes and not ring.cases
     assert ring.error.startswith("not as sliced: Orca didn't build what its regions ask, and "
@@ -737,7 +741,7 @@ def test_the_recommendation_says_what_no_test_checks_and_the_star_marks_only_tha
     model = Model([THREE_WALLS, WAIT], [("read", {"why": "low", "settings": {"walls": 4,
                                                                         "infill": 18}}), WAIT],
                   [("recommend", {"candidate": "c2", "reason": "the least plastic"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     text = table(result, "bar", [c.name for c in CASES])
     para = text.split("**Recommended: c2**", 1)[1].split("## ", 1)[0]
     assert ("some are checked by no test at all, below the densities they reach: the part: "
@@ -748,7 +752,7 @@ def test_the_recommendation_says_what_no_test_checks_and_the_star_marks_only_tha
     assert "*" in rows["| c2"]
     other = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    text = table(run(StudyLoop(chat=other), part), "bar", [c.name for c in CASES])
+    text = table(run(StudyLoop(strategy=None, chat=other), part), "bar", [c.name for c in CASES])
     assert "every core's density is within what the tests of its pattern reach" in text
 
 

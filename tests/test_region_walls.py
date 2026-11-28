@@ -6,6 +6,9 @@ walls come in from every side of its section in the part: it holds one wall for 
 spacings of its depth. On the first real study, 6 walls asked in a face mesh 1 mm deep were
 built as 1. The bar of `tests/test_slice_regions.py`, with rings and face meshes of known depth,
 is read before slicing; the tests that slice with Orca are marked `slicer`, and skip without it.
+
+Each loop here reads what its scripted model asks (`strategy=None`), as these test the regions:
+the strategy the model proposes inside (mqucifer/print-shop#384) is `test_study_strategy.py`'s.
 """
 
 from __future__ import annotations
@@ -156,7 +159,7 @@ def test_a_refused_region_isnt_sliced_and_its_reason_reaches_the_model(part: Stu
         {"joints": ["bar+post-bolt-1"], "margin": 2, "walls": 2}]})
     model = Model([six], [two, WAIT], [THREE_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     reads = [c.result for c in result.calls if c.tool == "read"]
     assert reads[0].startswith("refused: region bar+post-bolt-1 asks 6 walls")
     assert [c.name for c in seen] == ["defaults", "c1", "c2"], "no slice spent on it"
@@ -171,7 +174,8 @@ def test_the_read_tool_and_the_part_say_what_a_depth_holds(part: StudyPart) -> N
 
     described = next(t for t in TOOLS if t["function"]["name"] == "read")["function"]
     assert "one wall for each two bead spacings of its depth" in described["description"]
-    said = _user(part, StudyLoop(chat=Model()), Reading(Candidate("defaults", Settings())))
+    said = _user(part, StudyLoop(strategy=None, chat=Model()),
+                 Reading(Candidate("defaults", Settings())))
     assert "A bead's spacing is 0.41 mm: a region holds one wall of its own for each two of " \
            "them across its depth in the part." in said
 
@@ -197,7 +201,7 @@ def test_each_candidates_orca_project_is_linked_from_its_row_and_the_recommendat
     model = Model([THREE_WALLS, WAIT], [("recommend", {"candidate": "c1", "reason": "r"})],
                   [("read", {"why": "w", "settings": {"walls": 4}}), WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     text = table(result, "bar", [c.name for c in CASES], where=out)
     assert "| Passes | Orca project |" in text
     assert "| [part.3mf](<candidates/defaults/part.3mf>) |" in text
@@ -220,7 +224,7 @@ def test_without_its_folder_the_link_is_the_projects_whole_path(
     model = Model([THREE_WALLS, WAIT], [("recommend", {"candidate": "none", "reason": "r"})],
                   [("read", {"why": "w", "settings": {"walls": 4}}), WAIT],
                   [("recommend", {"candidate": "none", "reason": "r"})])
-    text = table(run(StudyLoop(chat=model), part), "bar", [c.name for c in CASES])
+    text = table(run(StudyLoop(strategy=None, chat=model), part), "bar", [c.name for c in CASES])
     assert f"[part.3mf](<{(part.workdir / 'defaults' / 'part.3mf').as_posix()}>)" in text
 
 

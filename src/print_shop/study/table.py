@@ -52,6 +52,8 @@ def _cell_case(r: Reading, name: str) -> str:
         return "reading"
     if r.ruled_out and not r.cases:
         return "ruled out"
+    if r.skipped:
+        return "skipped"
     if r.error:
         if r.error.startswith("not read"):
             return "not read"
@@ -100,10 +102,13 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
     own = rows[1:]
     reading = sum(1 for r in own if _reading(r))
     cut = sum(1 for r in own if not _reading(r) and r.error.startswith("not read"))
+    skipped = sum(1 for r in own if r.skipped)
     more = ", ".join(said for said in (f"{reading} still reading" if reading else "",
-                                       f"{cut} not read as it ended" if cut else "") if said)
+                                       f"{cut} not read as it ended" if cut else "",
+                                       f"{skipped} sliced and skipped by the strategy"
+                                       if skipped else "") if said)
     out = [f"# Settings study: {part}", "",
-           f"{len(own) - reading - cut} candidates of the model's own read"
+           f"{len(own) - reading - cut - skipped} candidates of the model's own read"
            + (f" ({more})" if more else "") + " beside the profile's defaults, "
            + (f"under {len(cases)} load case{'s' if len(cases) != 1 else ''}, " if cases
               else "with no load cases, for time, grams and finish only, ")
@@ -127,7 +132,8 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
            "|" + "---|" * (len(cases) + 6)]
     for r in rows:
         passes = ("reading" if _reading(r) else "not read" if r.error.startswith("not read")
-                  else "ruled out" if r.ruled_out else "yes" if r.passes else "no")
+                  else "ruled out" if r.ruled_out else "skipped" if r.skipped
+                  else "yes" if r.passes else "no")
         cells = [r.candidate.name, _escape(r.candidate.said()), _cell_time(r, base),
                  _cell_grams(r, base), *(_cell_case(r, c) for c in cases), passes,
                  _project(r, where)]
@@ -155,7 +161,7 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
     # Those that fail: never one still reading, nor one the study's end cut off, nor one the
     # Sponsor's limits ruled out, which are said apart.
     failing = [r for r in rows if not r.passes and not _reading(r) and not r.ruled_out
-               and not r.error.startswith("not read")]
+               and not r.skipped and not r.error.startswith("not read")]
     ruled = [f"{r.candidate.name}: {r.ruled_out}" for r in rows if r.ruled_out]
     ruled += [f"asked, never sliced: {said}" for said in result.ruled_out]
     unread = [r.candidate.name for r in rows if not _reading(r) and r.error.startswith("not read")]
@@ -167,6 +173,7 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
     if ruled:
         out += ["", "## Ruled out by the Sponsor's limits", ""]
         out += [f"- {_escape(line)}" for line in ruled]
+    out += _strategy(result)
     out += ["", "## Each candidate's figures", ""]
     for r in rows:
         why = f" ({r.candidate.why})" if r.candidate.why else ""
@@ -202,6 +209,45 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
         out += [f"- {lesson['text']} (shown by {', '.join(lesson['shown_by']) or 'the study'})"
                 for lesson in result.lessons]
     return "\n".join(out) + "\n"
+
+
+def _strategy(result: StudyResult) -> list[str]:
+    """The strategy the model proposed inside, as stated, and what came of it
+    (`study.strategy`): what gave first and where, why each candidate was chosen, each it gave
+    no strength read and why, its best pass, and what it didn't try."""
+    if not result.strategy:
+        return []
+    out = ["", "## The strategy", "",
+           f"The model proposed inside a stated strategy: {result.strategy}. It made "
+           f"{result.strength_reads} strength reads. Each candidate was sliced first; one heavier "
+           "and slower than a pass, saving too little, or settled by the reads before it, had no "
+           "strength read; and each made stronger only what gave first."]
+    if result.gives_first:
+        out += ["", "What gave first, and where:", ""]
+        out += [f"- {_escape(str(g['said']))}" for g in result.gives_first]
+    chosen = [r for r in result.readings[1:] if r.candidate.aim]
+    if chosen:
+        out += ["", "Why each candidate was chosen:", ""]
+        out += [f"- {r.candidate.name}: {_escape(r.candidate.aim)}"
+                + (f"; the model's reason: {_escape(r.candidate.why)}" if r.candidate.why else "")
+                for r in chosen]
+    skipped = [r for r in result.readings if r.skipped]
+    if skipped:
+        out += ["", "Sliced, and given no strength read:", ""]
+        out += [f"- {r.candidate.name}: {_escape(r.skipped)}" for r in skipped]
+    reused = [f"{r.candidate.name} under {c.case}: {c.reused}" for r in result.readings
+              for c in r.cases if c.reused]
+    if reused:
+        out += ["", "Read before, on the same file and settings, so not read again:", ""]
+        out += [f"- {_escape(line)}" for line in reused]
+    best = result.best
+    out += ["", f"Its best pass, the lightest that passes: {best.candidate.name}, "
+            f"{_cell_grams(best, result.defaults)} and {_cell_time(best, result.defaults)}."
+            if best is not None else "Nothing it read passes."]
+    if result.untried:
+        out += ["", "What it didn't try:", ""]
+        out += [f"- {_escape(line)}" for line in result.untried]
+    return out
 
 
 def _rests_on(chosen: Reading) -> str:
@@ -249,6 +295,9 @@ def as_plain(result: StudyResult, part: str) -> dict[str, Any]:
         "recommended": result.recommended, "reason": result.reason,
         "budget": result.budget, "most_at_once": result.most_at_once,
         "limits": result.limits, "ruled_out": result.ruled_out,
+        "strategy": result.strategy, "gives_first": result.gives_first,
+        "strength_reads": result.strength_reads, "untried": result.untried,
+        "best": result.best.candidate.name if result.best is not None else None,
         "lessons": result.lessons,
         "readings": [r.plain() for r in result.readings],
         "front": [r.candidate.name for r in front(result.readings)],

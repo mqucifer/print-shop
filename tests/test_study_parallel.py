@@ -4,6 +4,10 @@ bench job any host with the same image could run (mqucifer/print-shop#364).
 Every slice and every `load` here is made up (`tests/test_settings_study.py`'s fakes), slowed
 by made-up waits so they overlap; Docker is never asked. The same study, read one at a time and
 many at once, gives the same table.
+
+Each loop here reads what its scripted model asks (`strategy=None`), as these test the loop's
+own workings: the strategy the model proposes inside (mqucifer/print-shop#384) is
+`test_study_strategy.py`'s.
 """
 
 from __future__ import annotations
@@ -285,7 +289,7 @@ def test_the_same_study_read_serially_and_in_parallel_gives_the_same_table(
         part.slicing, part.loading, count = _slow([], seed=k)
         part.slots = slots
         part.workdir = part.workdir.with_name(f"study-{k}")
-        result = run(StudyLoop(chat=_script()), part)
+        result = run(StudyLoop(strategy=None, chat=_script()), part)
         assert result.recommended == "c1"
         tables.append(table(result, "bar", [c.name for c in CASES]))
         most.append(count["most"])
@@ -311,7 +315,7 @@ def test_reads_take_no_more_memory_than_the_budget_holds(part: StudyPart) -> Non
 
     part.loading = heavy
     part.slots = Slots(Budget(memory_mb=7 * 1024, cpus=8))
-    run(StudyLoop(chat=_script()), part)
+    run(StudyLoop(strategy=None, chat=_script()), part)
     assert held["most"] == 2, "7 GiB holds two loads of 3g at once"
 
 
@@ -337,7 +341,7 @@ def test_the_model_goes_on_while_its_candidates_are_read(part: StudyPart) -> Non
                   [("recommend", {"candidate": "c1", "reason": "r"})], let_go,
                   [("recommend", {"candidate": "c1", "reason": "r"})])
     tables: list[str] = []
-    result = run(StudyLoop(chat=model), part,
+    result = run(StudyLoop(strategy=None, chat=model), part,
                  progress=lambda so_far: tables.append(table(so_far, "bar", ["standing",
                                                                              "lifted"])))
     said = [(c.tool, c.result) for c in result.calls]
@@ -382,7 +386,7 @@ def test_a_study_that_ends_doesnt_begin_what_it_queued(part: StudyPart) -> None:
 
     part.slicing = slow
     model = Model([THREE_WALLS], [FOUR_WALLS])
-    result = run(StudyLoop(chat=model, max_calls=2), part)
+    result = run(StudyLoop(strategy=None, chat=model, max_calls=2), part)
     assert result.ended == "past its limit of 2 calls, with no recommendation"
     c1, c2 = result.readings[1:]
     assert c1.sliced is not None, "what was running was waited for"
@@ -495,7 +499,7 @@ def test_an_interrupt_stops_what_its_reading_and_writes_the_table_so_far(
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, BOLT], interrupt)
     written: list[str] = []
     with pytest.raises(KeyboardInterrupt):
-        run(StudyLoop(chat=model), part,
+        run(StudyLoop(strategy=None, chat=model), part,
             progress=lambda so_far: written.append(table(so_far, "bar", ["standing", "lifted"])))
     assert stopped == ["slicing"] and release.is_set()
     last = written[-1]
@@ -528,7 +532,7 @@ def test_recommend_hands_over_readings_the_model_never_saw(part: StudyPart) -> N
 
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS], later,
                   [("recommend", {"candidate": "c2", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     refused = [c.result for c in result.calls if c.tool == "recommend"][0]
     assert refused.startswith("refused: these landed and you haven't read them yet")
     assert "c2: 4 walls, 30% infill" in refused
@@ -543,7 +547,7 @@ def test_mid_study_the_table_reads_queued_ones_as_reading_never_as_failing(
 
     model = Model([THREE_WALLS, WAIT], [("recommend", {"candidate": "c1", "reason": "r"})],
                   [FOUR_WALLS, WAIT], [("recommend", {"candidate": "c1", "reason": "r"})])
-    done = run(StudyLoop(chat=model), part)
+    done = run(StudyLoop(strategy=None, chat=model), part)
     so_far = StudyResult("reading", [*done.readings[:2], Reading(done.readings[2].candidate)],
                          [], 0, 0.0, "m")
     text = table(so_far, "bar", ["standing", "lifted"])
@@ -566,7 +570,7 @@ def test_a_candidate_the_end_cut_off_reads_as_not_read_not_as_failing(
 
     part.loading = slow
     model = Model([THREE_WALLS], [FOUR_WALLS])
-    result = run(StudyLoop(chat=model, max_calls=2), part)
+    result = run(StudyLoop(strategy=None, chat=model, max_calls=2), part)
     text = table(result, "bar", ["standing", "lifted"])
     cut = [r for r in result.readings[1:] if r.error.startswith("not read")]
     assert cut and all(not r.cases for r in cut)
