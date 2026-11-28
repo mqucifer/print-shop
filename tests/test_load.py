@@ -1666,9 +1666,9 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     # Both well under it, though within the margin, the meshes apart: not in doubt.
     assert load.refined(_read_with({"stretch_pct": 1.23}), _read_with({"stretch_pct": 0.94}),
                         20.0) == []  # fmt: skip
-    # Both over it past `REFINE_SURE`: a FAIL either way.
+    # Both over it, its elements' size not known: in doubt, refined.
     high = _read_with({"across_layers_pct": 1.5})
-    assert load.refined(high, high, 20.0) == []
+    assert load.refined(high, high, 20.0)
     # A coarse cell over its limit by 15% to 30% on both meshes, as a real leg's first read:
     # refined, not a FAIL, as such a cell over-reads.
     for share in (1.15, 1.3):
@@ -1679,9 +1679,15 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     # wouldn't move them, so it fails beyond doubt.
     sized = {"across_layers_pct": 1.3 * 0.481, "across_cell_mesh_mm": near}
     assert load.refined(_read_with(sized), _read_with(sized), 20.0) == []
-    # Over by more than `REFINE_SURE` on both meshes, as the tall bar's core at three times:
-    # a FAIL whatever this core reads elsewhere, coarse cells or not.
-    sure = _read_with({"across_layers_pct": 3.2 * 0.481, "stretch_pct": 1.45})
+    # Over by 3.2 times on both meshes, in coarse elements: refined, not a FAIL, as a coarse
+    # read over-reads a core by that much (the planted 4-60 beam's 1.285% read 0.399% refined;
+    # the Sponsor's decision, an unresolved reading in doubt whatever its share). Resolved,
+    # over by more than `REFINE_DOUBT`: a FAIL beyond doubt.
+    coarse_over = _read_with({"across_layers_pct": 3.2 * 0.481, "stretch_pct": 1.45,
+                              "across_cell_mesh_mm": 20.0, "stretch_cell_mesh_mm": 20.0})
+    assert load.refined(coarse_over, coarse_over, 20.0)
+    sure = _read_with({"across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
+                       "across_cell_mesh_mm": near, "stretch_cell_mesh_mm": near})
     assert load.refined(sure, sure, 20.0) == []
     # And a skin's: no cell of its own to refine, so only past `REFINE_SURE`.
     skin = {"across_layers_pct": 1.6, "across_limit_pct": 1.0}

@@ -3599,9 +3599,9 @@ REFINE_DOUBT = 0.10
 #: The coarser mesh refined at this many times the finer's size, so the second check reads
 #: the mesh there and not gmsh's spread at one size (`coarser_refine`).
 REFINE_COARSER = 1.5
-#: Over its limit by more than this many times it on both meshes, a read fails beyond doubt,
-#: past what a coarse cell over-reads (`_fails_beyond_doubt`): a real leg's core read 1.4 times
-#: its refined figure in a coarse cell of a few elements.
+#: Over its limit by more than this many times it on both meshes, a skin's read fails beyond
+#: doubt (`_fails_beyond_doubt`), until it has a scale of its own (mqucifer/print-shop#378); a
+#: core's never does in coarse elements, as they over-read it by up to 3.2 times.
 REFINE_SURE = 1.5
 REFINE_MARGIN = 0.25
 REFINE_OVER = 1.5
@@ -4191,12 +4191,14 @@ def coarser_refine(places: list[Refine]) -> list[Refine]:
 
 def _fails_beyond_doubt(fine: dict[str, Any], coarse: dict[str, Any]) -> bool:
     """Whether a read fails beyond doubt already, so no finer mesh would turn it (`refined`):
-    a part's skin or core over its limit on both meshes, across its layers or its stretch, by
-    more than `REFINE_SURE` times it; or a core's, its worst cells on both meshes already in
-    elements no coarser than `REFINE_OVER` times its aim, over by more than `REFINE_DOUBT`. A
-    coarse cell of a few elements reads a core over what it reads refined, as a real leg's read
-    well past its limit and under it once refined: a FAIL there, nearer than that, would have
-    a study pile on walls and infill for nothing."""
+    a core's worst reading, across its layers or its stretch, over its limit by more than
+    `REFINE_DOUBT` on both meshes, in elements no coarser than `REFINE_OVER` times its aim, so
+    resolved; or a skin's over it by more than `REFINE_SURE` times, as the skin has no scale of
+    its own to be resolved at yet (mqucifer/print-shop#378). A core read in coarser elements is
+    never beyond doubt, however far over, as the Sponsor's decision on mqucifer/print-shop#363
+    has it, an unresolved reading in doubt whatever its share: coarse reads went both ways on
+    the planted beams, the 4-60 beam's 3.2 times over its refined read (1.285% to 0.399%), the
+    2-20's 3.1 times under it (0.052% to 0.162%)."""
     pairs = (("across", "across_layers_pct", "across_limit_pct"),
              ("stretch", "stretch_pct", "stretch_limit_pct"))
     for name, part in fine.get("parts", {}).items():
@@ -4210,9 +4212,11 @@ def _fails_beyond_doubt(fine: dict[str, Any], coarse: dict[str, Any]) -> bool:
                 if not most or mine.get(value) is None or other.get(value) is None:
                     continue
                 share = min(float(mine[value]), float(other[value])) / float(most)
-                if share > REFINE_SURE:
-                    return True
-                if not core or share <= 1 + REFINE_DOUBT:
+                if not core:
+                    if share > REFINE_SURE:
+                        return True
+                    continue
+                if share <= 1 + REFINE_DOUBT:
                     continue
                 cell = float(mine.get("cell_mm") or 0)
                 aim = REFINE_OVER * max(REFINE_SIZE_CELLS * cell, HELD_FINEST)
