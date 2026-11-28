@@ -1111,12 +1111,15 @@ class _Model:
         with the advice to give a finer --mesh; or, where each one lies in a glass band's
         leading (`_leading`), as on a traced frame's tiny arcs, the whole unread, so each part
         that names its band is read next with it left out, a lower bound, as where the whole
-        meets the memory or the time or the mesh doesn't part it (mqucifer/print-shop#382). The
-        band's own read, with every band left out already, is never left to it again."""
+        meets the memory or the time or the mesh doesn't part it (mqucifer/print-shop#382). Only
+        in `load`'s own read (`_by_load`), which reads that bound: `optimise` solves through
+        this model and never does, so there it's no answer, as it was. The band's own read, with
+        every band left out already, is never left to it again."""
         mesh = f"an element of the mesh, at most {self.size:g} mm,"
         numbers = list(dict.fromkeys(int(n) for n in INVERTED.findall(said)))
         found = ""
-        if numbers and not _bands and any(p.band is not None for p in self.assembly.parts):
+        banded = any(p.band is not None for p in self.assembly.parts)
+        if numbers and _by_load["now"] and not _bands and banded:
             try:
                 with step(
                     f"finding whether the {len(numbers)} element(s) CalculiX found turned inside "
@@ -1149,11 +1152,13 @@ class _Model:
 
     def _leading(self, numbers: list[int]) -> tuple[list[str], int]:
         """Which of the elements CalculiX found turned inside out lie in a glass band's leading
-        (mqucifer/print-shop#382): an element does where each of its nearest faces, those
-        within its longest side of its middle, or the one nearest it within the mesh's size
-        where none is, is a face of a part that names its band and lies within that band's
-        region, where the assembly puts it (`in_band`). The names of the parts whose leading
-        holds any, and how many lie elsewhere: one with no face near it is elsewhere."""
+        (mqucifer/print-shop#382): an element does where it's in a part that names its band,
+        and each of its nearest faces, those within its longest side of its middle, or the one
+        nearest it where none is, no further than the mesh's size, is a face of that part and
+        lies within that band's region, where the assembly puts it (`in_band`). A face two parts
+        share is the banded one's too, but an element of the other part beside it is that
+        part's. The names of the parts whose leading holds any, and how many lie elsewhere: one
+        with no face within the mesh's size of it is elsewhere."""
         import FreeCAD as App
         import Part
 
@@ -1184,14 +1189,23 @@ class _Model:
             )[0]
             point = Part.Vertex(App.Vector(*middle))
             near = sorted((float(faces[i].distToShape(point)[0]), int(i)) for i in close)
-            mine = [i for d, i in near if d <= longest] or [i for _, i in near[:1]]
+            mine = [i for d, i in near if d <= longest] or [
+                i for d, i in near[:1] if d <= self.size
+            ]
             for i in mine:
                 if i not in banded:
                     banded[i] = {
                         k for k in owners[i] if k in regions and in_band(faces[i], regions[k])
                     }
-            if mine and all(banded[i] for i in mine):
-                held.update(*(banded[i] for i in mine))
+            # The banded parts it's in whose band holds each of its nearest faces.
+            inside = App.Vector(*middle)
+            theirs = {
+                k
+                for k in set.intersection(*(banded[i] for i in mine))
+                if self.solids[k].isInside(inside, 1e-6, True)
+            } if mine else set()  # fmt: skip
+            if theirs:
+                held.update(theirs)
             else:
                 elsewhere += 1
         close_faces._let_go(*faces)
@@ -3200,8 +3214,10 @@ def run(args: Any, report: Report) -> None:
     # A killed command's mesh and solve files, left on disk, go (mqucifer/print-shop#376).
     cae.clear_stale()
     try:
+        _by_load["now"] = True
         _read(args, report)
     finally:
+        _by_load["now"] = False
         cae.clear_own()
         _clock["now"] = None
         _joined.clear()
@@ -3919,6 +3935,10 @@ def _give_back() -> None:
     give_back()
 
 
+#: Whether `load`'s own read is running (`run`), which reads a glass band's lower bound where the
+#: whole is unread: `optimise`, which solves through the same model, never does
+#: (mqucifer/print-shop#382).
+_by_load: dict[str, bool] = {"now": False}
 #: Two passes' clock (mqucifer/print-shop#301); or the one pass's, where it could go on to two
 #: passes (`_OnePass`, mqucifer/print-shop#331); or None, where nothing stops early.
 _clock: dict[str, Any] = {"now": None}

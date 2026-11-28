@@ -1662,12 +1662,15 @@ WHERE = ": 2 element(s), the first in frame"
 ADVICE = ". One with a curved side on a small hole or a tight round can be: give a finer --mesh"
 
 
-def test_elements_turned_inside_out_in_a_glass_band_s_leading_leave_the_whole_unread() -> None:
+def test_elements_turned_inside_out_in_a_glass_band_s_leading_leave_the_whole_unread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """mqucifer/print-shop#382: where each element CalculiX finds turned inside out is in a
     glass band's leading, the whole is unread, not for memory, so the band's lower bound is read
     next, and its why says where they are. No advice to mesh finer goes with it."""
     from print_shop.bench import load
 
+    monkeypatch.setitem(load._by_load, "now", True)
     model = _inverted_model(True, (["frame"], 0))
     found = load._Model._inverted_read(model, INVERTED_SAID, WHERE)
     assert isinstance(found, load._Unread) and not found.memory
@@ -1701,13 +1704,15 @@ def test_elements_turned_inside_out_in_a_glass_band_s_leading_leave_the_whole_un
     ],
 )  # fmt: skip
 def test_an_element_turned_inside_out_outside_any_band_s_leading_is_no_answer(
-    banded: bool, leading: tuple[list[str], int] | Exception, said: str
+    banded: bool, leading: tuple[list[str], int] | Exception, said: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """mqucifer/print-shop#382: an element turned inside out away from any glass band's leading
     (a bolt's bore, a tight round elsewhere) stays `NO ANSWER`, with its advice to give a finer
     `--mesh`, as before; and where the assembly names no band, its words are as they were."""
     from print_shop.bench import load
 
+    monkeypatch.setitem(load._by_load, "now", True)
     found = load._Model._inverted_read(_inverted_model(banded, leading), INVERTED_SAID, WHERE)
     assert type(found) is NoAnswer
     assert str(found) == (
@@ -1724,6 +1729,45 @@ def test_the_band_s_own_read_never_leaves_an_element_turned_inside_out_to_the_ba
     can't be left to itself."""
     from print_shop.bench import load
 
+    monkeypatch.setitem(load._by_load, "now", True)
     monkeypatch.setitem(load._bands, "frame", object())
     found = load._Model._inverted_read(_inverted_model(True, (["frame"], 0)), INVERTED_SAID, WHERE)
     assert type(found) is NoAnswer and str(found).endswith(WHERE + ADVICE)
+
+
+def test_an_element_turned_inside_out_outside_load_s_own_read_is_never_left_to_a_band(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The operator's review of mqucifer/print-shop#382: `optimise` solves through `load`'s
+    model and places its part with `load._placed`, which empties `_bands`, but never reads a
+    band's bound. So outside `load`'s own read an element turned inside out in a band's leading
+    is no answer, with the advice to give a finer --mesh, as it was, never the whole unread for
+    a band's read that doesn't follow. `load.run` says it's reading while it reads, and after."""
+    from print_shop.bench import load
+
+    looked: list[str] = []
+    model = _inverted_model(True, (["frame"], 0))
+
+    def leading(numbers: list[int]) -> tuple[list[str], int]:
+        looked.append("looked")
+        return ["frame"], 0
+
+    model._leading = leading
+    found = load._Model._inverted_read(model, INVERTED_SAID, WHERE)
+    assert type(found) is NoAnswer and str(found).endswith(WHERE + ADVICE)
+    assert looked == [], "nothing is looked for that nothing follows"
+    during: list[bool] = []
+
+    def reading(args: Any, report: Any) -> None:
+        during.append(load._by_load["now"])
+
+    from print_shop.bench import cae, progress
+
+    monkeypatch.setattr(load, "_read", reading)
+    monkeypatch.setattr(progress, "watch", lambda: None)
+    monkeypatch.setattr(progress, "stop", lambda: None)
+    monkeypatch.setattr(cae, "clear_stale", lambda: None)
+    monkeypatch.setattr(cae, "clear_own", lambda: None)
+    nothing: Any = None
+    load.run(nothing, nothing)
+    assert during == [True] and load._by_load["now"] is False
