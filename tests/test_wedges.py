@@ -5,7 +5,7 @@ them, each face's skin's depth, the mitre where two faces meet, and which triang
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import pytest
@@ -353,7 +353,8 @@ def test_a_layer_standing_for_others_is_checked_against_their_own_rings() -> Non
     assert classify.exact_checked(moving, read, shares).fails() is not None  # type: ignore[arg-type]
 
 
-def _slab(low: float, high: float, boxes: list[tuple[float, float, float, float]]) -> np.ndarray:
+def _slab(low: float, high: float,
+          boxes: Sequence[tuple[float, float, float, float]]) -> np.ndarray:
     """Wedges standing straight from `low` to `high`, two to each `(x0, y0, x1, y1)` box."""
     found = []
     for x0, y0, x1, y1 in boxes:
