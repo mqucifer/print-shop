@@ -2622,6 +2622,131 @@ def test_parts_reads_a_glass_band_s_lower_bound_where_two_passes_meet_the_time(
     assert forced["ran"]["limit_s"] == host.TWO_PASSES
 
 
+#: Where an element is turned inside out on the plain frame (`load_forced.py`'s `inverted-at`,
+#: mqucifer/print-shop#382): on its panel's top face, half way across, the panel its band; and in
+#: the block, 7 mm in from its held end and 8 mm up from its foot, away from every bolt.
+IN_LEADING = f"{PLATE_W / 2:g},{0.625 * PLATE_W / 2:g},4.5"
+IN_BLOCK = f"{PLATE_W + 28:g},8,-12"
+
+
+@pytest.mark.assembly
+@pytest.mark.bands
+def test_an_element_turned_inside_out_in_a_glass_band_s_leading_reads_the_band_s_bound(
+    cae: Any, plain_frame: Path
+) -> None:
+    """mqucifer/print-shop#382: on a design run's table, read whole on a host with room enough,
+    gmsh's curved mesh was refused, and CalculiX found an element of the straight one turned
+    inside out among a glass frame's leading's tiny arcs. That was `NO ANSWER`, with no band's
+    bound tried. Now an element turned inside out in a band's leading, its nearest faces the
+    frame's and within its band, leaves the whole unread, as memory and time do: the frame is
+    read with its band left out, a lower bound, saying why. The band's own read, each band
+    left out, solves as it is."""
+    args = ["load", f"{plain_frame.name}/joined.json", *_case("weight", PLATE_AT)]
+    forced = _forced(cae, "load_forced.py", [f"inverted-at:{IN_LEADING}", *args])
+    assert forced["verdict"] == "OK", forced["text"]
+    lower = forced["numbers"]["lower_bound"]
+    assert lower["parts"] == ["frame"]
+    assert lower["why"].startswith(
+        "CalculiX solved nothing: an element of the mesh, at most "
+    ), lower["why"]
+    assert (
+        " mm, is turned inside out, and each one it found is in a glass band's leading, frame's, "
+        "the faces nearest it within the band: 1 element(s), the first in frame, round "
+    ) in lower["why"], lower["why"]
+    assert forced["why"].startswith(
+        "read as a lower bound, frame with its glass band left out, the band unread: "
+    ), forced["why"]
+    assert "read as a lower bound: frame read with its glass band left out" in forced["text"]
+    assert "two_passes" not in forced["numbers"], "an element inside out isn't memory or time"
+
+
+@pytest.mark.assembly
+@pytest.mark.bands
+def test_an_element_turned_inside_out_away_from_any_band_is_still_no_answer(
+    cae: Any, plain_frame: Path
+) -> None:
+    """mqucifer/print-shop#382: the same banded frame, its element turned inside out in the
+    block, which names no band, as at a bolt's bore or a tight round elsewhere. It stays `NO
+    ANSWER`, with its advice to give a finer --mesh, and no band's bound is read for it."""
+    args = ["load", f"{plain_frame.name}/joined.json", *_case("weight", PLATE_AT)]
+    forced = _forced(cae, "load_forced.py", [f"inverted-at:{IN_BLOCK}", *args])
+    assert forced["verdict"] == "NO ANSWER", forced["text"]
+    why = forced["why"]
+    assert why.startswith("CalculiX solved nothing: an element of the mesh, at most "), why
+    assert ": 1 element(s), the first in block, round " in why, why
+    assert (
+        "; 1 of the 1 in no glass band's leading, so no band is left out for them. One with a "
+        "curved side on a small hole or a tight round can be: give a finer --mesh"
+    ) in why, why
+    assert "lower_bound" not in forced.get("numbers", {})
+    assert "read as a lower bound" not in forced["text"]
+
+
+@pytest.mark.assembly
+@pytest.mark.bands
+def test_elements_turned_inside_out_in_and_out_of_a_band_s_leading_stay_no_answer(
+    cae: Any, plain_frame: Path
+) -> None:
+    """The operator's review of mqucifer/print-shop#382: the same banded frame, two elements
+    turned inside out, one on the panel, in its band's leading, and one in the block. The one
+    in the block isn't the band's, so it stays `NO ANSWER` with its advice, saying how many of
+    the two are in no band's leading, and no band's bound is read for either."""
+    args = ["load", f"{plain_frame.name}/joined.json", *_case("weight", PLATE_AT)]
+    forced = _forced(cae, "load_forced.py", [f"inverted-at:{IN_LEADING};{IN_BLOCK}", *args])
+    assert forced["verdict"] == "NO ANSWER", forced["text"]
+    why = forced["why"]
+    assert ": 2 element(s), the first in " in why, why
+    assert (
+        "; 1 of the 2 in no glass band's leading, so no band is left out for them. One with a "
+        "curved side on a small hole or a tight round can be: give a finer --mesh"
+    ) in why, why
+    assert "lower_bound" not in forced.get("numbers", {})
+
+
+@pytest.mark.assembly
+@pytest.mark.bands
+def test_a_band_s_leading_is_its_volume_its_own_part_s_and_its_faces_within_the_mesh(
+    cae: Any,
+) -> None:
+    """The operator's review of mqucifer/print-shop#382, on made-up parts
+    (`cae_cases/leading_cases.py`): a frame whose band is an L, so its box covers faces its
+    volume doesn't, with a block glued under the band. A face inside the band's box but outside
+    its volume isn't in the band, and an element under it is elsewhere. The face the frame and
+    block share lies within the band, and an element of the frame over it is in the leading,
+    but one of the block under it isn't: the block names no band. An element no face is within
+    the mesh's size of is elsewhere, though a face's box holds it. Of several elements, one
+    elsewhere leaves the whole no answer."""
+    shutil.copy(CASES / "leading_cases.py", cae.work / "leading_cases.py")
+    done = host.run(["leading_cases.py", "leading"], cae.work, python=True,
+                    image=host.CAE_IMAGE)  # fmt: skip
+    found = re.search(r"^found: (.*)$", done.stdout, re.M)
+    assert found, done.stdout + done.stderr
+    read = json.loads(found.group(1))
+    assert read["in_band"] == {
+        "the band's bump's top": True,
+        "the top of the bump outside the band, inside its box": False,
+        "the face the frame and block share": True,
+    }, read
+    assert read["leading"] == {
+        "under the band's bump": [["frame"], 0],
+        "under the bump outside the band": [[], 1],
+        "in the frame over the face it shares": [["frame"], 0],
+        "in the block under the face it shares": [[], 1],
+        "inside the pillar, no face near": [[], 1],
+        "both bumps": [["frame"], 1],
+    }, read
+    kind, said = read["both bumps read"]
+    assert kind == "NoAnswer", said
+    assert said.endswith(
+        ": 2 element(s); 1 of the 2 in no glass band's leading, so no band is left out for "
+        "them. One with a curved side on a small hole or a tight round can be: give a finer "
+        "--mesh"
+    ), said
+    kind, said = read["both in the band read"]
+    assert kind == "_Unread", said
+    assert "each one it found is in a glass band's leading, frame's" in said, said
+
+
 @pytest.mark.assembly
 @pytest.mark.bands
 def test_a_lift_on_a_glass_frame_without_its_band_keeps_its_weight_and_strains_no_less(
