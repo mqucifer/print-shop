@@ -26,6 +26,14 @@ with tools, as the print loop is (`setup.loop`, mqucifer/print-shop#129), never 
   one, and one before the model has read `LEAST_OWN` candidates of its own: it's there to study
   the settings, not to restate them.
 
+**The model proposes inside a stated strategy** (`study.strategy`, mqucifer/print-shop#384):
+each candidate is sliced before its strength read, and one heavier and slower than a pass, or
+saving too little, is dropped without one; the defaults' read says what gives first, and where,
+and a candidate may make stronger only that; one the reads so far settle isn't read; the gap
+between a pass and a fail is halved; a case read before on the same file and settings is taken
+as it was (`study.known`); and the study has a budget of strength reads, ending with its best
+pass and what it didn't try.
+
 Nothing is printed, armed or sent: the result is a table and a recommendation for the Sponsor at
 the gate (`study.table`), and the ledger keeps the study and its lessons (`study.lessons`). The
 loop has limits on calls, time and candidates, and past one it ends with the table so far and
@@ -42,7 +50,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +74,7 @@ from print_shop.study.candidate import (
     Shaper,
     poses_said,
 )
+from print_shop.study.known import Known, MemoryKnown
 from print_shop.study.limits import Limits, OutOfLimits
 from print_shop.study.published import published
 from print_shop.study.reading import (
@@ -73,11 +82,13 @@ from print_shop.study.reading import (
     CaseRead,
     Loading,
     Reading,
+    Sliced,
     Slicing,
     figures,
     margin_said,
     unchecked,
 )
+from print_shop.study.strategy import GivesFirst, Strategy, gives_first
 
 __all__ = [
     "LEAST_OWN",
@@ -115,6 +126,12 @@ Chat = Callable[[list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
 _SYSTEM = (
     "You study how this part should print for strength, filament and time: the trade-off "
     "between them, not the profile's defaults restated. The defaults are read for you first. "
+    "Where the part has load cases you choose inside a stated strategy, which code holds you "
+    "to: each candidate is sliced first, and one heavier and slower than a pass, or saving too "
+    "little, gets no strength read; make stronger only what gives first, as the defaults' read "
+    "and each fail since say it, and anything lighter; a candidate the reads so far settle "
+    "isn't read; between a pass and a fail on one setting, halve the gap; and the strength "
+    "reads have a budget, so choose each because the last pointed there. "
     "Read where the part is stressed and which way, and choose candidates for that stress: a "
     "pattern is strongest along its lines (`published` says which way each runs and what the "
     "published tests give it), walls run along the outline, and a pull across the layers is "
@@ -206,6 +223,9 @@ class StudyLoop:
     max_seconds: float = MAX_SECONDS
     max_candidates: int = MAX_CANDIDATES
     least_own: int = LEAST_OWN
+    #: The strategy the model proposes inside, where the part has load cases
+    #: (`study.strategy`): None reads what the model asks, as before it.
+    strategy: Strategy | None = field(default_factory=Strategy)
 
 
 @dataclass
@@ -242,6 +262,15 @@ class StudyPart:
     slots: Slots | Pool = field(default_factory=lambda: Slots(Budget.serial()))
     #: The Sponsor's limits, binding on it (`study.limits`).
     limits: Limits = field(default_factory=Limits)
+    #: The cases read before, by what each read (`study.known`): a case of the same key is taken
+    #: as it was read, never read again. In memory for this study unless given.
+    known: Known = field(default_factory=MemoryKnown)
+    #: The parts identical to this one that share its study, by their names in the assembly
+    #: (mqucifer/print-shop#384): each printed as the candidate is, and read with it.
+    also: tuple[str, ...] = ()
+    #: Whether the request lets the part be turned into another pose: not where it fixes the
+    #: side it lies on (`--keep-pose`). The bed's own is in `poses`.
+    may_turn: bool = True
 
 
 @dataclass
@@ -264,6 +293,17 @@ class StudyResult:
     #: The Sponsor's limits, and each candidate they ruled out before it was sliced, as asked.
     limits: str = ""
     ruled_out: list[str] = field(default_factory=list)
+    #: The strategy as stated, what gave first in each reading it was read from, the strength
+    #: reads made, and what it didn't try (`study.strategy`).
+    strategy: str = ""
+    gives_first: list[dict[str, Any]] = field(default_factory=list)
+    strength_reads: int = 0
+    untried: list[str] = field(default_factory=list)
+
+    @property
+    def best(self) -> Reading | None:
+        """The lightest candidate that passes, then the quickest: the study's best pass."""
+        return _best(self.readings)
 
     @property
     def recommendation(self) -> Reading | None:
@@ -272,6 +312,13 @@ class StudyResult:
     @property
     def defaults(self) -> Reading | None:
         return next((r for r in self.readings if r.candidate.name == DEFAULTS), None)
+
+
+def _best(readings: list[Reading]) -> Reading | None:
+    passing = [r for r in readings if r.passes and r.sliced is not None
+               and r.sliced.grams is not None and r.sliced.time_s is not None]
+    return min(passing, key=lambda r: (float(r.sliced.grams or 0),  # type: ignore[union-attr]
+                                       int(r.sliced.time_s or 0)), default=None)  # type: ignore[union-attr]
 
 
 def llm_chat(config: LLMConfig, stop: threading.Event | None = None) -> Chat:
@@ -288,14 +335,21 @@ def _load_memory(case: Case) -> int:
     return megabytes(host.memory_for(["load", "-", *case.args]))
 
 
+#: Whether a candidate, sliced, gets its strength read, by the strategy (`study.strategy`):
+#: "" where it does, else why not. Told whether any of its cases would be read by `load`, not
+#: taken as read before.
+Gate = Callable[[Candidate, Sliced, bool], str]
+
+
 def read_candidate(part: StudyPart, candidate: Candidate,
-                   cancel: threading.Event | None = None) -> Reading:
+                   cancel: threading.Event | None = None, gate: Gate | None = None) -> Reading:
     """A candidate sliced and read under each case. Never raises for Orca or `load`: what fails
     is said, as the reading's error or a case's verdict. Its slice holds a core of the host's
     budget, and each case's `load` its own memory and a core, all its cases at once as the
     budget allows; each is single-threaded inside, so what it reads is what it would alone. Its
     cases are in the part's order, however they land. One `cancel`led before it starts isn't
-    read."""
+    read. A case read before on the same file and settings (`part.known`) is taken as it was
+    read; and once it's sliced, `gate` says whether it's read at all (`study.strategy`)."""
     out = part.workdir / candidate.name
     reading = Reading(candidate)
     if cancel is not None and cancel.is_set():
@@ -323,11 +377,21 @@ def read_candidate(part: StudyPart, candidate: Candidate,
                          + "; ".join(reading.sliced.unbuilt))[:900]
         return reading
     sliced = reading.sliced
+    keys, known = _known(part, candidate, sliced)
+    if gate is not None and (why := gate(candidate, sliced,
+                                         any(c.name not in known for c in part.cases))):
+        reading.skipped = why
+        return reading
 
     # The most memory any of its cases takes: its cases are read on one host, which holds it.
-    largest = max((_load_memory(c) for c in part.cases), default=0)
+    largest = max((_load_memory(c) for c in part.cases if c.name not in known), default=0)
 
     def one(case: Case) -> CaseRead | str | None:
+        if case.name in known:
+            record, where = known[case.name]
+            found = figures(record, part.name, case, part.also)
+            found.reused = where
+            return found
         # Its kind, which a pool of hosts measures each host's speed by: the same command for
         # every candidate under the case (`bench.pool`).
         kind = shlex.join(["load", *case.args])
@@ -356,7 +420,12 @@ def read_candidate(part: StudyPart, candidate: Candidate,
             except Exception as exc:  # noqa: BLE001 - load failing is the case's answer, said
                 record = {"verdict": "NO ANSWER", "why": f"{type(exc).__name__}: {exc}"[:400]}
                 break
-        return figures(record, part.name, case)
+        if case.name in keys:
+            with contextlib.suppress(Exception):
+                part.known.put(keys[case.name], record,
+                               f"{candidate.name} under {case.name}, in the study of {part.name} "
+                               f"in {part.workdir.parent.name}")
+        return figures(record, part.name, case, part.also)
 
     with ThreadPoolExecutor(max_workers=max(1, len(part.cases)),
                             thread_name_prefix=f"study-{candidate.name}") as cases:
@@ -370,6 +439,28 @@ def read_candidate(part: StudyPart, candidate: Candidate,
         return reading
     reading.cases = [c for c in found if isinstance(c, CaseRead)]
     return reading
+
+
+def _known(part: StudyPart, candidate: Candidate, sliced: Sliced
+           ) -> tuple[dict[str, str], dict[str, tuple[dict[str, Any], str]]]:
+    """Each case's key, where its `load` gives one (`BenchLoad.key`), and each read before, by
+    the case's name: its reply and where it was read."""
+    keyer = getattr(part.loading, "key", None)
+    keys: dict[str, str] = {}
+    known: dict[str, tuple[dict[str, Any], str]] = {}
+    if not callable(keyer):
+        return keys, known
+    for case in part.cases:
+        try:
+            key = keyer(candidate, sliced, case)
+            found = part.known.get(key) if key else None
+        except Exception:  # noqa: BLE001 - a case that can't be keyed is read, as before
+            continue
+        if key:
+            keys[case.name] = key
+        if found is not None:
+            known[case.name] = found
+    return keys, known
 
 
 def front(readings: list[Reading]) -> list[Reading]:
@@ -422,17 +513,22 @@ def reading_said(reading: Reading, base: Reading | None, most: int = 3) -> list[
     """A reading as the model and the table say it: its time and grams against the defaults, and
     each case's worst figures, where and which way."""
     lines = [f"{reading.candidate.name}: {reading.candidate.said()}"]
+    if reading.candidate.aim:
+        lines.append(f"  the strategy: {reading.candidate.aim}")
     if reading.candidate.notes:
         lines.append("  before slicing: " + "; ".join(reading.candidate.notes))
     if reading.sliced is not None:
         lines.append("  " + _against(reading, base))
     if reading.error:
         return [*lines, f"  {reading.error}"]
+    if reading.skipped:
+        return [*lines, f"  not read: {reading.skipped}"]
     for case in reading.cases:
         worst = sorted(case.figures, key=lambda f: -f.share)[:most]
         verdict = case.verdict if case.passes or case.verdict != "OK" else "OVER ITS LIMIT"
         lines.append(f"  {case.case}: {verdict}" + (
-            f", {case.why[:300]}" if case.verdict not in ("OK", "FAIL") else ""))
+            f", {case.why[:300]}" if case.verdict not in ("OK", "FAIL") else "")
+            + (f" (read before: {case.reused}, so not read again)" if case.reused else ""))
         lines += [f"    {f.said()}; {margin_said(f.margin)}" for f in worst]
     if reading.sliced is not None:
         lines += [f"  {line}" for line in reading.sliced.band_said()]
@@ -461,6 +557,20 @@ class _State:
     ruled_out: list[str] = field(default_factory=list)
     #: Called in the loop's thread as each reading lands: the table as it fills in.
     on_land: Callable[[], None] | None = None
+    #: The strategy's own (`study.strategy`): the readings whose fields are all set, which the
+    #: reads' threads judge by; those its gate has seen; the strength reads made; and what gave
+    #: first in each reading, by name, once read. Each under `lock`.
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    finished: set[str] = field(default_factory=set)
+    gated: set[str] = field(default_factory=set)
+    reads_made: int = 0
+    firsts: dict[str, GivesFirst | None] = field(default_factory=dict)
+    joints: list[Any] | None = None
+
+    def done(self) -> list[Reading]:
+        """The readings read through, in the candidates' order."""
+        with self.lock:
+            return [r for r in self.readings if r.candidate.name in self.finished]
 
     def land(self, name: str) -> None:
         self.pending.pop(name, None)
@@ -478,7 +588,135 @@ class _State:
             self.land(name)
 
 
-def _user(part: StudyPart, loop: StudyLoop, base: Reading) -> str:
+def _own(part: StudyPart) -> Callable[[tuple[float, float, float]], tuple[float, float, float]]:
+    """A reply's point, in the assembly's axes, in the part's own: where the assembly places it
+    by its `at` and `turn`. As it is where there's no assembly."""
+    assembly, name = part.shaper.assembly, part.shaper.part
+    if assembly is None or name is None:
+        return lambda p: p
+    try:
+        placed = assembly.part(name)
+    except (KeyError, StopIteration, ValueError):
+        return lambda p: p
+    import numpy as np
+
+    turn, at = placed.matrix(), np.asarray(placed.at, dtype=float)
+
+    def own(point: tuple[float, float, float]) -> tuple[float, float, float]:
+        back = turn.T @ (np.asarray(point, dtype=float) - at)
+        return (round(float(back[0]), 3), round(float(back[1]), 3), round(float(back[2]), 3))
+
+    return own
+
+
+def _holds(part: StudyPart, candidate: Candidate) -> Callable[[Any, tuple[float, float, float]],
+                                                               bool]:
+    """Whether one of a candidate's regions holds a point of the part, in its own axes: a mesh
+    region by its mesh."""
+    from print_shop.slicer.regions import Pose
+
+    layers = Pose.of(part.shaper.mesh, candidate.turn).layers()
+
+    def holds(region: Any, point: tuple[float, float, float]) -> bool:
+        path = candidate.meshes.get(region.name)
+        in_mesh = None
+        if path is not None:
+            import trimesh
+
+            solid = trimesh.load(path, force="mesh")
+            if isinstance(solid, trimesh.Trimesh):
+                in_mesh = (lambda p: bool(solid.contains([p])[0]))  # noqa: E731
+        return bool(region.contains(point, layers, in_mesh))
+
+    return holds
+
+
+def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
+    """What gives first, as the strategy targets it: in the defaults' reading, and in each read
+    since that fails, each once."""
+    done = state.done()
+    if state.joints is None:
+        from print_shop.bench.printed import Settings as _Settings
+        from print_shop.slicer.joints import round_joints
+        from print_shop.study.strategy import JOINT_REACH_MM
+
+        try:
+            state.joints = list(round_joints(
+                _Settings(walls=1), JOINT_REACH_MM, part.shaper.mesh, part.shaper.context,
+                part.shaper.assembly, part.shaper.part).regions)
+        except Exception:  # noqa: BLE001 - a part with no joints to place has none
+            state.joints = []
+    own = _own(part)
+    found: list[GivesFirst] = []
+    seen: set[tuple[Any, ...]] = set()
+    for reading in done:
+        name = reading.candidate.name
+        if name != DEFAULTS and not reading.fails:
+            continue
+        if name not in state.firsts:
+            state.firsts[name] = gives_first(reading, own, state.joints, part.name)
+        first = state.firsts[name]
+        if first is None:
+            continue
+        same = (first.what, first.way, first.place, first.joint, first.part, first.cell)
+        if same not in seen:
+            seen.add(same)
+            found.append(first)
+    return found
+
+
+def _gate(loop: StudyLoop, part: StudyPart, state: _State) -> Gate:
+    """Whether a candidate, sliced, gets its strength read: not where the reads so far settle
+    it, nor where it's heavier and slower than a pass or saves too little against the best, nor
+    past the budget (`study.strategy`). Judged against the readings read through, in the reads'
+    threads, under the state's lock, so the budget is never overrun."""
+
+    def gate(candidate: Candidate, sliced: Sliced, reads: bool) -> str:
+        with state.lock:
+            state.gated.add(candidate.name)
+            strategy = loop.strategy
+            if strategy is None or not part.cases:
+                state.reads_made += int(reads)
+                return ""
+            done = [r for r in state.readings if r.candidate.name in state.finished]
+            if candidate.name != DEFAULTS:
+                # What's read before costs no strength read: only one that would is weighed.
+                why = (strategy.settled(candidate, done, part.defaults)
+                       or (strategy.worth(sliced.time_s, sliced.grams, done) if reads else ""))
+                if why:
+                    return why
+            if reads:
+                if state.reads_made >= strategy.most_reads:
+                    return (f"its strength read would be past the budget of "
+                            f"{strategy.most_reads}, all spent")
+                state.reads_made += 1
+            return ""
+
+    return gate
+
+
+def _strategy_said(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
+    """The strategy as it stands: its budget, what gives first and what targets it, and each
+    gap's next step."""
+    strategy = loop.strategy
+    if strategy is None or not part.cases:
+        return []
+    aims = _aims(part, state)
+    lines = [f"The strategy: {strategy.said()}. {state.reads_made} of {strategy.most_reads} "
+             "strength reads made."]
+    lines += [f"- {a.said()}: {a.targets_said(part.may_turn and len(part.shaper.poses) > 1)} "
+              "targets it" for a in aims] or ["- what gives first isn't known yet"]
+    lines += [f"- {s.said()}" for s in strategy.steps(state.done(), part.defaults)]
+    if state.reads_made >= strategy.most_reads:
+        best = _best(state.readings)
+        lines.append("The budget is spent: recommend "
+                     + (f"the best pass, {best.candidate.name}" if best else "none, as nothing "
+                        "passes") + ", or another that passes.")
+    return lines
+
+
+def _user(part: StudyPart, loop: StudyLoop, base: Reading,
+          strategy_lines: list[str] | None = None) -> str:
     d = part.defaults
     joints = part.shaper.joints()
     lines = [
@@ -509,6 +747,8 @@ def _user(part: StudyPart, loop: StudyLoop, base: Reading) -> str:
               for p in part.poses] or [f"- {poses_said(part.shaper.poses)}"]
     lines += ["", f"The defaults, read ({loop.max_candidates} candidates of your own at most; "
                   f"settings are {', '.join(OWN)}):", *reading_said(base, None, most=6)]
+    if strategy_lines:
+        lines += ["", *strategy_lines]
     if part.lessons:
         lines += ["", "Kept lessons from studies of parts like this one:",
                   *(f"- {line}" for line in part.lessons)]
@@ -520,23 +760,36 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
     """The study, to `recommend`, a limit or `stop`. It never raises for the model: a failure is
     an ending, with the table read so far."""
     started = time.monotonic()
-    base = read_candidate(part, Candidate(DEFAULTS, Settings(), turn=part.turn,
-                                          why="the profile's own settings, read first by code"))
-    state = _State(readings=[base], calls=[],
+    first = Candidate(DEFAULTS, Settings(), turn=part.turn,
+                      why="the profile's own settings, read first by code")
+    state = _State(readings=[Reading(first)], calls=[],
                    reads=ThreadPoolExecutor(max_workers=max(1, loop.max_candidates),
                                             thread_name_prefix="study-read"))
+    base = read_candidate(part, first, gate=_gate(loop, part, state))
+    state.readings[0] = base
+    with state.lock:
+        state.finished.add(DEFAULTS)
     state.by_key[base.candidate.key()] = base
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": _user(part, loop, base)},
+        {"role": "user", "content": _user(part, loop, base, _strategy_said(loop, part, state))},
     ]
     model_calls = 0
 
     def outcome(why: str, **done: Any) -> StudyResult:
+        strategy = loop.strategy if part.cases else None
+        aims = _aims(part, state) if strategy is not None else []
+        untried = (strategy.untried(state.done(), part.defaults, part.turn, aims,
+                                    state.reads_made, lambda c: _holds(part, c),
+                                    part.may_turn and len(part.shaper.poses) > 1)
+                   if strategy is not None and why != "reading" else [])
         return StudyResult(why, state.readings, state.calls, model_calls,
                            round(time.monotonic() - started, 1), loop.model, **done,
                            budget=part.slots.said(), most_at_once=part.slots.most,
-                           limits=part.limits.said(), ruled_out=list(state.ruled_out))
+                           limits=part.limits.said(), ruled_out=list(state.ruled_out),
+                           strategy=strategy.said() if strategy is not None else "",
+                           gives_first=[a.plain() for a in aims],
+                           strength_reads=state.reads_made, untried=untried)
 
     def so_far() -> None:
         assert progress is not None
@@ -654,7 +907,7 @@ def _tool(loop: StudyLoop, part: StudyPart, state: _State, name: str, args: dict
     if name == "read":
         return _read(loop, part, state, args), None
     if name == "wait":
-        return _wait(loop, state, started, stop), None
+        return _wait(loop, state, started, stop, part), None
     if name == "past_studies":
         lines = ["Kept lessons for parts with these keys "
                  f"({', '.join(part.keys) or 'no traits or joints'}):",
@@ -670,8 +923,9 @@ def _tool(loop: StudyLoop, part: StudyPart, state: _State, name: str, args: dict
         if state.unsaid:
             # Landed, and never seen: each is given now, and the model recommends again.
             return ("refused: these landed and you haven't read them yet; recommend again with "
-                    "them in hand:\n" + "\n".join(_landed_said(state)), None)
-        return _recommend(loop, state, args)
+                    "them in hand:\n" + "\n".join(
+                        _landed_said(state, _strategy_said(loop, part, state))), None)
+        return _recommend(loop, state, args, part)
     return f"no tool {name!r}: published, read, wait, past_studies or recommend", None
 
 
@@ -696,6 +950,30 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
             return f"that's {same.candidate.name}, queued already: `wait` for its reading"
         return (f"that's {same.candidate.name}, read already:\n"
                 + "\n".join(reading_said(same, state.readings[0])))
+    strategy = loop.strategy if part.cases else None
+    if strategy is not None:
+        # Inside the strategy: what it makes stronger is what gives first, the reads so far
+        # don't settle it, and the budget has room (`study.strategy`).
+        aim = strategy.check(candidate, part.defaults, part.turn, _aims(part, state),
+                             _holds(part, candidate),
+                             part.may_turn and len(part.shaper.poses) > 1)
+        candidate = replace(candidate, aim=aim)
+        if why := strategy.settled(candidate, state.done(), part.defaults):
+            raise ValueError(f"not read, as it's {why}")
+        with state.lock:
+            waiting = [n for n in state.pending if n not in state.gated]
+            made = state.reads_made
+        if made + len(waiting) >= strategy.most_reads:
+            if waiting:
+                raise ValueError(
+                    f"the budget of {strategy.most_reads} strength reads is held: {made} made, "
+                    f"and {', '.join(waiting)} not yet sliced, which may take the rest. `wait` "
+                    "for them: one the strategy drops gives its read back")
+            best = _best(state.readings)
+            raise ValueError(
+                f"the budget of {strategy.most_reads} strength reads is spent: recommend "
+                + (f"the best pass, {best.candidate.name}, or another that passes" if best
+                   else "none, as nothing read passes"))
     state.own += 1
     reading = Reading(candidate)
     state.readings.append(reading)
@@ -705,14 +983,21 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
 
     def read() -> None:
         try:
-            found = read_candidate(part, candidate, state.cancel)
-            reading.sliced, reading.cases, reading.error = found.sliced, found.cases, found.error
-            reading.ruled_out = found.ruled_out
+            found = read_candidate(part, candidate, state.cancel, _gate(loop, part, state))
+            with state.lock:
+                reading.sliced, reading.cases = found.sliced, found.cases
+                reading.error, reading.ruled_out = found.error, found.ruled_out
+                reading.skipped = found.skipped
         finally:
+            with state.lock:
+                state.finished.add(name)
+                state.gated.add(name)
             state.landed.put(name)
 
     state.pending[name] = state.reads.submit(read)
     notes = [f"  before slicing: {'; '.join(candidate.notes)}"] if candidate.notes else []
+    if candidate.aim:
+        notes.append(f"  the strategy: {candidate.aim}")
     return "\n".join([
         f"queued {name}: {candidate.said()}", *notes,
         f"Reading or queued: {', '.join(state.pending)}, within the host's budget "
@@ -720,7 +1005,7 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
         "as they land."])
 
 
-def _landed_said(state: _State) -> list[str]:
+def _landed_said(state: _State, strategy: list[str] | None = None) -> list[str]:
     """Each reading landed that the model hasn't been given, in the candidates' order, with what
     Orca built in its regions; then the trade-off so far."""
     order = {r.candidate.name: k for k, r in enumerate(state.readings)}
@@ -745,11 +1030,11 @@ def _landed_said(state: _State) -> list[str]:
         lines.append("Nothing read so far passes every case.")
     if state.pending:
         lines.append(f"Still reading: {', '.join(state.pending)}.")
-    return lines
+    return lines + list(strategy or ())
 
 
 def _wait(loop: StudyLoop, state: _State, started: float,
-          stop: threading.Event | None) -> str:
+          stop: threading.Event | None, part: StudyPart | None = None) -> str:
     """The readings landed since the model was last given any, waiting for one where none has:
     no longer than the study's own time, and not past `stop`."""
     state.drain()
@@ -765,14 +1050,18 @@ def _wait(loop: StudyLoop, state: _State, started: float,
         state.drain()
     if not state.unsaid:
         return "nothing is reading: queue a candidate with `read`, or recommend one"
-    return "\n".join(_landed_said(state))
+    return "\n".join(_landed_said(
+        state, _strategy_said(loop, part, state) if part is not None else None))
 
 
-def _recommend(loop: StudyLoop, state: _State,
-               args: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+def _recommend(loop: StudyLoop, state: _State, args: dict[str, Any],
+               part: StudyPart | None = None) -> tuple[str, dict[str, Any] | None]:
     chosen = str(args["candidate"]).strip()
     names = {r.candidate.name: r for r in state.readings}
-    if state.own < loop.least_own and state.own < loop.max_candidates:
+    # A budget spent leaves no strength read for candidates of its own.
+    spent = (loop.strategy is not None and part is not None and bool(part.cases)
+             and state.reads_made >= loop.strategy.most_reads)
+    if state.own < loop.least_own and state.own < loop.max_candidates and not spent:
         return (f"refused: read at least {loop.least_own} candidates of your own first "
                 f"({state.own} so far): the study is of the settings, not the defaults "
                 "restated", None)

@@ -28,6 +28,7 @@ printer yet (mqucifer/print-shop#340), and below the density they reach, checked
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -38,7 +39,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from print_shop.bench import infill
+from print_shop.bench import host, infill
 from print_shop.bench.as_printed import wall_thickness
 from print_shop.bench.job import BenchJob, Runner, run_here, stop_here
 from print_shop.bench.printed import Printed, Settings, as_json
@@ -160,6 +161,14 @@ class Figure:
     held: bool | None = None
     #: The need's own words for it, where it's judged so.
     words: str = ""
+    #: What it's of, as the strategy reads what gives first (`study.strategy`): `skin`, `core`,
+    #: `solid` (a part read solid), `joint` or `need` (the case's own figure); whether it's a
+    #: pull across the layers (True), a stretch along them (False), or neither said (None); the
+    #: core's cell, and the joint's or the part's name.
+    kind: str = ""
+    across: bool | None = None
+    cell: str = ""
+    name: str = ""
 
     @property
     def breaks(self) -> bool:
@@ -186,7 +195,8 @@ class Figure:
         return {"what": self.what, "value": self.value, "limit": self.limit, "unit": self.unit,
                 "share": round(self.share, 4), "where": list(self.where or ()),
                 "way": self.way, "infill": self.infill, "unchecked": self.unchecked,
-                "held": self.held, "words": self.words}
+                "held": self.held, "words": self.words, "kind": self.kind,
+                "across": self.across, "cell": self.cell, "name": self.name}
 
 
 @dataclass
@@ -202,6 +212,9 @@ class CaseRead:
     #: The host its `load` ran on, as its record names it (mqucifer/print-shop#373): "here", or
     #: a remote's name; None where it doesn't say.
     host: str | None = None
+    #: Where it was read before, where its reply is that read's, not read again
+    #: (mqucifer/print-shop#384, `Known`): "" where it was read for this candidate.
+    reused: str = ""
 
     @property
     def worst(self) -> Figure | None:
@@ -214,7 +227,7 @@ class CaseRead:
     def plain(self) -> dict[str, Any]:
         return {"case": self.case, "verdict": self.verdict, "why": self.why,
                 "figures": [f.plain() for f in self.figures], "notes": self.notes,
-                "seconds": self.seconds, "host": self.host}
+                "seconds": self.seconds, "host": self.host, "reused": self.reused}
 
 
 @dataclass
@@ -283,13 +296,25 @@ class Reading:
     #: What of the Sponsor's limits it's past as sliced, where it is (`study.limits`): it
     #: can't be recommended, and isn't read further.
     ruled_out: str = ""
+    #: Why the strategy gave it no strength read once it was sliced, where it didn't
+    #: (`study.strategy`, mqucifer/print-shop#384): heavier and slower than a pass, settled by
+    #: earlier reads, saving too little, or past the budget. It's neither passing nor failing.
+    skipped: str = ""
 
     @property
     def passes(self) -> bool:
         """Sliced, within the Sponsor's limits, and passing every case it's read under: with
-        none, as a study of time, grams and finish is, on its slice alone."""
-        return (not self.error and not self.ruled_out and self.sliced is not None
-                and all(c.passes for c in self.cases))
+        none, as a study of time, grams and finish is, on its slice alone. One the strategy
+        skipped wasn't read, so it doesn't."""
+        return (not self.error and not self.ruled_out and not self.skipped
+                and self.sliced is not None and all(c.passes for c in self.cases))
+
+    @property
+    def fails(self) -> bool:
+        """Read under every case with an answer, OK or FAIL, and failing one: what the strategy
+        narrows from. Never one that couldn't be read, nor one the limits ruled out."""
+        return (self.answered and not self.ruled_out and not self.skipped
+                and not all(c.passes for c in self.cases))
 
     @property
     def answered(self) -> bool:
@@ -311,6 +336,8 @@ class Reading:
         """Why it fails, in words; "" where it passes."""
         if self.error:
             return self.error
+        if self.skipped:
+            return f"not read: {self.skipped}"
         if self.ruled_out:
             return f"ruled out by the Sponsor's limits: {self.ruled_out}"
         said = []
@@ -329,7 +356,7 @@ class Reading:
         return {"candidate": self.candidate.plain(),
                 "sliced": self.sliced.plain() if self.sliced else None,
                 "cases": [c.plain() for c in self.cases], "error": self.error,
-                "ruled_out": self.ruled_out,
+                "ruled_out": self.ruled_out, "skipped": self.skipped,
                 "passes": self.passes, "worst": worst.plain() if worst else None}
 
 
@@ -353,25 +380,35 @@ def _at(raw: Any) -> tuple[float, ...] | None:
     return None
 
 
+#: A stretch more than this far out of the layers' plane, in degrees, is read as across them
+#: (`Figure.across`): nearer the layers' way than their plane.
+ACROSS_DEG = 45.0
+
+
 def _strains(one: dict[str, Any], who: str, infill_model: bool,
-             unchecked: bool = False) -> list[Figure]:
+             unchecked: bool = False, kind: str = "", cell: str = "",
+             name: str = "") -> list[Figure]:
     found = []
     across, across_limit = one.get("across_layers_pct"), one.get("across_limit_pct")
     if isinstance(across, int | float) and across_limit:
         found.append(Figure(f"{who} pulled across its layers", float(across),
                             float(across_limit), "%", float(across) / float(across_limit),
                             _at(one.get("across_at")), "across the layers", infill_model,
-                            unchecked))
+                            unchecked, kind=kind, across=True, cell=cell, name=name))
     stretch, stretch_limit = one.get("stretch_pct"), one.get("stretch_limit_pct")
     if isinstance(stretch, int | float) and stretch_limit:
         way = f"{one.get('stretch_is', 'stretch')}"
-        if isinstance(one.get("stretch_from_layers_deg"), int | float):
-            way += f", {one['stretch_from_layers_deg']:.0f}° out of the layers' plane"
+        out_of = one.get("stretch_from_layers_deg")
+        if isinstance(out_of, int | float):
+            way += f", {out_of:.0f}° out of the layers' plane"
         if isinstance(one.get("stretch_from_lines_deg"), int | float):
             way += f", {one['stretch_from_lines_deg']:.0f}° off its lines"
         found.append(Figure(f"{who} stretched", float(stretch), float(stretch_limit), "%",
                             float(stretch) / float(stretch_limit), _at(one.get("stretch_at")),
-                            way, infill_model, unchecked))
+                            way, infill_model, unchecked, kind=kind,
+                            across=(float(out_of) > ACROSS_DEG
+                                    if isinstance(out_of, int | float) else None),
+                            cell=cell, name=name))
     return found
 
 
@@ -411,7 +448,7 @@ def _need(record: dict[str, Any], case: Case) -> Figure:
     limit = case.at_most if case.at_most is not None else case.at_least
     return Figure(f"{case.number} (the need's own)", math.nan if value is None else value,
                   math.nan if limit is None else float(limit), "", share, held=judged.passed,
-                  words=judged.why)
+                  words=judged.why, kind="need")
 
 
 def unchecked(printed: dict[str, Any]) -> list[str]:
@@ -434,37 +471,48 @@ def unchecked(printed: dict[str, Any]) -> list[str]:
     return found
 
 
-def figures(record: dict[str, Any], part: str, case: Case) -> CaseRead:
-    """This part's figures in one `load` reply (its saved record), each against its limit."""
+def figures(record: dict[str, Any], part: str, case: Case,
+            also: tuple[str, ...] = ()) -> CaseRead:
+    """This part's figures in one `load` reply (its saved record), each against its limit: and
+    each of `also`'s, the parts identical to it that share its study (mqucifer/print-shop#384),
+    named, with each joint any of them is in once."""
     numbers = record.get("numbers") or {}
     ran = record.get("ran")
     on = ran.get("host") if isinstance(ran, dict) else None
     read = CaseRead(case.name, str(record.get("verdict", "NO ANSWER")),
                     str(record.get("why", "")), seconds=record.get("seconds"),
                     host=str(on) if on else None)
-    one = (numbers.get("parts") or {}).get(part)
-    if isinstance(one, dict):
+    names = (part, *also)
+    for each in names:
+        one = (numbers.get("parts") or {}).get(each)
+        if not isinstance(one, dict):
+            continue
+        whose = "its" if each == part else f"{each}'s"
         printed = bool(one.get("printed"))
         # The skin's figures rest on the core's stiffness too: what it carries is what the core
         # doesn't. So a core no test checks leaves the skin's unchecked too.
         loose = any(bool(c.get("unchecked")) for c in one.get("cores") or ())
-        read.figures += _strains(one, "its skin" if printed else "the part (read solid)",
-                                 printed, loose)
+        read.figures += _strains(
+            one, f"{whose} skin" if printed else
+            ("the part (read solid)" if each == part else f"{each} (read solid)"),
+            printed, loose, kind="skin" if printed else "solid", name=each)
         for core in one.get("cores") or ():
-            read.figures += _strains(core, f"its core in {core.get('cell', 'the part')}", True,
-                                     bool(core.get("unchecked")))
+            cell = str(core.get("cell", "the part"))
+            read.figures += _strains(core, f"{whose} core in {cell}", True,
+                                     bool(core.get("unchecked")), kind="core", cell=cell,
+                                     name=each)
     for name, joint in (numbers.get("joints") or {}).items():
-        if part not in str(name).split("+") or not isinstance(joint, dict):
+        if not set(names) & set(str(name).split("+")) or not isinstance(joint, dict):
             continue
         share = _joint_share(joint)
         if share is not None:
             gives = joint.get("gives_first") or joint.get("holds_from") or "its nearest figure"
             read.figures.append(Figure(f"joint {name}, {gives}", round(100 * share, 2), 100.0,
-                                       "%", share, joint=True))
+                                       "%", share, joint=True, kind="joint", name=str(name)))
     if case.number:
         read.figures.append(_need(record, case))
     read.notes = [str(n) for n in record.get("notes") or ()
-                  if part in str(n) or "infill" in str(n)]
+                  if any(each in str(n) for each in names) or "infill" in str(n)]
     return read
 
 
@@ -579,36 +627,76 @@ def _files(raw: dict[str, Any]) -> list[str]:
 class BenchLoad:
     """Reads each candidate with `load`, in the bench's second image, under one case: each read
     a bench job (`bench.job`), its files in its own folder, run here or by `runner` on any host
-    with the same image."""
+    with the same image. `also` are the parts identical to `part` that share its study
+    (mqucifer/print-shop#384): each is printed as the candidate is."""
 
     assembly: Path
     part: str
     runner: Runner = run_here
+    also: tuple[str, ...] = ()
+    #: The bench's image and code a reply is read by, as `key` holds them: found once, on the
+    #: first key asked. None where either can't be said, so no reply is reused.
+    _made_by: list[str | None] = field(default_factory=list, repr=False)
+
+    def _inputs(self, candidate: Candidate, sliced: Sliced) -> tuple[str, dict[str, Path]]:
+        """The assembly as `load` reads it, the part (and each of `also`) as sliced and its
+        layers along the axis its pose stands up; and each file beside it, by its name, from
+        where it is."""
+        raw = json.loads(self.assembly.read_text())
+        files = {name: self.assembly.parent / name for name in _files(raw)}
+        files.update({path.name: path for path in candidate.meshes.values()})
+        layers = (sliced.settings.up or "").lstrip("+-") or None
+        for part in raw.get("parts") or ():
+            if isinstance(part, dict) and part.get("name") in (self.part, *self.also):
+                part["print"] = sliced.printed
+                if layers:
+                    part["layers"] = layers
+        return json.dumps(raw, indent=1), files
 
     def job(self, candidate: Candidate, sliced: Sliced, case: Case, out: Path) -> BenchJob:
         """The `load` of one candidate under one case, as a job over its files in `out/load`."""
         work = out / "load"
         work.mkdir(parents=True, exist_ok=True)
-        raw = json.loads(self.assembly.read_text())
-        files = []
-        for name in _files(raw):
+        text, files = self._inputs(candidate, sliced)
+        for name, source in files.items():
             target = work / name
-            if not target.exists():
+            if not target.exists() or name in {p.name for p in candidate.meshes.values()}:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(self.assembly.parent / name, target)
-            files.append(name)
-        for path in candidate.meshes.values():
-            shutil.copy2(path, work / path.name)
-            files.append(path.name)
-        layers = (sliced.settings.up or "").lstrip("+-") or None
-        for part in raw.get("parts") or ():
-            if isinstance(part, dict) and part.get("name") == self.part:
-                part["print"] = sliced.printed
-                if layers:
-                    part["layers"] = layers
+                shutil.copy2(source, target)
         name = "study-assembly.json"
-        (work / name).write_text(json.dumps(raw, indent=1))
+        (work / name).write_text(text)
         return BenchJob.of(["load", name, *case.args], work, [name, *files])
+
+    def made_by(self) -> str | None:
+        """The bench's image by its ID and its code's commit, as a reply is read by: None where
+        the image isn't there or the code has changes since its commit, so no two reads can be
+        held to be by the same code."""
+        if not self._made_by:
+            image = host.image_id(host.CAE_IMAGE)
+            code = host.code_version()
+            ok = image is not None and code not in ("unknown", "") and "+" not in code
+            self._made_by.append(f"{image} {code}" if ok else None)
+        return self._made_by[0]
+
+    def key(self, candidate: Candidate, sliced: Sliced, case: Case) -> str | None:
+        """What a case's read reads, as one hash (`study.known`): its command, the assembly as
+        written for it, every file it names by its bytes, and the bench's image and code. Two
+        reads of one key read the same. None where the image or the code can't be said, or a
+        file isn't there."""
+        made_by = self.made_by()
+        if made_by is None:
+            return None
+        text, files = self._inputs(candidate, sliced)
+        digest = hashlib.sha256()
+        for part in (made_by, shlex.join(["load", "study-assembly.json", *case.args]), text):
+            digest.update(part.encode() + b"\0")
+        for name in sorted(files):
+            try:
+                body = files[name].read_bytes()
+            except OSError:
+                return None
+            digest.update(name.encode() + b"\0" + hashlib.sha256(body).digest())
+        return digest.hexdigest()
 
     def stop(self) -> None:
         """Stop every read this host is running for it: a study that's interrupted leaves none.

@@ -7,7 +7,8 @@ mqucifer/print-shop#339. On the Mac, with Orca installed and the bench's second 
         --nozzle 0.4 --filament NAME [--turn RX,RY,RZ|RX,RY,fit] [--context PATH] \\
         (--case 'NAME=LOAD ARGS' ... | --needs RUN/record/needs.json [--need ID ...] |
          --no-cases) [--limits FILE] [--out DIR] [--ledger PATH] [--max-candidates N] \\
-        [--max-hours H] [--reserve-memory SIZE] [--reserve-cpus N] [--serial] [--here-only]
+        [--max-hours H] [--most-reads N] [--also NAME]... [--keep-pose] \\
+        [--reserve-memory SIZE] [--reserve-cpus N] [--serial] [--here-only]
     uv run python scripts/settings_study.py queue RUN --by WHO [--file NAME]... \\
         [--case 'NAME=ARGS']... [--assembly FILE] [--limits FILE]
     uv run python scripts/settings_study.py retry ORDER --root ROOT --by WHO
@@ -33,7 +34,11 @@ figure and limit, the run's assembly word replaced by `--assembly`.
 
 The print loop's model (`setup.model.setup_llm`, LiteLLM :4000) studies it with tools: it reads
 the profile's defaults first, then candidates of its own, each sliced through Orca and read by
-`load` under every case, and recommends one (`docs/settings-study.md`). Nothing is printed,
+`load` under every case, and recommends one (`docs/settings-study.md`), inside a stated strategy
+(mqucifer/print-shop#384, `study.strategy`): each candidate sliced before its strength read, what
+gives first targeted, a gap halved, nothing read twice, and at most `--most-reads` strength
+reads (6). `--also` names a part of the assembly identical to it, which shares its study; and
+`--keep-pose` holds it in its pose, as a request that fixes the side it lies on. Nothing is printed,
 armed or sent to the queue. It writes, in `--out` (a new folder under the system's temporary
 one by default): `study.md`, the table and recommendation for the gate; `study.json`; and a
 folder for each candidate with its Orca project, G-code and `load` replies. The ledger (the
@@ -60,7 +65,7 @@ from types import FrameType
 import trimesh
 
 from print_shop.bench import remote
-from print_shop.bench.assembly import MATERIALS
+from print_shop.bench.assembly import MATERIALS, Assembly
 from print_shop.bench.assembly import read as read_assembly
 from print_shop.bench.budget import Budget, Slots, megabytes, others_mb, reserved
 from print_shop.bench.host import memory_for
@@ -81,6 +86,7 @@ from print_shop.slicer.store import NoChoice
 from print_shop.study import lessons
 from print_shop.study import orders as study_orders
 from print_shop.study.candidate import Shaper, study_poses, unfit
+from print_shop.study.known import LedgerKnown
 from print_shop.study.limits import Limits
 from print_shop.study.loop import StudyLoop, StudyPart, StudyResult, llm_chat, run
 from print_shop.study.reading import (
@@ -91,6 +97,7 @@ from print_shop.study.reading import (
     check_names,
     defaults,
 )
+from print_shop.study.strategy import MOST_READS, Strategy
 from print_shop.study.table import as_plain, table
 
 
@@ -157,6 +164,25 @@ def _turn(text: str) -> tuple[float, float, float | None]:
     return values[0], values[1], values[2]
 
 
+def _twins_unlike(assembly: Assembly, path: Path, part: str, also: tuple[str, ...]) -> str:
+    """Why a part named to share the study isn't identical to the part, in words; "" where each
+    is: the same file's bytes, material and layers' axis in the assembly."""
+    own = assembly.part(part)
+    body = (path.parent / own.file).read_bytes()
+    for name in also:
+        if name == part:
+            return f"{name} is the part studied"
+        try:
+            other = assembly.part(name)
+        except (KeyError, StopIteration):
+            return f"no part {name} in {path.name}"
+        if (path.parent / other.file).read_bytes() != body:
+            return f"{name}'s file {other.file} isn't {own.file}'s bytes"
+        if other.material != own.material or other.layers != own.layers:
+            return f"{name} isn't printed as {part} is: its material or its layers differ"
+    return ""
+
+
 def study(args: argparse.Namespace) -> int:
     stl: Path = args.stl.resolve()
     part_name: str = args.part or stl.stem
@@ -178,6 +204,18 @@ def study(args: argparse.Namespace) -> int:
             placed = assembly.part(part_name)
         except (NoAnswer, StopIteration, KeyError) as exc:
             print(f"--assembly: {exc or f'no part {part_name}'}", file=sys.stderr)
+            return 2
+    also = tuple(args.also or ())
+    if args.most_reads < 1:
+        print("--most-reads is 1 or more: the defaults' is the first strength read",
+              file=sys.stderr)
+        return 2
+    if also:
+        if assembly is None or assembly_path is None or placed is None:
+            print("--also names parts of the assembly: give --assembly", file=sys.stderr)
+            return 2
+        if why := _twins_unlike(assembly, assembly_path, part_name, also):
+            print(f"--also: {why}", file=sys.stderr)
             return 2
     cases = list(args.case or [])
     if args.needs:
@@ -257,7 +295,8 @@ def study(args: argparse.Namespace) -> int:
         return 2
     config = setup_llm(LLMConfig.from_settings(), env)
     loop = StudyLoop(chat=llm_chat(config), model=config.model,
-                     max_candidates=args.max_candidates, max_seconds=args.max_hours * 3600)
+                     max_candidates=args.max_candidates, max_seconds=args.max_hours * 3600,
+                     strategy=Strategy(most_reads=args.most_reads))
     meshes = out / "meshes"
     own = defaults(profiles, stl, turn)
     started = datetime.now(UTC).isoformat(timespec="seconds")
@@ -273,27 +312,32 @@ def study(args: argparse.Namespace) -> int:
                       layer_height=float(own.layer_height or 0.2)),
         slicing=OrcaSlicing(stl, profiles, meshes),
         loading=BenchLoad(assembly_path or stl, part_name,
-                          slots.run if isinstance(slots, Pool) else run_here),
+                          slots.run if isinstance(slots, Pool) else run_here, also),
         defaults=own, material=material, limits=limits,
         workdir=out / "candidates", keys=keys,
         poses=poses,
         lessons=tuple(kept_lessons), earlier=tuple(studied_before),
         wall_sequence=str(process.get("wall_sequence", "")), filament=filament,
         slots=slots,
+        # A case read before on the same file and settings, by this study or another, is
+        # taken as it was read (`study.known`).
+        known=LedgerKnown(where), also=also, may_turn=not args.keep_pose,
     )
-    print(f"studying {part_name} turned {degrees_said(turn)} under {len(cases)} load cases, "
-          f"in {out}, within {slots.said()}", flush=True)
+    shared = f", shared by {', '.join(also)}, identical to it" if also else ""
+    print(f"studying {part_name}{shared} turned {degrees_said(turn)} under {len(cases)} load "
+          f"cases, in {out}, within {slots.said()}", flush=True)
     names = [c.name for c in cases]
+    label = part_name + (f" (and {', '.join(also)}, identical to it)" if also else "")
 
     def landed(so_far: StudyResult) -> None:
         # The table as it fills in, each reading as it lands.
-        (out / "study.md").write_text(table(so_far, part_name, names, where=out))
+        (out / "study.md").write_text(table(so_far, label, names, where=out))
 
     try:
         result = run(loop, part, progress=landed)
     finally:
         _say_left(slots)
-    (out / "study.md").write_text(table(result, part_name, names, where=out))
+    (out / "study.md").write_text(table(result, label, names, where=out))
     (out / "study.json").write_text(json.dumps(as_plain(result, part_name), indent=1))
     with Ledger(where) as ledger:
         study_id, made = lessons.record(
@@ -464,6 +508,12 @@ def main(argv: list[str] | None = None) -> int:
                          "the settings")
     go.add_argument("--max-candidates", type=int, default=10)
     go.add_argument("--max-hours", type=float, default=6.0)
+    go.add_argument("--most-reads", type=int, default=MOST_READS, metavar="N",
+                    help="the most strength reads of the part, the defaults' among them")
+    go.add_argument("--also", action="append", metavar="NAME",
+                    help="a part of the assembly identical to it, which shares its study")
+    go.add_argument("--keep-pose", action="store_true",
+                    help="the request fixes the side it lies on: no turn is a candidate")
     listing = sub.add_parser("lessons", help="every study lesson, or one study's")
     listing.add_argument("study", nargs="?")
     listing.add_argument("--ledger", type=Path)

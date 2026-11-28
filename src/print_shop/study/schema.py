@@ -36,6 +36,15 @@ CREATE TABLE IF NOT EXISTS study_lessons (
     status_by TEXT,
     status_at TEXT
 );
+CREATE TABLE IF NOT EXISTS study_reads (
+    -- Each case `load` read for a study, by what it read (mqucifer/print-shop#384,
+    -- `study.known`): a hash of its command, every file it read, the bench's image and its
+    -- code. A later study's case of the same hash takes this reply, and isn't read again.
+    key TEXT PRIMARY KEY,
+    record TEXT NOT NULL,                     -- JSON: load's saved reply
+    said TEXT NOT NULL,                       -- the study, candidate and case that read it
+    at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS study_lesson_steps (
     id INTEGER PRIMARY KEY,
     lesson INTEGER NOT NULL REFERENCES study_lessons(id),

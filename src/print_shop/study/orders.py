@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import shlex
 import shutil
@@ -90,9 +91,18 @@ CREATE TABLE IF NOT EXISTS study_orders (
     ended_at TEXT,
     out TEXT,
     said TEXT,
+    -- The parts identical to it that share its study, by name, as JSON (mqucifer/print-shop#384):
+    -- the same file's bytes, side, material and layers.
+    also TEXT NOT NULL DEFAULT '[]',
+    -- 1 where a bed need of the run names its side: the request holds it there, so no turn is
+    -- a candidate (`--keep-pose`).
+    held_side INTEGER NOT NULL DEFAULT 0,
     UNIQUE (run, approval, part, kind, attempt)
 )
 """
+#: The columns added since the table was first made, each with its type: a ledger made before
+#: them is given them as it's opened (`ensure`).
+ADDED = {"also": "TEXT NOT NULL DEFAULT '[]'", "held_side": "INTEGER NOT NULL DEFAULT 0"}
 #: The settings that give a queued study its nozzle and its filament where its limits don't:
 #: `STUDY_NOZZLE` in mm, and `STUDY_FILAMENTS` as `petg=Elegoo PETG; pla=Elegoo PLA; *=Elegoo
 #: PLA`, by the material the assembly gives the part, `*` for one it gives none; or one name
@@ -115,7 +125,7 @@ SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "settings_study.py"
 OPEN = ("copying", "queued", "running")
 #: The orders' format, as this code writes and reads them: a worker's checkout that reads an
 #: older one can't run them (`start_worker`).
-ORDERS_FORMAT = 2
+ORDERS_FORMAT = 3
 
 
 def _now() -> str:
@@ -124,6 +134,11 @@ def _now() -> str:
 
 def ensure(ledger: DesignLedger) -> None:
     ledger.change(SCHEMA)
+    have = {str(r["name"]) for r in ledger.rows("PRAGMA table_info(study_orders)")}
+    for name, kind in ADDED.items():
+        if name not in have:
+            with contextlib.suppress(sqlite3.OperationalError):  # added meanwhile, by another
+                ledger.change(f"ALTER TABLE study_orders ADD COLUMN {name} {kind}")
 
 
 @dataclass(frozen=True)
@@ -150,6 +165,9 @@ class Order:
     material: str | None = None
     inputs: Path | None = None
     manifest: dict[str, str] | None = None
+    #: The parts identical to it that share its study, and whether a bed need holds its side.
+    also: tuple[str, ...] = ()
+    held_side: bool = False
 
     @classmethod
     def of(cls, row: Any) -> Order:
@@ -162,7 +180,8 @@ class Order:
                    Path(row["out"]) if row["out"] else None, row["said"] or "",
                    int(row["attempt"]), row["material"] or None,
                    Path(row["inputs"]) if row["inputs"] else None,
-                   json.loads(row["manifest"] or "{}"))
+                   json.loads(row["manifest"] or "{}"),
+                   tuple(json.loads(row["also"] or "[]")), bool(row["held_side"]))
 
 
 def _load_needs(approved: approved_mod.Approved) -> list[Any]:
@@ -192,6 +211,27 @@ def _sides(approved: approved_mod.Approved) -> dict[str, str]:
     sides.update({Path(n.file).name: n.side for n in approved.needs
                   if n.by == "bed" and n.file and n.side})
     return sides
+
+
+def _held(approved: approved_mod.Approved) -> set[str]:
+    """Each file whose side on the bed a bed need of the run names, by its own name."""
+    return {Path(n.file).name for n in approved.needs if n.by == "bed" and n.file and n.side}
+
+
+def _twins(files: list[approved_mod.File], assembly: _Assembly,
+           sides: dict[str, str]) -> dict[str, list[approved_mod.File]]:
+    """Each part's identical parts, by the first's file's name, in order: the same file's bytes,
+    on the same side, of the same material and layers' axis in the assembly. Identical parts
+    share one study (mqucifer/print-shop#384): one read of the assembly reads every one."""
+    groups: dict[tuple[Any, ...], list[approved_mod.File]] = {}
+    for f in files:
+        part = assembly.part_of(f)
+        if part is None:
+            continue
+        key = (hashlib.sha256(f.path.read_bytes()).hexdigest(), sides.get(_named(f), ""),
+               str(part.get("material") or ""), str(part.get("layers") or ""))
+        groups.setdefault(key, []).append(f)
+    return {_named(g[0]): g[1:] for g in groups.values()}
 
 
 def _delivered(approved: approved_mod.Approved) -> list[approved_mod.File]:
@@ -253,11 +293,12 @@ class _Assembly:
         return self.parts[key] if key is not None else None
 
 
-def _snapshot(inputs: Path, f: approved_mod.File, assembly: _Assembly | None) -> dict[str, str]:
+def _snapshot(inputs: Path, f: approved_mod.File, assembly: _Assembly | None,
+              twins: list[approved_mod.File] | None = None) -> dict[str, str]:
     """What the study reads, copied into `inputs` as it's queued, and each file's hash: the
     approved file, held to the approval's own hash, and the assembly with every file it names,
-    the part's own the approved copy. Hours later the work folder may have changed; what was
-    approved hasn't.
+    the part's own the approved copy, and each identical part's that shares its study its own.
+    Hours later the work folder may have changed; what was approved hasn't.
 
     Raises:
         ValueError: If the approved file isn't as approved.
@@ -265,10 +306,10 @@ def _snapshot(inputs: Path, f: approved_mod.File, assembly: _Assembly | None) ->
     inputs.mkdir(parents=True, exist_ok=True)
     copied: dict[str, Path] = {f.name: f.path}
     if assembly is not None:
-        own = assembly.key_of(f)
+        own = {assembly.key_of(one): one.path for one in [f, *(twins or ())]}
         copied[assembly.path.name] = assembly.path
         for name in assembly.files:
-            copied[name] = f.path if _key(name) == own else assembly.path.parent / name
+            copied[name] = own.get(_key(name)) or assembly.path.parent / name
     manifest = {}
     for name, source in copied.items():
         target = inputs / name
@@ -331,10 +372,13 @@ def _ready(ledger: DesignLedger, order: int, part: str, copy: Callable[[Path], d
 def _queue(ledger: DesignLedger, folder: Path, approved: approved_mod.Approved,
            f: approved_mod.File, part: str, kind: str, assembly: _Assembly | None,
            material: str | None, sides: dict[str, str], cases: list[str],
-           limits: Limits | None, by: str, again_done: bool) -> tuple[int | None, str]:
+           limits: Limits | None, by: str, again_done: bool,
+           twins: list[approved_mod.File] | None = None) -> tuple[int | None, str]:
     """One order, and what was done in words: queued, or the order it already is. One still
     open isn't queued again; one failed is, as its next attempt; one done is where `again_done`,
-    as the Sponsor's own flag asks it."""
+    as the Sponsor's own flag asks it. `twins` are the parts identical to it that share it."""
+    also = [str(p["name"]) for t in twins or () if assembly is not None
+            and (p := assembly.part_of(t)) is not None]
     try:
         order, said, attempt = _insert(
             ledger, approved.run, approved.approval, part, kind, again_done, file=str(f.path),
@@ -342,17 +386,19 @@ def _queue(ledger: DesignLedger, folder: Path, approved: approved_mod.Approved,
             assembly=assembly.path.name if assembly else None,
             needs=str(folder / "needs.json") if kind == "load" else None,
             cases=json.dumps(list(cases)), limits=json.dumps((limits or Limits()).plain()),
-            by=by)
+            by=by, also=json.dumps(also), held_side=int(_named(f) in _held(approved)))
     except sqlite3.IntegrityError:
         return None, f"{part} was queued meanwhile, by another: `queued` lists it"
     if order is None:
         return None, said
-    done, failed = _ready(ledger, order, part, lambda inputs: _snapshot(inputs, f, assembly),
-                          folder)
+    done, failed = _ready(ledger, order, part,
+                          lambda inputs: _snapshot(inputs, f, assembly, *([twins] if twins
+                                                                           else [])), folder)
     if done is None:
         return None, failed
     again = f", its attempt {attempt}" if attempt > 1 else ""
-    return order, f"order {order} queued for {part}{again}"
+    shared = f", shared by {', '.join(also)}, identical to it" if also else ""
+    return order, f"order {order} queued for {part}{shared}{again}"
 
 
 def retry(ledger: DesignLedger, order_id: int, by: str) -> tuple[int | None, str]:
@@ -381,7 +427,8 @@ def retry(ledger: DesignLedger, order_id: int, by: str) -> tuple[int | None, str
             sha256=was.sha256, side=was.side, material=was.material,
             assembly=str(was.assembly) if was.assembly else None,
             needs=str(was.needs) if was.needs else None, cases=json.dumps(list(was.cases)),
-            limits=json.dumps(was.limits.plain()), by=by)
+            limits=json.dumps(was.limits.plain()), by=by, also=json.dumps(list(was.also)),
+            held_side=int(was.held_side))
     except sqlite3.IntegrityError:
         return None, f"{was.part} was queued meanwhile, by another: `queued` lists it"
     if order is None:
@@ -428,14 +475,20 @@ def on_approval(folder: Path, ledger: DesignLedger, by: str,
     files = sorted(_delivered(approved), key=lambda f: order.index(key)
                    if (key := assembly.key_of(f)) is not None else len(order))
     made, said, skipped = [], [], []
+    twins = _twins(files, assembly, sides)
+    sharing = {_named(t): first for first, group in twins.items() for t in group}
     for f in files:
         part = assembly.part_of(f)
         if part is None:
             skipped.append(_named(f))
             continue
+        if _named(f) in sharing:
+            said.append(f"{part['name']} shares {sharing[_named(f)]}'s study, as its file is "
+                        "the same")
+            continue
         found, words = _queue(ledger, folder, approved, f, str(part["name"]), "load", assembly,
                               str(part.get("material") or "") or None, sides, [], limits, by,
-                              again_done=False)
+                              again_done=False, twins=twins.get(_named(f)))
         said.append(words)
         if found is not None:
             made.append(found)
@@ -780,4 +833,8 @@ def prepare(order: Order, folder: Path, env: dict[str, str]) -> list[str]:
         words += ["--case", case]
     if order.kind == "flagged" and not order.cases:
         words.append("--no-cases")
+    for name in order.also:
+        words += ["--also", name]
+    if order.held_side:
+        words.append("--keep-pose")
     return words

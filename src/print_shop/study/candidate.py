@@ -120,6 +120,9 @@ class Candidate:
     #: What was found before slicing: each region with walls of its own, how deep it lies in
     #: the part and the walls that holds (`regions.walls_held`).
     notes: tuple[str, ...] = ()
+    #: What the strategy found it targets, and why (`study.strategy`, mqucifer/print-shop#384):
+    #: what it makes stronger of what gives first, and what lighter.
+    aim: str = ""
 
     def key(self) -> str:
         """What it asks, as one string: two candidates that ask the same are read once."""
@@ -144,7 +147,8 @@ class Candidate:
     def plain(self) -> dict[str, Any]:
         return {"name": self.name, "why": self.why, "said": self.said(),
                 "print": as_json(self.printed()), "turn": list(self.turn),
-                "wall_sequence": self.wall_sequence, "notes": list(self.notes)}
+                "wall_sequence": self.wall_sequence, "notes": list(self.notes),
+                "aim": self.aim}
 
 
 def _number(raw: Any, where: str, low: float, high: float, whole: bool = False) -> float:

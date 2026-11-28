@@ -5,6 +5,10 @@ The remote is made up: `tests/fake_docker.py` stands in for `docker -H ssh://HOS
 test says so, for this host's own `docker` too. Its `load` of an assembly file that plants
 `need_mb` meets a container given less memory, saying so as `load` does (`bench: met ...`), and
 reads as any other under more. Docker and SSH are never asked.
+
+Each loop here reads what its scripted model asks (`strategy=None`), as these test the loop's
+own workings: the strategy the model proposes inside (mqucifer/print-shop#384) is
+`test_study_strategy.py`'s.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from print_shop.bench.pool import Offers, Pool
 from print_shop.bench.remote import Remote, RemoteHost, stated
 from print_shop.bench.report import NoAnswer, Report
 from print_shop.rounds.box import Box, Ran
+from print_shop.study.known import MemoryKnown
 from print_shop.study.loop import StudyLoop, StudyPart, run
 from print_shop.study.reading import BenchLoad
 from print_shop.study.table import table
@@ -337,8 +342,11 @@ def _study(part: StudyPart, tmp_path: Path, k: int, slots: Slots | Pool,  # noqa
     part.slots = slots
     part.loading = BenchLoad(tmp_path / "assembly.json", "bar", runner)
     part.workdir = tmp_path / f"study-{k}"
+    # Each study reads its own: one study's reads aren't taken by the next (`study.known`), as
+    # it's where each was read that's compared.
+    part.known = MemoryKnown()
     recommend = ("recommend", {"candidate": "c1", "reason": "it passes for the least time"})
-    result = run(StudyLoop(chat=Model([THREE_WALLS], [FOUR_WALLS], [BOLT],
+    result = run(StudyLoop(strategy=None, chat=Model([THREE_WALLS], [FOUR_WALLS], [BOLT],
                                       *([WAIT],) * 8, [recommend], [recommend])), part)
     assert result.recommended == "c1"
     hosts = [c.host for r in result.readings for c in r.cases]

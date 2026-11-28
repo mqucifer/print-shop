@@ -5,6 +5,10 @@ Every run here is made up (`tests/refine_fixtures.py`'s approved run, its files 
 plates from trimesh), with a temporary design ledger beside it. Every model is scripted, and
 every slice and `load` too (`tests/test_settings_study.py`'s fakes); no Orca, Docker, printer or
 real ledger is touched.
+
+Each loop here reads what its scripted model asks (`strategy=None`), as these test the loop's
+own workings: the strategy the model proposes inside (mqucifer/print-shop#384) is
+`test_study_strategy.py`'s.
 """
 
 from __future__ import annotations
@@ -105,7 +109,7 @@ def test_the_study_keeps_to_the_limits_and_the_table_says_what_they_ruled_out(
     model = Model([gyroid], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c2", "reason": "r"})],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     said = [c.result for c in result.calls]
     assert said[0].startswith("refused: the part's gyroid infill is past the Sponsor's limit")
     assert "The Sponsor's limits, binding: at most 36 min; infill rectilinear or grid" in \
@@ -139,7 +143,7 @@ def test_the_defaults_past_a_limit_are_read_but_never_recommended(
                                                       "infill": 30}}), WAIT],
                   [("recommend", {"candidate": "defaults", "reason": "r"})],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     base = result.readings[0]
     assert base.cases, "read under every case, as the baseline"
     assert base.ruled_out == ("the profile's own: the part's rectilinear infill is past the "
@@ -159,7 +163,7 @@ def test_a_study_with_no_load_cases_is_of_time_grams_and_finish(
                        "settings": {"walls": 3}})
     model = Model([finish, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "the finish, for 2 min"})])
-    result = run(StudyLoop(chat=model), part)
+    result = run(StudyLoop(strategy=None, chat=model), part)
     assert "It has no load cases: it's studied for time, grams and finish only" in \
         model.shown[0][1]["content"]
     assert loaded == [] and result.recommended == "c1"
@@ -193,7 +197,7 @@ def test_a_setting_a_candidate_leaves_unset_is_held_to_the_limits_as_the_profile
             Candidate("c1", Settings()), part.defaults, "inner wall/outer wall")
     part.limits = Limits.of({"patterns": ["gyroid"]})
     model = Model([("read", {"why": "w", "settings": {"infill": 30}})])
-    result = run(StudyLoop(chat=model, max_calls=1), part)
+    result = run(StudyLoop(strategy=None, chat=model, max_calls=1), part)
     assert result.calls[0].result.startswith("refused: the part's rectilinear infill, the "
                                              "profile's, is past")
 
@@ -204,23 +208,27 @@ def _bar(path: Path, length: float, depth: float = 20.0) -> None:
     body.export(path)
 
 
-def _furniture_run(root: Path, name: str = "table-1", load: bool = True) -> tuple[Path, Any]:
+def _furniture_run(root: Path, name: str = "table-1", load: bool = True,
+                   twin: bool = False) -> tuple[Path, Any]:
     """An approved run delivering two parts of a made-up table, an upper and a lower leg, each a
     bar in its own file, with an assembly in its work folder naming a third part, a band and a
     `with` beside them, its load needs read on it, and a bed need laying the lower one on its +z
-    face."""
+    face. With `twin`, a third leg, `twin`, the upper's very file under another name."""
     folder = root / name
     judged = folder / "rounds" / "001" / "judged"
     judged.mkdir(parents=True)
+    legs = ["leg_upper.stl", "leg_lower.stl", *(["leg_twin.stl"] if twin else [])]
     for part_name, length in (("leg_upper.stl", 120.0), ("leg_lower.stl", 140.0)):
         _bar(judged / part_name, length)
+    if twin:
+        shutil.copyfile(judged / "leg_upper.stl", judged / "leg_twin.stl")
     (judged / "make.py").write_text("# made up\n")
-    looks = {f: {"colour": "black", "label": "leg"} for f in ("leg_upper.stl", "leg_lower.stl")}
-    folder, ledger = approve(root, name, folder, judged, ["leg_upper.stl", "leg_lower.stl"],
-                             looks, "make.py", {"form": {"kind": "furniture"}})
+    looks = {f: {"colour": "black", "label": "leg"} for f in legs}
+    folder, ledger = approve(root, name, folder, judged, legs, looks, "make.py",
+                             {"form": {"kind": "furniture"}})
     work = folder / "work"
     work.mkdir(exist_ok=True)
-    for f in ("leg_upper.stl", "leg_lower.stl"):
+    for f in legs:
         shutil.copyfile(judged / f, work / f)
     for f in ("post.stl", "skin.stl", "bolt.stl"):
         (work / f).write_text(f"solid {f}\nendsolid {f}\n")
@@ -230,6 +238,8 @@ def _furniture_run(root: Path, name: str = "table-1", load: bool = True) -> tupl
         {"name": "lower", "file": "leg_lower.stl", "at": [0, 0, 0], "layers": "z",
          "material": "petg", "band": "skin.stl"},
         {"name": "post", "file": "post.stl", "at": [0, 0, -50], "layers": "z"},
+        *([{"name": "twin", "file": "leg_twin.stl", "at": [300, 0, 140], "layers": "z",
+            "material": "petg"}] if twin else []),
     ]}))
     needs: list[dict[str, Any]] = [
         {"id": "lower-on-bed", "what": "w", "source": "request", "by": "bed",
@@ -751,7 +761,7 @@ def test_a_flagged_study_with_real_slices_keeps_to_the_grams_allowed(tmp_path: P
     light = ("read", {"why": "w", "settings": {"walls": 3}})
     model = Model([heavy, WAIT], [light, WAIT],
                   [("recommend", {"candidate": "c2", "reason": "within the grams"})])
-    result = run(StudyLoop(chat=model), flagged)
+    result = run(StudyLoop(strategy=None, chat=model), flagged)
     c1, c2 = result.readings[1:]
     assert c1.ruled_out.endswith(f"past the Sponsor's most of {base.grams + 1.0:g} g"), c1
     assert c2.passes and result.recommended == "c2"
@@ -1030,3 +1040,36 @@ def test_a_row_left_copying_too_long_is_failed_wherever_a_queue_or_a_worker_look
     script.work(tmp_path, DesignLedger(tmp_path / "ledger.sqlite"), run_study=lambda w: 0)
     assert f"order 2 was left copying since {old}, so it's failed" in capsys.readouterr().out
     assert orders.orders(ledger)[1].status == "failed"
+
+
+def test_identical_parts_share_one_study_and_a_bed_need_holds_its_side(tmp_path: Path) -> None:
+    """mqucifer/print-shop#384: one read of the assembly reads every identical part, so they
+    share one study; and the side a bed need names isn't turned off by the study."""
+    folder, ledger = _furniture_run(tmp_path, twin=True)
+    made, said = orders.on_approval(folder, ledger, "on approval by sponsor")
+    assert len(made) == 2
+    assert said == ("order 1 queued for upper, shared by twin, identical to it; order 2 queued "
+                    "for lower; twin shares leg_upper.stl's study, as its file is the same")
+    upper, lower = orders.orders(ledger)
+    assert upper.also == ("twin",) and not upper.held_side
+    assert lower.also == () and lower.held_side
+    assert upper.inputs is not None
+    assert (upper.inputs / "leg_twin.stl").read_bytes() == (upper.inputs / "leg_upper.stl"
+                                                            ).read_bytes()
+    words = orders.prepare(upper, folder, ENV)
+    assert words[words.index("--also") + 1] == "twin" and "--keep-pose" not in words
+    words = orders.prepare(lower, folder, ENV)
+    assert "--also" not in words and "--keep-pose" in words
+    orders.finish(ledger, upper, "failed", "made up")
+    again, _ = orders.retry(ledger, upper.id, "operator: test")
+    assert again is not None and orders.orders(ledger)[-1].also == ("twin",)
+
+
+def test_an_orders_table_made_before_the_twins_is_given_their_columns(tmp_path: Path) -> None:
+    ledger = DesignLedger(tmp_path / "ledger.sqlite")
+    ledger.change(orders.SCHEMA.replace(
+        "    also TEXT NOT NULL DEFAULT '[]',\n", "").replace(
+        "    held_side INTEGER NOT NULL DEFAULT 0,\n", ""))
+    orders.ensure(ledger)
+    names = {r["name"] for r in ledger.rows("PRAGMA table_info(study_orders)")}
+    assert {"also", "held_side"} <= names
