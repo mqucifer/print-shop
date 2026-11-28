@@ -359,7 +359,7 @@ class Layered:
         walls, top, bottom = self._key(cell)
         opening = as_printed.open_radius(self.line, self.height)
         margin = as_printed.MARGIN * as_printed.wall_thickness(1, self.line, self.height)
-        farthest = area = apart = 0.0
+        farthest = area = apart = bound = 0.0
         read = 0
         for k in sorted({int(k) for k in np.linspace(0, self.count - 1, samples)}):
             at = self.low + (k + 0.5) * self.height
@@ -371,14 +371,17 @@ class Layered:
                 read += 1
                 continue
             if ours.is_empty or theirs.is_empty:
-                return RingsCheck(read + 1, float("inf"), 100.0, None, float("inf"))
+                return RingsCheck(read + 1, float("inf"), 100.0, None, float("inf"),
+                                  float("inf"))
             farthest = max(farthest, float(shapely.hausdorff_distance(ours.boundary,
                                                                       theirs.boundary)))
             area = max(area, abs(ours.area - theirs.area) / max(theirs.area, 1e-12) * 100)
             length = max(ours.length, theirs.length, 1e-9)
             apart = max(apart, float(ours.symmetric_difference(theirs).area) / length)
+            bound = max(bound, abs(ours.area - theirs.area) / (float(theirs.length)
+                                                               * RINGS_FARTHEST_MM))
             read += 1
-        return RingsCheck(read, farthest, area, None, apart)
+        return RingsCheck(read, farthest, area, None, apart, bound)
 
     def islands(self) -> tuple[tuple[slices.Mesh, float], ...]:
         """Each island region's mesh, a region with walls of its own but a band of layers, and
@@ -882,7 +885,9 @@ def step_of(share: np.ndarray) -> np.ndarray:
 #: How thick each band of layers is that the mesh's core is held to Orca's in, in mm, at the
 #: least, and as a share of the mesh's size at the part's faces: an element smears its share
 #: of core over its own height, so a band thinner than a few elements reads that smearing,
-#: not the core (mqucifer/print-shop#363).
+#: not the core (mqucifer/print-shop#363). The check spreads each share as its element's exact
+#: core and cover lie in its layers (`exact_checked`), so what it leaves out is only that: the
+#: element's own scale, which the model, one stiffness to an element, can't resolve.
 BAND = 2.0
 BAND_SHARE = 3.0
 
@@ -1175,15 +1180,19 @@ def _edge_of(where: np.ndarray, axis: int, core_at: Callable[[np.ndarray], np.nd
 #: How many of a part's layers its rings are held to OCCT's B-rep at (`Layered.against_brep`),
 #: and how far: the largest distance between their outlines, as `BRepMesh` holds its 0.003 mm
 #: deflection only where it samples a B-spline face, 0.018 mm off it on a bowed bar at Orca's
-#: own parameters, which Orca prints too, their outlines 0.033 mm apart. Only that: their mean
-#: distance and their areas apart are said, not held. A shell's edge lies where the section
+#: own parameters, which Orca prints too, their outlines 0.033 mm apart; and each layer's areas
+#: no further apart than its outline's length times that, what a gap at the farthest bound all
+#: round would make, so a thin core and a thick one are held alike (the operator's ruling on
+#: mqucifer/print-shop#363), not by a fixed share of area. Their mean distance and their areas
+#: apart in % are said. A shell's edge lies where the section
 #: its shells' depth above or below meets a sloped face, so the mesh's chord, across the
 #: layers, moves it along them by the chord over the slope, which Orca prints too: on planted
 #: plates 2 and 2.5 mm thick, bowed along their layers, their rings 0.020 and 0.011 mm from
 #: OCCT's at the farthest read 0.0093 and 0.0054 mm on the mean, past `layers_bound`'s 0.005
 #: on thick parts, and 0.75% and 1.28% apart in area, a thin core's area the same gap's as
-#: many times more as it's thinner. A wrong reading is farther: a shell's strip lost, 1.151 mm;
-#: rings 0.1 mm small, 0.1 mm (mqucifer/print-shop#363).
+#: many times more as it's thinner. A wrong reading is farther and more: a shell's strip lost,
+#: 1.151 mm and 21.2 mm² where its outline's length allowed about 5; rings 0.1 mm small all
+#: round, 0.1 mm and two and a half times the bound (mqucifer/print-shop#363).
 RINGS_SAMPLES = 12
 RINGS_FARTHEST_MM = 0.04
 
@@ -1191,25 +1200,29 @@ RINGS_FARTHEST_MM = 0.04
 @dataclass
 class RingsCheck:
     """A part's layers' rings held to OCCT's B-rep (`Layered.against_brep`): how many layers,
-    the largest distance between their outlines in mm, held to `RINGS_FARTHEST_MM`; the largest
-    of their mean distances and of their areas apart in %, said; and why not checked, where it
-    isn't."""
+    the largest distance between their outlines in mm, held to `RINGS_FARTHEST_MM`; the most
+    any layer's areas are apart as a share of its outline's length times that, held to 1; the
+    largest of their mean distances and of their areas apart in %, said; and why not checked,
+    where it isn't."""
 
     layers: int
     farthest_mm: float
     area_pct: float
     unchecked: str | None
     apart_mm: float = 0.0
+    area_of_bound: float = 0.0
 
     def fails(self) -> str | None:
         """Why its rings aren't the B-rep's, or None where they are or it isn't checked."""
         if self.unchecked is not None:
             return None
-        if self.farthest_mm > RINGS_FARTHEST_MM:
+        if self.farthest_mm > RINGS_FARTHEST_MM or self.area_of_bound > 1:
             return (f"its layers' core rings, read from the mesh Orca slices, are "
-                    f"{self.farthest_mm:.3f} mm from OCCT's on its B-rep at their farthest "
+                    f"{self.farthest_mm:.3f} mm from OCCT's on its B-rep at their farthest and "
+                    f"their areas {self.area_of_bound:.2f} of what a gap of "
+                    f"{RINGS_FARTHEST_MM:g} mm all round would make apart "
                     f"({self.apart_mm:.4f} mm on the mean, {self.area_pct:.2f}% apart in area), "
-                    f"over {self.layers} layers, past {RINGS_FARTHEST_MM:g} mm")
+                    f"over {self.layers} layers, past {RINGS_FARTHEST_MM:g} mm and 1")
         return None
 
 

@@ -1114,6 +1114,7 @@ class _Model:
                     "rings_farthest_mm": round(rings.farthest_mm, 4),
                     "rings_area_pct": round(rings.area_pct, 3),
                     "rings_apart_mm": round(rings.apart_mm, 5),
+                    "rings_area_of_bound": round(rings.area_of_bound, 3),
                     "rings_unchecked": rings.unchecked,
                 })
             self.printed_cells[part.name] = said
@@ -5155,8 +5156,10 @@ def _as_printed(assembly: Assembly, report: Report, printed: dict[str, list[dict
                 f"within {100 * as_printed.AGREE:.0f}%"
                 + (f"; its layers' rings OCCT's on its B-rep at {cell['rings_layers']} layers "
                    f"within {cell['rings_farthest_mm']:.3f} mm at the farthest, held to "
-                   f"{classify.RINGS_FARTHEST_MM:g} mm, {cell['rings_apart_mm']:.4f} mm on the "
-                   f"mean and {cell['rings_area_pct']:.2f}% apart in area" if not cell.get(
+                   f"{classify.RINGS_FARTHEST_MM:g} mm, their areas apart "
+                   f"{cell['rings_area_of_bound']:.2f} of what that gap all round would make, "
+                   f"held to 1, {cell['rings_apart_mm']:.4f} mm on the mean and "
+                   f"{cell['rings_area_pct']:.2f}% apart in area" if not cell.get(
                        "rings_unchecked") else
                    f"; its layers' rings not held to OCCT's B-rep, as {cell['rings_unchecked']}")
                 + "; "
