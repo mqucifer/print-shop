@@ -634,9 +634,6 @@ class BenchLoad:
     part: str
     runner: Runner = run_here
     also: tuple[str, ...] = ()
-    #: The bench's image and code a reply is read by, as `key` holds them: found once, on the
-    #: first key asked. None where either can't be said, so no reply is reused.
-    _made_by: list[str | None] = field(default_factory=list, repr=False)
 
     def _inputs(self, candidate: Candidate, sliced: Sliced) -> tuple[str, dict[str, Path]]:
         """The assembly as `load` reads it, the part (and each of `also`) as sliced and its
@@ -668,15 +665,14 @@ class BenchLoad:
         return BenchJob.of(["load", name, *case.args], work, [name, *files])
 
     def made_by(self) -> str | None:
-        """The bench's image by its ID and its code's commit, as a reply is read by: None where
-        the image isn't there or the code has changes since its commit, so no two reads can be
-        held to be by the same code."""
-        if not self._made_by:
-            image = host.image_id(host.CAE_IMAGE)
-            code = host.code_version()
-            ok = image is not None and code not in ("unknown", "") and "+" not in code
-            self._made_by.append(f"{image} {code}" if ok else None)
-        return self._made_by[0]
+        """The bench's image by its ID and its code's commit, as a reply is read by, read again
+        for each key, as either may change mid-study: None where the image isn't there or the
+        code has changes since its commit, so no two reads can be held to be by the same
+        code."""
+        image = host.image_id(host.CAE_IMAGE)
+        code = host.code_version()
+        ok = image is not None and code not in ("unknown", "") and "+" not in code
+        return f"{image} {code}" if ok else None
 
     def key(self, candidate: Candidate, sliced: Sliced, case: Case) -> str | None:
         """What a case's read reads, as one hash (`study.known`): its command, the assembly as

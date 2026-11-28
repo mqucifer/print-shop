@@ -36,7 +36,7 @@ Nothing here runs Orca or `load`: it reads readings, as the loop gives them.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -223,20 +223,24 @@ def _joint_of(name: str) -> str:
 
 
 def gives_first(reading: Reading, own: Callable[[Point], Point] | None = None,
-                joints: Sequence[Region] = (), main: str = "") -> GivesFirst | None:
+                joints: Sequence[Region] = (), main: str = "",
+                places: Mapping[str, tuple[Callable[[Point], Point], Sequence[Region]]]
+                | None = None) -> GivesFirst | None:
     """What gives first in a reading: its figure nearest its limit, or furthest past it, of every
     case; and where, from the reply's fields as they are: each figure's worst point
     (`across_at`, `stretch_at`), in the assembly's axes and taken to the part's own by `own`;
     and the joints' regions, at `JOINT_REACH_MM`, a point in one being at that joint. Figures
     within `NEAR` of the worst whose points lie within `PLACE_MM` of their middle are at one
-    place; apart, spread; one alone doesn't say. None where nothing was read."""
-    to_own = own or (lambda p: p)
+    place; apart, spread; one alone doesn't say. A part identical to it sharing the study, by
+    its name in `places`, has its points taken by its own placement and its own joints. None
+    where nothing was read."""
     found: list[tuple[str, Figure]] = [
         (c.case, f) for c in reading.cases for f in c.figures
         if not math.isnan(f.share)]
     if not found:
         return None
     case, worst = max(found, key=lambda cf: cf[1].share)
+    to_own, joints = (places or {}).get(worst.name, (own or (lambda p: p), joints))
     what = worst.kind or "need"
     way = "" if worst.across is None else ("across" if worst.across else "along")
     at = to_own(worst.where) if worst.where is not None and len(worst.where) == 3 else None

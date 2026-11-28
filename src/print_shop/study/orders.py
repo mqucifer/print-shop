@@ -97,12 +97,16 @@ CREATE TABLE IF NOT EXISTS study_orders (
     -- 1 where a bed need of the run names its side: the request holds it there, so no turn is
     -- a candidate (`--keep-pose`).
     held_side INTEGER NOT NULL DEFAULT 0,
+    -- The orders' format it was queued in (`ORDERS_FORMAT`): a worker claims none newer than
+    -- its own. One queued before the column is 2.
+    format INTEGER NOT NULL DEFAULT 2,
     UNIQUE (run, approval, part, kind, attempt)
 )
 """
 #: The columns added since the table was first made, each with its type: a ledger made before
 #: them is given them as it's opened (`ensure`).
-ADDED = {"also": "TEXT NOT NULL DEFAULT '[]'", "held_side": "INTEGER NOT NULL DEFAULT 0"}
+ADDED = {"also": "TEXT NOT NULL DEFAULT '[]'", "held_side": "INTEGER NOT NULL DEFAULT 0",
+         "format": "INTEGER NOT NULL DEFAULT 2"}
 #: The settings that give a queued study its nozzle and its filament where its limits don't:
 #: `STUDY_NOZZLE` in mm, and `STUDY_FILAMENTS` as `petg=Elegoo PETG; pla=Elegoo PLA; *=Elegoo
 #: PLA`, by the material the assembly gives the part, `*` for one it gives none; or one name
@@ -118,6 +122,8 @@ MESH_TIMEOUT = 600
 #: The lock one worker per root holds while it runs that root's studies, and its log.
 LOCK = "studies.lock"
 LOG = "studies.log"
+#: Where the worker holding the lock says the orders' format it reads, as it takes the lock.
+FORMAT_FILE = "studies.format"
 #: The study's own script, which runs the worker.
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "settings_study.py"
 #: An order not yet ended: one of these isn't queued again. `copying` is one whose inputs are
@@ -168,6 +174,7 @@ class Order:
     #: The parts identical to it that share its study, and whether a bed need holds its side.
     also: tuple[str, ...] = ()
     held_side: bool = False
+    format: int = 2
 
     @classmethod
     def of(cls, row: Any) -> Order:
@@ -181,7 +188,8 @@ class Order:
                    int(row["attempt"]), row["material"] or None,
                    Path(row["inputs"]) if row["inputs"] else None,
                    json.loads(row["manifest"] or "{}"),
-                   tuple(json.loads(row["also"] or "[]")), bool(row["held_side"]))
+                   tuple(json.loads(row["also"] or "[]")), bool(row["held_side"]),
+                   int(row["format"]))
 
 
 def _load_needs(approved: approved_mod.Approved) -> list[Any]:
@@ -339,7 +347,8 @@ def _insert(ledger: DesignLedger, run: str, approval: int, part: str, kind: str,
                 return None, f"order {last[0]['id']} studied {part} already", 0
             attempt = int(last[0]["attempt"]) + 1
         fields = {"run": run, "approval": approval, "part": part, "kind": kind,
-                  "attempt": attempt, **row, "status": "copying", "queued_at": _now()}
+                  "attempt": attempt, **row, "status": "copying", "queued_at": _now(),
+                  "format": ORDERS_FORMAT}
         names = ", ".join(fields)
         marks = ", ".join("?" for _ in fields)
         made = db.execute(f"INSERT INTO study_orders ({names}) VALUES ({marks})",  # noqa: S608
@@ -386,7 +395,9 @@ def _queue(ledger: DesignLedger, folder: Path, approved: approved_mod.Approved,
             assembly=assembly.path.name if assembly else None,
             needs=str(folder / "needs.json") if kind == "load" else None,
             cases=json.dumps(list(cases)), limits=json.dumps((limits or Limits()).plain()),
-            by=by, also=json.dumps(also), held_side=int(_named(f) in _held(approved)))
+            by=by, also=json.dumps(also),
+            # Held where a bed need names the side of any of them: they share one study.
+            held_side=int(any(_named(one) in _held(approved) for one in [f, *(twins or ())])))
     except sqlite3.IntegrityError:
         return None, f"{part} was queued meanwhile, by another: `queued` lists it"
     if order is None:
@@ -552,22 +563,32 @@ def orders(ledger: DesignLedger, status: str | None = None) -> list[Order]:
     return [Order.of(r) for r in rows]
 
 
-def claim(ledger: DesignLedger) -> Order | None:
-    """The oldest queued order, now running, or None: one claim wins it, so two workers never
-    run one study."""
+def claim(ledger: DesignLedger, own: int = ORDERS_FORMAT) -> Order | None:
+    """The oldest queued order of a format no newer than `own`, the worker's, now running, or
+    None: one claim wins it, so two workers never run one study. One newer is left queued, for
+    a worker that reads it."""
     ensure(ledger)
     token = uuid.uuid4().hex
     ledger.change("UPDATE study_orders SET status='running', claim=?, started_at=? WHERE id = "
-                  "(SELECT id FROM study_orders WHERE status='queued' ORDER BY id LIMIT 1)",
-                  token, _now())
+                  "(SELECT id FROM study_orders WHERE status='queued' AND format<=? ORDER BY id "
+                  "LIMIT 1)", token, _now(), own)
     found = ledger.rows("SELECT * FROM study_orders WHERE claim=?", token)
     return Order.of(found[0]) if found else None
 
 
-def queued(ledger: DesignLedger) -> bool:
-    """Whether any order is queued."""
+def queued(ledger: DesignLedger, own: int = ORDERS_FORMAT) -> bool:
+    """Whether any order a worker of format `own` can claim is queued."""
     ensure(ledger)
-    return bool(ledger.rows("SELECT 1 FROM study_orders WHERE status='queued' LIMIT 1"))
+    return bool(ledger.rows("SELECT 1 FROM study_orders WHERE status='queued' AND format<=? "
+                            "LIMIT 1", own))
+
+
+def newer(ledger: DesignLedger, own: int = ORDERS_FORMAT) -> int:
+    """How many orders are queued of a format newer than `own`: left for another worker."""
+    ensure(ledger)
+    rows = ledger.rows("SELECT COUNT(*) AS n FROM study_orders WHERE status='queued' AND "
+                       "format>?", own)
+    return int(rows[0]["n"]) if rows else 0
 
 
 #: A row still `copying` this long after it was queued, in s, was left so by a queuing that
@@ -669,6 +690,17 @@ def start_worker(root: Path, env: dict[str, str] | None = None,
     seconds, and said to have started only if it hasn't ended in them but as a worker does.
     Two started at once leave one: the other finds the lock held and ends (`work`, exit 3)."""
     if worker_running(root):
+        said = (root / FORMAT_FILE).read_text().strip() if (root / FORMAT_FILE).is_file() else ""
+        if not said.isdigit():
+            return (f"a worker already runs {root.name}'s studies, but it doesn't say which "
+                    f"format it reads, so it's from before format {ORDERS_FORMAT} and may run "
+                    "these as an older format would: stop it, pull its checkout, and start "
+                    f"`scripts/settings_study.py work --root {root}`")
+        if int(said) < ORDERS_FORMAT:
+            return (f"a worker already runs {root.name}'s studies, but it reads format {said}, "
+                    f"older than these orders' {ORDERS_FORMAT}: it leaves these queued; pull its "
+                    f"checkout, and once it ends start `scripts/settings_study.py work --root "
+                    f"{root}`")
         return f"a worker already runs {root.name}'s studies: they're queued for it"
     home = checkout(env or {})
     script = home / "scripts" / "settings_study.py"

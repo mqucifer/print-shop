@@ -209,11 +209,12 @@ def _bar(path: Path, length: float, depth: float = 20.0) -> None:
 
 
 def _furniture_run(root: Path, name: str = "table-1", load: bool = True,
-                   twin: bool = False) -> tuple[Path, Any]:
+                   twin: bool = False, twin_held: bool = False) -> tuple[Path, Any]:
     """An approved run delivering two parts of a made-up table, an upper and a lower leg, each a
     bar in its own file, with an assembly in its work folder naming a third part, a band and a
     `with` beside them, its load needs read on it, and a bed need laying the lower one on its +z
-    face. With `twin`, a third leg, `twin`, the upper's very file under another name."""
+    face. With `twin`, a third leg, `twin`, the upper's very file under another name; with
+    `twin_held` too, the upper laid on its +z by `done` and the twin by a bed need."""
     folder = root / name
     judged = folder / "rounds" / "001" / "judged"
     judged.mkdir(parents=True)
@@ -225,7 +226,8 @@ def _furniture_run(root: Path, name: str = "table-1", load: bool = True,
     (judged / "make.py").write_text("# made up\n")
     looks = {f: {"colour": "black", "label": "leg"} for f in legs}
     folder, ledger = approve(root, name, folder, judged, legs, looks, "make.py",
-                             {"form": {"kind": "furniture"}})
+                             {"form": {"kind": "furniture"}},
+                             {"on_bed": {"leg_upper.stl": "+z"}} if twin_held else None)
     work = folder / "work"
     work.mkdir(exist_ok=True)
     for f in legs:
@@ -244,6 +246,8 @@ def _furniture_run(root: Path, name: str = "table-1", load: bool = True,
     needs: list[dict[str, Any]] = [
         {"id": "lower-on-bed", "what": "w", "source": "request", "by": "bed",
          "file": "leg_lower.stl", "side": "+z"},
+        *([{"id": "twin-on-bed", "what": "w", "source": "request", "by": "bed",
+            "file": "leg_twin.stl", "side": "+z"}] if twin_held else []),
     ]
     if load:
         needs += [{"id": "load-10kg", "what": "w", "source": "request", "by": "bench",
@@ -1073,3 +1077,45 @@ def test_an_orders_table_made_before_the_twins_is_given_their_columns(tmp_path: 
     orders.ensure(ledger)
     names = {r["name"] for r in ledger.rows("PRAGMA table_info(study_orders)")}
     assert {"also", "held_side"} <= names
+
+
+def test_a_bed_need_on_a_later_twin_holds_the_shared_studys_side(tmp_path: Path) -> None:
+    """The review of mqucifer/print-shop#385: only the group's first file was looked at."""
+    folder, ledger = _furniture_run(tmp_path, twin=True, twin_held=True)
+    orders.on_approval(folder, ledger, "on approval by sponsor")
+    upper = orders.orders(ledger)[0]
+    assert upper.part == "upper" and upper.also == ("twin",) and upper.side == "+z"
+    assert upper.held_side, "the twin's bed need holds the side the study shares"
+
+
+def test_a_worker_leaves_orders_newer_than_its_own_format_queued(tmp_path: Path) -> None:
+    """The review of mqucifer/print-shop#385: a worker already running from an older checkout
+    claimed orders of a format it didn't read."""
+    folder, ledger = _furniture_run(tmp_path)
+    orders.on_approval(folder, ledger, "on approval by sponsor")
+    assert {o.format for o in orders.orders(ledger)} == {orders.ORDERS_FORMAT}
+    older = orders.ORDERS_FORMAT - 1
+    assert orders.claim(ledger, older) is None, "an older worker claims none of them"
+    assert not orders.queued(ledger, older) and orders.queued(ledger)
+    assert [o.status for o in orders.orders(ledger)] == ["queued", "queued"]
+    assert orders.newer(ledger, older) == 2
+    claimed = orders.claim(ledger)
+    assert claimed is not None and claimed.part == "upper"
+
+
+def test_a_worker_running_says_its_format_and_start_worker_says_an_older_one(
+    tmp_path: Path,
+) -> None:
+    import fcntl
+
+    (tmp_path / orders.FORMAT_FILE).write_text(f"{orders.ORDERS_FORMAT - 1}\n")
+    with (tmp_path / orders.LOCK).open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        said = orders.start_worker(tmp_path, {})
+        (tmp_path / orders.FORMAT_FILE).unlink()
+        unsaid = orders.start_worker(tmp_path, {})
+        fcntl.flock(held, fcntl.LOCK_UN)
+    assert said.startswith(f"a worker already runs {tmp_path.name}'s studies, but it reads "
+                           f"format {orders.ORDERS_FORMAT - 1}")
+    assert "leaves these queued" in said and "pull" in said
+    assert "it doesn't say which format it reads" in unsaid

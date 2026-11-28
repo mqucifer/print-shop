@@ -269,7 +269,9 @@ def study(args: argparse.Namespace) -> int:
         print(why, file=sys.stderr)
         return 2
     context = read_context(stl, args.context) if args.context else None
-    offered = study_poses(mesh, turn, bed)
+    # A request that holds its side offers its own pose alone, so no candidate is another,
+    # whatever the strategy knows (`Shaper.candidate`).
+    offered = (turn,) if args.keep_pose else study_poses(mesh, turn, bed)
     poses = tuple(scored(mesh, t) for t in offered)
     kept = poses[0]
     # Its features laid, not turned about its up axis: its box on the plate isn't its own.
@@ -419,6 +421,8 @@ def work(root: Path, design: DesignLedger, once: bool = False, ledger: Path | No
         print(f"another worker runs {root}'s studies", file=sys.stderr)
         return 3
     held = True
+    # Said for `start_worker`: the orders' format this worker reads, so one queued newer waits.
+    (root / study_orders.FORMAT_FILE).write_text(f"{study_orders.ORDERS_FORMAT}\n")
     try:
         # Holding the lock, no other worker runs: what's still running died with its worker.
         for stale in study_orders.orphaned(design):
@@ -428,6 +432,10 @@ def work(root: Path, design: DesignLedger, once: bool = False, ledger: Path | No
         while True:
             order = study_orders.claim(design)
             if order is None:
+                if waiting := study_orders.newer(design):
+                    print(f"{waiting} orders are of a format newer than this worker's "
+                          f"{study_orders.ORDERS_FORMAT}: left queued for a worker that reads "
+                          "them", flush=True)
                 # Released, then looked at once more: an order queued as this worker was ending
                 # found the lock held, and started none of its own.
                 fcntl.flock(lock, fcntl.LOCK_UN)

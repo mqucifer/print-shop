@@ -79,9 +79,11 @@ class Loading:
     reads, as `BenchLoad.key` is."""
 
     def __init__(self, part: StudyPart, skin: float, core: float, joint: float | None = None,
-                 across_hole: bool = False, keyed: bool = False) -> None:
+                 across_hole: bool = False, keyed: bool = False,
+                 core_at_region: tuple[float, float, float] | None = None) -> None:
         self.seen: list[tuple[str, str]] = []
         self.skin, self.core, self.joint, self.across_hole = skin, core, joint, across_hole
+        self.core_at_region = core_at_region
         assembly = part.shaper.assembly
         assert assembly is not None
         placed = assembly.part("bar")
@@ -105,11 +107,16 @@ class Loading:
         joint = self.joint if self.joint is None or not candidate.regions else self.joint / 2
         over = across > 1.0 or core > 1.0 or (joint is not None and joint > 1.0)
         skin_at = HOLE_AT if self.across_hole else SKIN_AT[k]
+        core_at = CORE_AT[k]
+        if self.core_at_region is not None and candidate.regions:
+            # A region at the core's place moves its worst to another, 1 mm apart by case.
+            x, y, z = self.core_at_region
+            core_at = (x + k, y, z)
         numbers: dict[str, Any] = {"parts": {"bar": {
             "printed": True, "across_layers_pct": across, "across_limit_pct": 1.0,
             "across_at": self.placed(skin_at),
             "cores": [{"cell": "the part", "across_layers_pct": core, "across_limit_pct": 1.0,
-                       "across_at": self.placed(CORE_AT[k])}]}}}
+                       "across_at": self.placed(core_at)}]}}}
         if joint is not None:
             numbers["joints"] = {"bar+post": {"nearest_share": joint, "gives_first": "the bolt"}}
         return {"verdict": "FAIL" if over else "OK", "why": "made up", "numbers": numbers}
@@ -372,7 +379,8 @@ def test_a_joint_is_targeted_by_a_region_round_it_and_a_turn_only_where_allowed(
         ("read", {"why": "fewer walls", "settings": {"walls": 4}}), ("wait", {}),
         ("recommend", {"candidate": "c1", "reason": "passes"}))), part)
     (refused,) = _refused(kept)
-    assert refused.startswith("refused: turned") and "a turn of the part" not in refused
+    assert refused == ("refused: the request holds the part in its pose, 0,0,0: no other "
+                       "turn is read")
 
 
 # --------------------------------------------------------------------------
@@ -585,3 +593,127 @@ def test_a_region_round_a_place_is_at_it_and_one_elsewhere_isnt() -> None:
         return region.contains(point)
 
     assert aim.at_place(near, holds) and not aim.at_place(far, holds)
+
+
+# --------------------------------------------------------------------------
+# The review of mqucifer/print-shop#385
+# --------------------------------------------------------------------------
+
+
+def _no_answer_first(part: StudyPart) -> Loading:
+    """`load` with no answer for the defaults, and a pass for every other."""
+    loading = Loading(part, skin=0.6, core=3.0)
+    real = loading.__call__
+
+    def load(candidate: Candidate, sliced: Sliced, case: Case, out: Path) -> dict[str, Any]:
+        if candidate.name == DEFAULTS:
+            return {"verdict": "NO ANSWER", "why": "made up"}
+        return real(candidate, sliced, case, out)
+
+    part.loading = load
+    return loading
+
+
+@pytest.mark.parametrize("strategy", [Strategy(), None])
+def test_a_pose_the_request_holds_is_never_turned_whatever_the_strategy_knows(
+    part: StudyPart, strategy: Strategy | None,
+) -> None:
+    """The review's repro: --keep-pose, the defaults with no answer, so nothing is known of what
+    gives first, and a turn read, passed and recommended."""
+    part.may_turn = False
+    _no_answer_first(part)
+    result = run(StudyLoop(strategy=strategy, chat=Script(
+        ("read", {"why": "turned", "turn": list(AXIS_ALIGNED[1])}),
+        ("read", {"why": "more walls", "settings": {"walls": 3}}), ("wait", {}),
+        ("read", {"why": "fewer walls", "settings": {"walls": 1}}), ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "passes"}))), part)
+    refused = _refused(result)
+    assert refused and refused[0].startswith("refused: the request holds the part in its pose")
+    assert all(tuple(r.candidate.turn) == tuple(part.turn) for r in result.readings)
+    assert result.recommended == "c1"
+
+
+def test_a_later_fail_at_a_new_place_is_what_gives_first_there_too(part: StudyPart) -> None:
+    """The review: a fail at another place was taken as the defaults' own, by what it is alone,
+    so a region at the place it failed was refused."""
+    _with(part, skin=0.6, core=20.0, core_at_region=(10.0, 10.0, 5.0))
+    result = run(StudyLoop(chat=Script(
+        ("read", {"why": "a region at it", "regions": [
+            {"box": [[30, 0, 0], [50, 20, 10]], "infill": 40}]}), ("wait", {}),
+        ("read", {"why": "a region where c1 failed", "regions": [
+            {"box": [[0, 0, 0], [16, 20, 10]], "infill": 40}]}), ("wait", {}),
+        ("recommend", {"candidate": "none", "reason": "none passes"}))), part)
+    assert not _refused(result), [c.result for c in result.calls]
+    assert [g["at"] for g in result.gives_first] == [list(CORE_AT[0]), [10.0, 10.0, 5.0]]
+
+
+def test_a_twins_worst_point_is_taken_to_its_own_axes_by_its_own_placement(
+    part: StudyPart, tmp_path: Path,
+) -> None:
+    from print_shop.bench.assembly import read as read_assembly
+    from print_shop.study.loop import _aims, _State
+
+    path = tmp_path / "twins.json"
+    path.write_text(json.dumps({"parts": [
+        {"name": "bar", "file": "bar.step", "at": [100, 0, 0], "turn": [["z", 90]],
+         "layers": "z"},
+        {"name": "twin", "file": "bar.step", "at": [0, 200, 0], "layers": "z"}]}))
+    part.shaper.assembly, part.also = read_assembly(str(path)), ("twin",)
+    record = {"verdict": "FAIL", "numbers": {"parts": {
+        "bar": {"printed": True, "across_layers_pct": 0.5, "across_limit_pct": 1.0,
+                "across_at": [90.0, 45.0, 0.0]},
+        "twin": {"printed": True, "across_layers_pct": 1.5, "across_limit_pct": 1.0,
+                 "across_at": [45.0, 210.0, 0.0]}}}}
+    reading = Reading(Candidate(DEFAULTS, Settings()), Sliced(100, 10.0, OWN, {}))
+    reading.cases = [figures(record, "bar", CASES[0], ("twin",))]
+    state = _State(readings=[reading], calls=[])
+    state.finished.add(DEFAULTS)
+    (first,) = _aims(part, state)
+    assert first.part == "twin" and first.at == (45.0, 10.0, 0.0), "by the twin's own `at`"
+
+
+def test_a_read_whose_key_changed_as_it_was_read_isnt_kept(part: StudyPart) -> None:
+    """The review: the bench's image and code were read once a study, so a read by code changed
+    mid-study was kept under the key of the code before."""
+    loading, _ = _with(part, skin=0.6, core=3.0, keyed=True)
+    count = {"n": 0}
+
+    def moving(candidate: Candidate, sliced: Sliced, case: Case) -> str:
+        count["n"] += 1
+        return f"key {count['n']}"
+
+    loading.key = moving
+    part.known = MemoryKnown()
+    run(StudyLoop(chat=Script(("recommend", {"candidate": "none", "reason": "r"}))), part)
+    assert isinstance(part.known, MemoryKnown) and part.known.reads == {}
+
+
+def test_the_benchs_image_and_code_are_read_for_each_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "bar.step").write_text("bar")
+    (tmp_path / "assembly.json").write_text(json.dumps({"parts": [
+        {"name": "bar", "file": "bar.step", "layers": "z"}]}))
+    monkeypatch.setattr(host, "image_id", lambda image=host.IMAGE: "sha256:made-up")
+    code = {"now": "abc1234"}
+    monkeypatch.setattr(host, "code_version", lambda: code["now"])
+    load = BenchLoad(tmp_path / "assembly.json", "bar")
+    candidate, sliced = Candidate("c1", Settings(walls=3)), Sliced(100, 10.0, OWN, {"walls": 3})
+    before = load.key(candidate, sliced, CASES[0])
+    code["now"] = "def5678"
+    assert load.key(candidate, sliced, CASES[0]) != before
+
+
+def test_a_candidate_still_reading_is_never_recommended(part: StudyPart) -> None:
+    """The review's race: a reading's fields set, and its landing not yet taken."""
+    from concurrent.futures import Future
+
+    from print_shop.study.loop import _recommend, _State
+
+    base = Reading(Candidate(DEFAULTS, Settings()), Sliced(100, 10.0, OWN, {}))
+    ready = [Reading(Candidate(f"c{k}", Settings(walls=3)), Sliced(100, 10.0, OWN, {}),
+                     [CaseRead("standing", "OK", "")]) for k in (1, 2)]
+    state = _State(readings=[base, *ready], calls=[], own=2)
+    state.pending["c1"] = Future()
+    said, done = _recommend(StudyLoop(chat=Script()), state, {"candidate": "c1", "reason": "r"})
+    assert done is None and said.startswith("refused: c1 is still reading")

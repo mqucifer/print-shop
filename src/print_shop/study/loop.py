@@ -420,7 +420,9 @@ def read_candidate(part: StudyPart, candidate: Candidate,
             except Exception as exc:  # noqa: BLE001 - load failing is the case's answer, said
                 record = {"verdict": "NO ANSWER", "why": f"{type(exc).__name__}: {exc}"[:400]}
                 break
-        if case.name in keys:
+        # Kept only where its key is what it was as it began: the bench's image or code
+        # changed mid-read would key it as what it wasn't read by.
+        if case.name in keys and _key_of(part, candidate, sliced, case) == keys[case.name]:
             with contextlib.suppress(Exception):
                 part.known.put(keys[case.name], record,
                                f"{candidate.name} under {case.name}, in the study of {part.name} "
@@ -439,6 +441,18 @@ def read_candidate(part: StudyPart, candidate: Candidate,
         return reading
     reading.cases = [c for c in found if isinstance(c, CaseRead)]
     return reading
+
+
+def _key_of(part: StudyPart, candidate: Candidate, sliced: Sliced, case: Case) -> str | None:
+    """A case's key now, where its `load` gives one: None where it can't be said."""
+    keyer = getattr(part.loading, "key", None)
+    if not callable(keyer):
+        return None
+    try:
+        key = keyer(candidate, sliced, case)
+    except Exception:  # noqa: BLE001 - one that can't be keyed is kept by none
+        return None
+    return str(key) if key else None
 
 
 def _known(part: StudyPart, candidate: Candidate, sliced: Sliced
@@ -566,6 +580,7 @@ class _State:
     reads_made: int = 0
     firsts: dict[str, GivesFirst | None] = field(default_factory=dict)
     joints: list[Any] | None = None
+    places: dict[str, tuple[Callable[[Any], Any], list[Any]]] | None = None
 
     def done(self) -> list[Reading]:
         """The readings read through, in the candidates' order."""
@@ -588,10 +603,12 @@ class _State:
             self.land(name)
 
 
-def _own(part: StudyPart) -> Callable[[tuple[float, float, float]], tuple[float, float, float]]:
+def _own(part: StudyPart, whose: str | None = None
+         ) -> Callable[[tuple[float, float, float]], tuple[float, float, float]]:
     """A reply's point, in the assembly's axes, in the part's own: where the assembly places it
-    by its `at` and `turn`. As it is where there's no assembly."""
-    assembly, name = part.shaper.assembly, part.shaper.part
+    by its `at` and `turn`, or places `whose`, a part identical to it sharing its study. As it
+    is where there's no assembly."""
+    assembly, name = part.shaper.assembly, whose or part.shaper.part
     if assembly is None or name is None:
         return lambda p: p
     try:
@@ -636,16 +653,11 @@ def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
     since that fails, each once."""
     done = state.done()
     if state.joints is None:
-        from print_shop.bench.printed import Settings as _Settings
-        from print_shop.slicer.joints import round_joints
-        from print_shop.study.strategy import JOINT_REACH_MM
-
-        try:
-            state.joints = list(round_joints(
-                _Settings(walls=1), JOINT_REACH_MM, part.shaper.mesh, part.shaper.context,
-                part.shaper.assembly, part.shaper.part).regions)
-        except Exception:  # noqa: BLE001 - a part with no joints to place has none
-            state.joints = []
+        state.joints = _joints(part, part.shaper.part)
+    if state.places is None:
+        # Each identical part sharing the study: its points by its own placement, at its own
+        # joints, as the main part's are by its.
+        state.places = {name: (_own(part, name), _joints(part, name)) for name in part.also}
     own = _own(part)
     found: list[GivesFirst] = []
     seen: set[tuple[Any, ...]] = set()
@@ -654,11 +666,14 @@ def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
         if name != DEFAULTS and not reading.fails:
             continue
         if name not in state.firsts:
-            state.firsts[name] = gives_first(reading, own, state.joints, part.name)
+            state.firsts[name] = gives_first(reading, own, state.joints, part.name,
+                                             state.places)
         first = state.firsts[name]
         if first is None:
             continue
-        same = (first.what, first.way, first.place, first.joint, first.part, first.cell)
+        # Its place too: a fail at another place is what gives first there.
+        at = tuple(round(v, 1) for v in first.at) if first.at is not None else None
+        same = (first.what, first.way, first.place, first.joint, first.part, first.cell, at)
         if same not in seen:
             seen.add(same)
             found.append(first)
@@ -693,6 +708,19 @@ def _gate(loop: StudyLoop, part: StudyPart, state: _State) -> Gate:
             return ""
 
     return gate
+
+
+def _joints(part: StudyPart, whose: str | None) -> list[Any]:
+    """The regions round a part's joints, at the reach a point is at a joint within."""
+    from print_shop.bench.printed import Settings as _Settings
+    from print_shop.slicer.joints import round_joints
+    from print_shop.study.strategy import JOINT_REACH_MM
+
+    try:
+        return list(round_joints(_Settings(walls=1), JOINT_REACH_MM, part.shaper.mesh,
+                                 part.shaper.context, part.shaper.assembly, whose).regions)
+    except Exception:  # noqa: BLE001 - a part with no joints to place has none
+        return []
 
 
 def _strategy_said(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
@@ -938,6 +966,10 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
         return (f"refused: {state.own} candidates of your own is the most. Recommend one of "
                 "those read.")
     candidate = part.shaper.candidate(f"c{state.own + 1}", args)
+    if not part.may_turn and tuple(candidate.turn) != tuple(part.turn):
+        # Held whatever the strategy knows: with nothing answered it would allow any move.
+        raise ValueError(f"the request holds the part in its pose, {poses_said([part.turn])}: "
+                         "no other turn is read")
     try:
         part.limits.check(candidate, part.defaults, part.wall_sequence)
     except OutOfLimits as exc:
@@ -985,9 +1017,10 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
         try:
             found = read_candidate(part, candidate, state.cancel, _gate(loop, part, state))
             with state.lock:
-                reading.sliced, reading.cases = found.sliced, found.cases
-                reading.error, reading.ruled_out = found.error, found.ruled_out
-                reading.skipped = found.skipped
+                # What keeps it from passing first, then what it read.
+                reading.skipped, reading.error = found.skipped, found.error
+                reading.ruled_out = found.ruled_out
+                reading.cases, reading.sliced = found.cases, found.sliced
         finally:
             with state.lock:
                 state.finished.add(name)
@@ -1065,6 +1098,8 @@ def _recommend(loop: StudyLoop, state: _State, args: dict[str, Any],
         return (f"refused: read at least {loop.least_own} candidates of your own first "
                 f"({state.own} so far): the study is of the settings, not the defaults "
                 "restated", None)
+    if chosen in state.pending:
+        return (f"refused: {chosen} is still reading: `wait` for it first", None)
     if chosen != "none":
         reading = names.get(chosen)
         if reading is None:
