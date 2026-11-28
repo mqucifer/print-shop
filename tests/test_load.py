@@ -1716,3 +1716,24 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     assert load.refined(solid, solid, 20.0) == []
     none = _read_with({"cell_mm": 0, "across_layers_pct": 0.55})
     assert load.refined(none, none, 20.0) == []
+
+
+def test_a_held_face_s_coarser_mesh_is_coarser_there_too() -> None:
+    """mqucifer/print-shop#363's review: a printed part's held faces were meshed at the same
+    size on both meshes, so the second check there read gmsh's spread at one size, not the
+    mesh's own. The coarser mesh's held size is `COARSER` times the finer's, as its refined
+    places are (`coarser_refine`); its zone's depth the same."""
+    from types import SimpleNamespace
+
+    fine = SimpleNamespace(size=5.0, finest_cell=lambda: 1.357, held_scale=1.0)
+    held = load._Model.held_mesh(fine)  # type: ignore[arg-type]
+    assert held is not None
+    near, deep = held
+    coarse = SimpleNamespace(size=7.5, finest_cell=lambda: 1.357, held_scale=1.0)
+    load.coarser(coarse, ([], 0))  # type: ignore[arg-type]
+    assert coarse.held_scale == load.COARSER
+    held_coarse = load._Model.held_mesh(coarse)  # type: ignore[arg-type]
+    assert held_coarse is not None
+    near_coarse, deep_coarse = held_coarse
+    assert near_coarse == pytest.approx(load.COARSER * near)
+    assert deep_coarse == pytest.approx(deep)

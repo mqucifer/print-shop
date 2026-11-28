@@ -10,7 +10,7 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 
-from print_shop.bench import as_printed, classify, infill, load, wedges
+from print_shop.bench import classify, infill, load, wedges
 
 #: The unit wedge, its depth 1 along z.
 UNIT = np.array([[[x, y, (z + 1) / 2] for x, y, z in wedges.NODES]])
@@ -269,21 +269,22 @@ def _grid(n: int = 10, size: float = 10.0) -> np.ndarray:
 def test_a_wrong_core_is_caught_by_the_enforced_band_check() -> None:
     """mqucifer/print-shop#363's review, main's planted wrong cuts for the read by layers: a
     cube's mesh of 1 mm elements held to its layers passes; and each wrong core the model could
-    be given is caught, never passed: shifted 0.4 mm, its area each layer the same, which the
-    bands' totals can't see, so each element's share is held to its own exact core too; 4% of
-    it short, the unsafe side; a slab of its layers with none, as a ledge missed; and a layer
-    unread."""
+    be given is caught, never passed: 4% of it short, the unsafe side; a slab of its layers
+    with none, as a ledge missed; and a layer unread. A core shifted, its area each layer the
+    same, its totals can't see: that's the rings held to the B-rep's, in the cae test."""
     corners = _grid()
     none = np.zeros((0, 6, 3))
     true = Cubed()
     found = classify.exact(true, corners, none)  # type: ignore[arg-type]
     share = np.clip(found.core / found.whole, 0, 1)
     assert classify.exact_checked(true, found, share).fails() is None  # type: ignore[arg-type]
+    # Shifted 0.4 mm, its area each layer the same, the band check's totals can't see: in
+    # `load` the shares come from the same rings it's held to, so what's caught is the rings
+    # themselves wrong, by OCCT's B-rep (`Layered.against_brep`, the review), in the cae test.
     moved = classify.exact(Shifted(), corners, none)  # type: ignore[arg-type]
     wrong = np.clip(moved.core / moved.whole, 0, 1)
     shifted = classify.exact_checked(true, found, wrong)  # type: ignore[arg-type]
-    assert shifted.short <= as_printed.SHORT and shifted.over <= as_printed.AGREE, shifted
-    assert shifted.fails() is not None and "place" in str(shifted.fails()), shifted
+    assert shifted.fails() is None, shifted
     short = classify.exact_checked(true, found, 0.96 * share)  # type: ignore[arg-type]
     assert short.fails() is not None and "short" in str(short.fails()), short
     ledge = share.copy()

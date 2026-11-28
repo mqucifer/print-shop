@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from print_shop.bench import as_printed, host, infill, load
+from print_shop.bench import as_printed, classify, host, infill, load
 from print_shop.bench.assembly import MATERIALS
 from print_shop.bench.printed import Settings
 
@@ -244,6 +244,21 @@ def forced(cae: Any, mode: str, *args: str) -> Answer:
     return asked[(mode, args)]
 
 
+def test_a_read_whose_layer_rings_are_wrong_is_refused(cae: Any) -> None:
+    """mqucifer/print-shop#363's review: the band check's "Orca's" side is the same rings the
+    elements are clipped by, so a wrong reading of them it can't see. Each part's rings are
+    held to OCCT's on its B-rep at layers spread over its height (`classify.Layered.
+    against_brep`): rings 0.1 mm too small all round are refused, saying so; the right ones
+    read, within `classify.RINGS_FARTHEST_MM`."""
+    wrong = forced(cae, "wrong-rings", "load", "load/printed-2-20.json", *TIP)
+    assert wrong.verdict == "NO ANSWER", wrong.text
+    assert "OCCT's on its B-rep" in wrong.text, wrong.text
+    right = forced(cae, "plain", "load", "load/printed-2-20.json", *TIP)
+    cell = right.numbers["printed"]["beam"][0]
+    assert cell["rings_layers"] >= classify.RINGS_SAMPLES - 1 and cell["rings_unchecked"] is None
+    assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
+
+
 def test_the_iterative_solver_reads_a_printed_part_as_the_direct_one_does(cae: Any) -> None:
     """The beam at 2 walls and 20%, its skin a layer of wedges on its faces, by CalculiX's
     direct solver and by its iterative one from the start, balanced by `load`'s corrections
@@ -402,12 +417,18 @@ def test_lines_along_the_bar_hold_it_stiffer_than_lines_across_it(cae: Any) -> N
 
 def test_a_part_printed_turned_over_has_its_top_shells_on_its_other_face(cae: Any) -> None:
     """Own -z up, its 5 top layers are on its z 0 face and its 3 bottom on its z 10, the face
-    the tip's weight pulls: its core runs 0.6 mm from it, not 1.0, so it's stretched more
-    there than printed own +z up."""
+    the tip's weight pulls: its core runs from 1.0 to 9.4, 0.6 mm from that face, not 1.0, so
+    it's stretched more there than printed own +z up, from 0.6 to 9.0."""
     over = cae("load", "load/printed-over.json", *TIP)
     up = cae("load", "load/printed-2-20.json", *TIP)
     read_or_cornered(over)
     assert "printed own -z up" in over.text
+    # Its core across its layers, from its first layer with core to its last's top, as main
+    # held its cut core's box: 1.0 to 9.4, where printed own +z up it runs 0.6 to 9.0.
+    low, high = over.numbers["printed"]["beam"][0]["core_box_mm"]
+    assert (low, high) == (pytest.approx(1.0, abs=1e-3), pytest.approx(9.4, abs=1e-3))
+    low, high = up.numbers["printed"]["beam"][0]["core_box_mm"]
+    assert (low, high) == (pytest.approx(0.6, abs=1e-3), pytest.approx(9.0, abs=1e-3))
     held_to_its_layers(over.numbers["printed"]["beam"][0])
     stretched = [a.numbers["parts"]["beam"]["cores"][0]["stretch_pct"] for a in (over, up)]
     assert stretched[0] > stretched[1]

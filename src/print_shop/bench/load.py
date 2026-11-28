@@ -651,6 +651,9 @@ class _Model:
         #: worst cell held too few elements for its reading to be its cell's (`refined`,
         #: mqucifer/print-shop#363).
         self.refine_at: list[Refine] = []
+        #: How many times the finer mesh's size its held faces are meshed at: `COARSER` on the
+        #: coarser mesh (`coarser`).
+        self.held_scale = 1.0
         #: Each mixed or core element's step of core share, 0 for skin, `classify.STEPS` for
         #: core, -1 for a part read solid; and each printed part's cells as read (`_classify`).
         self.element_step: np.ndarray | None = None
@@ -809,7 +812,9 @@ class _Model:
         cell = self.finest_cell()
         if cell is None:
             return None
-        near = max(HELD_CELLS * cell, HELD_FINEST)
+        # The coarser mesh coarser there too (`coarser`), so its second check reads the mesh
+        # (mqucifer/print-shop#363's review).
+        near = max(HELD_CELLS * cell, HELD_FINEST) * getattr(self, "held_scale", 1.0)
         if near >= self.size:
             return None
         # Past the zone the part isn't judged within (`held_zone_mm`) by its own depth again,
@@ -1000,7 +1005,10 @@ class _Model:
             bands = classify.exact_checked(layered, found, held, classify.band_for(self.size))
             # The mesh held to Orca's layers, or nothing is read (mqucifer/print-shop#363's
             # review: computed and never enforced, a part would read stronger than printed).
-            wrong = bands.fails()
+            # And its rings themselves, held to OCCT's B-rep, apart from them (the review: the
+            # band check's "Orca's" side is the same rings, so it can't see them wrong).
+            rings = layered.against_brep()
+            wrong = bands.fails() or rings.fails()
             if wrong is not None:
                 raise NoAnswer(
                     f"the part {part.name} can't be read as printed at a mesh of at most "
@@ -1011,6 +1019,10 @@ class _Model:
             curved = float(self._curved_volumes([elements[i] for i in mine]).sum())
             straight_short = 100 * (curved - float(found.whole.sum())) / curved if curved else 0
             said = []
+            cored = np.flatnonzero(found.layer_core > 1e-9)
+            core_box = ([round(layered.low + int(cored.min()) * layered.height, 3),
+                         round(min(layered.low + (int(cored.max()) + 1) * layered.height,
+                                   layered.high), 3)] if len(cored) else None)  # fmt: skip
             for c in np.unique(read.cells):
                 cell = layered.cells[int(c)]
                 in_cell = read.cells == c
@@ -1024,6 +1036,9 @@ class _Model:
                     "bottom_mm": round(cell.bottom_mm, 3),
                     "volume_mm3": round(found.cell_whole.get(int(c), 0.0), 1),
                     "core_mm3": round(found.cell_core.get(int(c), 0.0), 1),
+                    # Where its core is across the part's layers, in its own axes: from the
+                    # first layer with core to the last's top, as Orca's shells leave it.
+                    "core_box_mm": core_box,
                     "wedges": int((skin_layer.cells == c).sum()),
                     "wedges_mm3": round(float(wedge_volume[skin_layer.cells == c].sum()), 1),
                     "covered_mm3": round(float((found.in_wedges - found.wedges_core)[
@@ -1065,7 +1080,10 @@ class _Model:
                     "faces": skin_layer.triangles, "part_wedges": len(skin_layer.wedges),
                     "band_short_pct": round(100 * bands.short, 2),
                     "band_over_pct": round(100 * bands.over, 2),
-                    "band_misplaced_pct": round(100 * bands.misplaced, 2),
+                    "rings_layers": rings.layers,
+                    "rings_farthest_mm": round(rings.farthest_mm, 4),
+                    "rings_area_pct": round(rings.area_pct, 3),
+                    "rings_unchecked": rings.unchecked,
                 })
             self.printed_cells[part.name] = said
         self.element_step = steps
@@ -4013,6 +4031,8 @@ def coarser(model: _Model, of: tuple[list[Any], int] | None) -> None:
     one's given: meshed on them from the start, each at the size that meshes it."""
     if of is not None:
         model.closes, model.tight, model.local_scale = list(of[0]), of[1], 1.0
+        # Its held faces meshed `COARSER` times the finer's size, as it is elsewhere.
+        model.held_scale = COARSER
 
 
 def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> dict[str, Any]:
@@ -4824,10 +4844,15 @@ def _as_printed(assembly: Assembly, report: Report, printed: dict[str, list[dict
                 f"layers' core in {cell['bands']} bands {cell['band_mm']:g} mm thick, short by "
                 f"{cell['band_short_pct']:.1f}% of a band at most, within "
                 f"{100 * as_printed.SHORT:.0f}%, and over by {cell['band_over_pct']:.1f}%, "
-                f"within {100 * as_printed.AGREE:.0f}%, and in the wrong place by "
-                f"{cell.get('band_misplaced_pct', 0.0):.1f}%, element by element, within "
-                f"{100 * as_printed.SHORT:.0f}%; its skin's strain read at its wedges' and "
-                f"its elements' own points, and its core's averaged over its own cell, "
+                f"within {100 * as_printed.AGREE:.0f}%"
+                + (f"; its layers' rings OCCT's on its B-rep at {cell['rings_layers']} layers "
+                   f"within {cell['rings_farthest_mm']:.3f} mm and {cell['rings_area_pct']:.2f}% "
+                   f"of area, held to {classify.RINGS_FARTHEST_MM:g} mm and "
+                   f"{classify.RINGS_AREA_PCT:g}%" if not cell.get("rings_unchecked") else
+                   f"; its layers' rings not held to OCCT's B-rep, as {cell['rings_unchecked']}")
+                + "; "
+                + "its skin's strain read at its wedges' and "
+                "its elements' own points, and its core's averaged over its own cell, "
                 + (f"{cell['cell_mm']:.2f} mm each way" if cell.get("cell_mm") else "its lines'")
                 + ", over what of it is core: its stiffness is its cell's mean, so a peak "
                 "finer than that, as a held face's corner makes on a fine mesh, isn't one "

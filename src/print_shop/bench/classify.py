@@ -342,6 +342,42 @@ class Layered:
             found[k] = min(near) if near else float("inf")
         return np.asarray(np.hypot(found, past))
 
+    def against_brep(self, samples: int | None = None) -> RingsCheck:
+        """Its layers' rings, as GEOS reads them from the mesh Orca slices, held to OCCT's on
+        its B-rep (`as_printed.layer_core`), at `samples` layers spread over its height, each
+        its own rings, not a layer standing for it (mqucifer/print-shop#363's review): the
+        band check's "Orca's" side is the same rings the elements are clipped by, so a wrong
+        reading of them it can't see; this, from another library on another shape, can. For
+        a part with no regions, as OCCT's reading takes one cell's settings and no islands;
+        else not checked so, and said."""
+        import shapely
+
+        samples = samples or RINGS_SAMPLES
+        if self.regions:
+            return RingsCheck(0, 0.0, 0.0, "it has regions of its own settings")
+        cell = self.cells[0]
+        walls, top, bottom = self._key(cell)
+        opening = as_printed.open_radius(self.line, self.height)
+        margin = as_printed.MARGIN * as_printed.wall_thickness(1, self.line, self.height)
+        farthest = area = 0.0
+        read = 0
+        for k in sorted({int(k) for k in np.linspace(0, self.count - 1, samples)}):
+            at = self.low + (k + 0.5) * self.height
+            ours = _shape_of(self.sparse(k, cell) or [])
+            got = as_printed.layer_core(self.part, self.layers, at, walls, top, bottom, self.up,
+                                        opening, margin)  # fmt: skip
+            theirs = shapely.Polygon() if got is None or got[0] is None else _brep_shape(got[0])
+            if ours.is_empty and theirs.is_empty:
+                read += 1
+                continue
+            if ours.is_empty or theirs.is_empty:
+                return RingsCheck(read + 1, float("inf"), 100.0, None)
+            farthest = max(farthest, float(shapely.hausdorff_distance(ours.boundary,
+                                                                      theirs.boundary)))
+            area = max(area, abs(ours.area - theirs.area) / max(theirs.area, 1e-12) * 100)
+            read += 1
+        return RingsCheck(read, farthest, area, None)
+
     def islands(self) -> tuple[tuple[slices.Mesh, float], ...]:
         """Each island region's mesh, a region with walls of its own but a band of layers, and
         the ring of walls each side of its faces."""
@@ -863,9 +899,6 @@ class Bands:
     short: float
     over: float
     unread: int
-    #: The most of a band's volume whose core is in the wrong place: each element's share as
-    #: the model has it against its own exact core by the rings, element by element.
-    misplaced: float = 0.0
     #: The most a layer read on its own, the farthest in its band from the one standing for
     #: it, differs from it in core, as a share of the layer.
     strided: float = 0.0
@@ -888,11 +921,6 @@ class Bands:
             return (f"a layer of its read by another standing for it differs from its own core "
                     f"by {100 * self.strided:.1f}% of the layer, past "
                     f"{100 * as_printed.SHORT:.0f}%: its section moved between them")
-        if self.misplaced > as_printed.SHORT:
-            return (f"its mesh's core is in the wrong place in a band of its layers by "
-                    f"{100 * self.misplaced:.1f}% of the band, past "
-                    f"{100 * as_printed.SHORT:.0f}%, element by element against its layers' "
-                    "rings, though the band's total may hold")
         return None
 
 
@@ -1042,8 +1070,9 @@ def exact_checked(layered: Layered, found: Exact, share: np.ndarray, band: float
     (mqucifer/print-shop#363): in each band, each element's `share` of its core spread over
     its volume in each of its layers, less the skin's wedges' volume there, against Orca's own
     core there, its rings' area; what's short and over as a share of the band's volume. Its
-    whole skin: the wedges, and what of each element is skin by its share. And what of each
-    band's core is in the wrong place, element by element (`Bands.misplaced`)."""
+    whole skin: the wedges, and what of each element is skin by its share. Held to the same
+    rings the elements are clipped by, so a wrong reading of the rings it can't see: that's
+    `Layered.against_brep`'s."""
     count = max(1, round((layered.high - layered.low) / band))
     each = max(1, math.ceil(layered.count / count))
     rows = found.spans
@@ -1058,16 +1087,9 @@ def exact_checked(layered: Layered, found: Exact, share: np.ndarray, band: float
     ratio = np.where(full, whole, 1.0)
     short = float(np.max(np.where(full, (orca - mesh) / ratio, 0.0), initial=0.0))
     over = float(np.max(np.where(full, (mesh - orca) / ratio, 0.0), initial=0.0))
-    # Element by element: the model's share of each against its own exact core, skin under
-    # its wedges counted as the solid there is, spread over its bands as its volume is. A
-    # core in the wrong place, its area each layer the same, holds the totals but not this.
-    own = np.clip(found.core + found.in_wedges - found.wedges_core, 0.0, found.whole)
-    apart = np.abs(share * found.whole - own) / np.maximum(found.whole, 1e-12)
-    wrong = np.bincount(bands, weights=volume * apart[element], minlength=count)
-    misplaced = float(np.max(np.where(full, wrong / ratio, 0.0), initial=0.0))
     strided = _strided(layered, found, where, count)
     return Bands(int(full.sum()), max(short, 0.0), max(over, 0.0), len(layered.unread),
-                 misplaced, strided)
+                 strided)
 
 
 def _strided(layered: Layered, found: Exact, where: np.ndarray, count: int) -> float:
@@ -1100,16 +1122,7 @@ def _strided(layered: Layered, found: Exact, where: np.ndarray, count: int) -> f
 def _apart(one: list[np.ndarray], other: list[np.ndarray]) -> float:
     """The area in one set of rings and not the other, each by the even-odd rule: what a
     layer standing for another moved, shrank or grew by, a section moved alike in area too."""
-    import shapely
-
-    def shape(rings: list[np.ndarray]) -> Any:
-        found: Any = shapely.Polygon()
-        for ring in rings:
-            if len(ring) >= 3:
-                found = found.symmetric_difference(shapely.Polygon(ring).buffer(0))
-        return found
-
-    return float(shape(one).symmetric_difference(shape(other)).area)
+    return float(_shape_of(one).symmetric_difference(_shape_of(other)).area)
 
 
 def _edge_of(where: np.ndarray, axis: int, core_at: Callable[[np.ndarray], np.ndarray],
@@ -1128,6 +1141,62 @@ def _edge_of(where: np.ndarray, axis: int, core_at: Callable[[np.ndarray], np.nd
         ended = np.flatnonzero(going)[stops]
         found[ended] = way * (k - 0.5) * step
         going[ended] = False
+    return found
+
+
+#: How many of a part's layers its rings are held to OCCT's B-rep at (`Layered.against_brep`),
+#: and how far: the largest distance between their outlines, as `BRepMesh` holds its 0.003 mm
+#: deflection only where it samples a B-spline face, 0.018 mm off it on a bowed bar at Orca's
+#: own parameters, which Orca prints too, their outlines 0.033 mm apart; and their areas, in %.
+RINGS_SAMPLES = 12
+RINGS_FARTHEST_MM = 0.04
+RINGS_AREA_PCT = 0.1
+
+
+@dataclass
+class RingsCheck:
+    """A part's layers' rings held to OCCT's B-rep (`Layered.against_brep`): how many layers,
+    the largest distance between their outlines in mm, their areas apart in %, and why not
+    checked, where it isn't."""
+
+    layers: int
+    farthest_mm: float
+    area_pct: float
+    unchecked: str | None
+
+    def fails(self) -> str | None:
+        """Why its rings aren't the B-rep's, or None where they are or it isn't checked."""
+        if self.unchecked is not None:
+            return None
+        if self.farthest_mm > RINGS_FARTHEST_MM or self.area_pct > RINGS_AREA_PCT:
+            return (f"its layers' core rings, read from the mesh Orca slices, are "
+                    f"{self.farthest_mm:.3f} mm from OCCT's on its B-rep at their farthest and "
+                    f"{self.area_pct:.2f}% apart in area, over {self.layers} layers, past "
+                    f"{RINGS_FARTHEST_MM:g} mm and {RINGS_AREA_PCT:g}%")
+        return None
+
+
+def _shape_of(rings: list[np.ndarray]) -> Any:
+    """Rings as one Shapely geometry, by the even-odd rule."""
+    import shapely
+
+    found: Any = shapely.Polygon()
+    for ring in rings:
+        if len(ring) >= 3:
+            found = found.symmetric_difference(shapely.Polygon(ring).buffer(0))
+    return found
+
+
+def _brep_shape(face: Any) -> Any:
+    """An OCCT face's wires as one Shapely geometry, by the even-odd rule, finely discretised."""
+    import shapely
+
+    found: Any = shapely.Polygon()
+    for f in face.Faces:
+        for wire in f.Wires:
+            points = wire.discretize(Deflection=1e-4)
+            found = found.symmetric_difference(
+                shapely.Polygon([(p.x, p.y) for p in points]).buffer(0))
     return found
 
 
