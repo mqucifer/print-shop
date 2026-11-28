@@ -359,7 +359,7 @@ class Layered:
         walls, top, bottom = self._key(cell)
         opening = as_printed.open_radius(self.line, self.height)
         margin = as_printed.MARGIN * as_printed.wall_thickness(1, self.line, self.height)
-        farthest = area = 0.0
+        farthest = area = apart = 0.0
         read = 0
         for k in sorted({int(k) for k in np.linspace(0, self.count - 1, samples)}):
             at = self.low + (k + 0.5) * self.height
@@ -371,12 +371,14 @@ class Layered:
                 read += 1
                 continue
             if ours.is_empty or theirs.is_empty:
-                return RingsCheck(read + 1, float("inf"), 100.0, None)
+                return RingsCheck(read + 1, float("inf"), 100.0, None, float("inf"))
             farthest = max(farthest, float(shapely.hausdorff_distance(ours.boundary,
                                                                       theirs.boundary)))
             area = max(area, abs(ours.area - theirs.area) / max(theirs.area, 1e-12) * 100)
+            length = max(ours.length, theirs.length, 1e-9)
+            apart = max(apart, float(ours.symmetric_difference(theirs).area) / length)
             read += 1
-        return RingsCheck(read, farthest, area, None)
+        return RingsCheck(read, farthest, area, None, apart)
 
     def islands(self) -> tuple[tuple[slices.Mesh, float], ...]:
         """Each island region's mesh, a region with walls of its own but a band of layers, and
@@ -961,11 +963,15 @@ class Exact:
     #: Each layer's core by Orca's rings, where the layer is one cell; else its elements'.
     layer_core: np.ndarray
     layer_wedges: np.ndarray
-    #: Each element's volume in each layer, as (element, layer, mm³) rows.
+    #: Each element's volume in each layer, and its core there, as (element, layer, mm³, core
+    #: mm³) rows.
     spans: np.ndarray
     #: Whether a region cut a layer across its plane, where each element's part in it is its
     #: section's middle's cell.
     in_plane: bool
+    #: What of each element a wedge covers that isn't core, in each layer, as (element, layer,
+    #: mm³) rows: with its core there, where its share of core lies (`exact_checked`).
+    covered_spans: np.ndarray
 
 
 def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
@@ -985,7 +991,8 @@ def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
     cell_core: dict[int, float] = {}
     layer_core = np.zeros(layered.count)
     layer_wedges = np.zeros(layered.count)
-    spans: list[tuple[int, int, float]] = []
+    spans: list[tuple[int, int, float, float]] = []
+    covered_spans: list[np.ndarray] = []
     in_plane = any(not isinstance(r.shape, Layers) for r, _ in layered.regions)
     e_low, e_high = corners[..., axis].min(axis=1), corners[..., axis].max(axis=1)
     w_low = prisms[..., axis].min(axis=1) if len(prisms) else np.zeros(0)
@@ -1025,7 +1032,8 @@ def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
                 cell_core[int(c)] = cell_core.get(int(c), 0.0) + float((held * span)[its].sum())
             whole[mine] += size * span
             core[mine] += held * span
-            spans += [(int(e), k, float(v)) for e, v in zip(mine, size * span, strict=True)]
+            spans += [(int(e), k, float(v), float(c))
+                      for e, v, c in zip(mine, size * span, held * span, strict=True)]
             alone = len(np.unique(cells)) == 1 and not in_plane
             layer_core[k] = (areas.rings_area(rings(k, int(cells[0]))) * (top - bottom)
                              if alone else float((held * span).sum()))  # fmt: skip
@@ -1059,27 +1067,47 @@ def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
                 its = cells == c
                 cored[its] = areas.inside_rings(both[its], cb[its], rings(k, int(c)))
             np.add.at(in_wedges, e, shared * span)
+            covered_spans.append(np.column_stack([e, np.full(len(e), k),
+                                                  (shared - cored) * span]))
             np.add.at(wedges_core, e, cored * span)
     return Exact(whole, core, in_wedges, wedges_core, cell_whole, cell_core, layer_core,
-                 layer_wedges, np.array(spans).reshape(-1, 3), in_plane)
+                 layer_wedges, np.array(spans).reshape(-1, 4), in_plane,
+                 np.concatenate(covered_spans) if covered_spans else np.zeros((0, 3)))
 
 
 def exact_checked(layered: Layered, found: Exact, share: np.ndarray, band: float = BAND,
                   ) -> Bands:
     """The mesh's core held to Orca's, band by band of the part's layers, `band` thick, exactly
     (mqucifer/print-shop#363): in each band, each element's `share` of its core spread over
-    its volume in each of its layers, less the skin's wedges' volume there, against Orca's own
-    core there, its rings' area; what's short and over as a share of the band's volume. Its
-    whole skin: the wedges, and what of each element is skin by its share. Held to the same
-    rings the elements are clipped by, so a wrong reading of the rings it can't see: that's
-    `Layered.against_brep`'s."""
+    its layers as its own core and what its wedges cover lie in them, exactly, less the skin's
+    wedges' volume there, against Orca's own core there, its rings' area; what's short and over
+    as a share of the band's volume. Its whole skin: the wedges, and what of each element is
+    skin by its share. An element's share is spread as its core lies, not by its volume, so
+    the check reads its share, not its smearing over its own height: spread by volume, a
+    bowed plate's shells covered in a few of an element's layers by a band's edge read one
+    band short and the next over by as much as they cover, past `as_printed.SHORT` on a real
+    leg's thin foot (mqucifer/print-shop#363). An element with no core or cover is spread by
+    its volume. Held to the same rings the elements are clipped by, so a wrong reading of the
+    rings it can't see: that's `Layered.against_brep`'s."""
     count = max(1, round((layered.high - layered.low) / band))
     each = max(1, math.ceil(layered.count / count))
     rows = found.spans
     element, layer, volume = rows[:, 0].astype(int), rows[:, 1].astype(int), rows[:, 2]
     bands = np.minimum(layer // each, count - 1)
     whole = np.bincount(bands, weights=volume, minlength=count)
-    mesh = np.bincount(bands, weights=volume * share[element], minlength=count)
+    # Each element's share of core, spread over its layers as its core and cover lie there.
+    cover = found.covered_spans
+    c_element = cover[:, 0].astype(int)
+    c_bands = np.minimum(cover[:, 1].astype(int) // each, count - 1)
+    lies = found.core + np.bincount(c_element, weights=cover[:, 2], minlength=len(found.core))
+    held = share * found.whole
+    some = lies > 1e-12
+    spread = np.where(some[element], rows[:, 3] / np.where(some, lies, 1.0)[element],
+                      volume / np.maximum(found.whole, 1e-12)[element])
+    mesh = np.bincount(bands, weights=held[element] * spread, minlength=count)
+    mesh += np.bincount(c_bands, weights=np.where(
+        some[c_element], held[c_element] * cover[:, 2] / np.where(some, lies, 1.0)[c_element],
+        0.0), minlength=count)  # fmt: skip
     where = np.minimum(np.arange(layered.count) // each, count - 1)
     mesh -= np.bincount(where, weights=found.layer_wedges, minlength=count)
     orca = np.bincount(where, weights=found.layer_core, minlength=count)
@@ -1147,32 +1175,41 @@ def _edge_of(where: np.ndarray, axis: int, core_at: Callable[[np.ndarray], np.nd
 #: How many of a part's layers its rings are held to OCCT's B-rep at (`Layered.against_brep`),
 #: and how far: the largest distance between their outlines, as `BRepMesh` holds its 0.003 mm
 #: deflection only where it samples a B-spline face, 0.018 mm off it on a bowed bar at Orca's
-#: own parameters, which Orca prints too, their outlines 0.033 mm apart; and their areas, in %.
+#: own parameters, which Orca prints too, their outlines 0.033 mm apart. Only that: their mean
+#: distance and their areas apart are said, not held. A shell's edge lies where the section
+#: its shells' depth above or below meets a sloped face, so the mesh's chord, across the
+#: layers, moves it along them by the chord over the slope, which Orca prints too: on planted
+#: plates 2 and 2.5 mm thick, bowed along their layers, their rings 0.020 and 0.011 mm from
+#: OCCT's at the farthest read 0.0093 and 0.0054 mm on the mean, past `layers_bound`'s 0.005
+#: on thick parts, and 0.75% and 1.28% apart in area, a thin core's area the same gap's as
+#: many times more as it's thinner. A wrong reading is farther: a shell's strip lost, 1.151 mm;
+#: rings 0.1 mm small, 0.1 mm (mqucifer/print-shop#363).
 RINGS_SAMPLES = 12
 RINGS_FARTHEST_MM = 0.04
-RINGS_AREA_PCT = 0.1
 
 
 @dataclass
 class RingsCheck:
     """A part's layers' rings held to OCCT's B-rep (`Layered.against_brep`): how many layers,
-    the largest distance between their outlines in mm, their areas apart in %, and why not
-    checked, where it isn't."""
+    the largest distance between their outlines in mm, held to `RINGS_FARTHEST_MM`; the largest
+    of their mean distances and of their areas apart in %, said; and why not checked, where it
+    isn't."""
 
     layers: int
     farthest_mm: float
     area_pct: float
     unchecked: str | None
+    apart_mm: float = 0.0
 
     def fails(self) -> str | None:
         """Why its rings aren't the B-rep's, or None where they are or it isn't checked."""
         if self.unchecked is not None:
             return None
-        if self.farthest_mm > RINGS_FARTHEST_MM or self.area_pct > RINGS_AREA_PCT:
+        if self.farthest_mm > RINGS_FARTHEST_MM:
             return (f"its layers' core rings, read from the mesh Orca slices, are "
-                    f"{self.farthest_mm:.3f} mm from OCCT's on its B-rep at their farthest and "
-                    f"{self.area_pct:.2f}% apart in area, over {self.layers} layers, past "
-                    f"{RINGS_FARTHEST_MM:g} mm and {RINGS_AREA_PCT:g}%")
+                    f"{self.farthest_mm:.3f} mm from OCCT's on its B-rep at their farthest "
+                    f"({self.apart_mm:.4f} mm on the mean, {self.area_pct:.2f}% apart in area), "
+                    f"over {self.layers} layers, past {RINGS_FARTHEST_MM:g} mm")
         return None
 
 

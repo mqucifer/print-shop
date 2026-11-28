@@ -340,3 +340,15 @@ def test_a_core_point_is_read_over_its_cell_in_its_layers_plane_at_its_own_heigh
     read = classify.in_plane_averaged(where, spiked, weights, cell, up=2, step=step)
     # Its cell's square holds 16 places at its height, the spike one of them.
     assert read[:, 0, 0].max() == pytest.approx(1e-2 / 16, rel=1e-9)
+
+
+def test_a_parts_rings_are_held_to_the_b_rep_by_their_outlines_farthest_gap() -> None:
+    """mqucifer/print-shop#363: a thin bowed plate's rings, 0.011 mm from OCCT's at their
+    farthest, read 0.0054 mm on the mean and 1.28% apart in area, the mesh's chord along a
+    gently sloped face, which Orca prints too: held by their farthest gap, the others said. A
+    shell's strip lost, 1.151 mm, and rings 0.1 mm small are refused."""
+    thin = classify.RingsCheck(12, 0.011, 1.28, None, 0.0054)
+    assert thin.fails() is None
+    lost = classify.RingsCheck(12, 1.151, 4.38, None, 0.34)
+    assert lost.fails() is not None and "on the mean" in str(lost.fails())
+    assert classify.RingsCheck(12, 0.1, 0.4, None, 0.1).fails() is not None

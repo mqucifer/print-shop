@@ -10,7 +10,7 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 
-from print_shop.bench import classify, infill, load, wedges
+from print_shop.bench import as_printed, classify, infill, load, wedges
 
 #: The unit wedge, its depth 1 along z.
 UNIT = np.array([[[x, y, (z + 1) / 2] for x, y, z in wedges.NODES]])
@@ -351,3 +351,42 @@ def test_a_layer_standing_for_others_is_checked_against_their_own_rings() -> Non
     read = classify.exact(moving, corners, none)  # type: ignore[arg-type]
     shares = np.clip(read.core / read.whole, 0, 1)
     assert classify.exact_checked(moving, read, shares).fails() is not None  # type: ignore[arg-type]
+
+
+def _slab(low: float, high: float, boxes: list[tuple[float, float, float, float]]) -> np.ndarray:
+    """Wedges standing straight from `low` to `high`, two to each `(x0, y0, x1, y1)` box."""
+    found = []
+    for x0, y0, x1, y1 in boxes:
+        for tri in (((x0, y0), (x1, y0), (x1, y1)), ((x0, y0), (x1, y1), (x0, y1))):
+            found.append([[x, y, low] for x, y in tri] + [[x, y, high] for x, y in tri])
+    return np.array(found, dtype=float)
+
+
+def test_an_elements_share_is_held_to_its_bands_as_its_core_and_cover_lie_in_them() -> None:
+    """mqucifer/print-shop#363, a real leg's thin foot refused: elements 1.25 mm tall across a
+    band's edge, their skin all round covered by wedges in three of their layers below it, as a
+    bowed plate's shells. Spread by its volume, an element's share read the band below short
+    of Orca's and the one above over, by as much as the wedges cover, past `SHORT`, though
+    every share is right; spread as its own core and cover lie, it reads Orca's core exactly,
+    and a share 4% short is still caught."""
+    corners = _grid(8)
+    ring = [(0, 0, 1, 10), (9, 0, 10, 10), (1, 0, 9, 1), (1, 9, 9, 10)]
+    prisms = _slab(1.3, 1.9, ring)
+    true = Cubed()
+    found = classify.exact(true, corners, prisms)  # type: ignore[arg-type]
+    assert found.wedges_core.sum() == pytest.approx(0.0, abs=1e-4)
+    share = np.clip((found.core + found.in_wedges - found.wedges_core) / found.whole, 0, 1)
+    bands = classify.exact_checked(true, found, share, 2.0)  # type: ignore[arg-type]
+    assert bands.short < 1e-6 and bands.over < 1e-6, bands
+    # As it was spread, by each element's volume: the band below short past `SHORT`.
+    rows = found.spans
+    element, layer, volume = rows[:, 0].astype(int), rows[:, 1].astype(int), rows[:, 2]
+    by_band = np.minimum(layer // 10, 4)
+    mesh = np.bincount(by_band, weights=volume * share[element], minlength=5)
+    mesh -= np.bincount(np.minimum(np.arange(50) // 10, 4), weights=found.layer_wedges,
+                        minlength=5)  # fmt: skip
+    orca = np.bincount(np.minimum(np.arange(50) // 10, 4), weights=found.layer_core, minlength=5)
+    whole = np.bincount(by_band, weights=volume, minlength=5)
+    assert ((orca - mesh) / whole).max() > as_printed.SHORT
+    short = classify.exact_checked(true, found, 0.96 * share, 2.0)  # type: ignore[arg-type]
+    assert short.fails() is not None and "short" in str(short.fails()), short
