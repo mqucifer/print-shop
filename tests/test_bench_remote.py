@@ -4,6 +4,10 @@ hosts by each one's budget and measured speed (mqucifer/print-shop#373).
 The remote here is made up: `tests/fake_docker.py` stands in for `docker -H ssh://HOST`, its
 volumes folders in the test's own, its `load` made up from the files it was sent. Docker and SSH
 are never asked. The same study read here alone and across hosts gives the same table.
+
+Each loop here reads what its scripted model asks (`strategy=None`), as these test the loop's
+own workings: the strategy the model proposes inside (mqucifer/print-shop#384) is
+`test_study_strategy.py`'s.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from print_shop.bench.budget import Budget, Slots
 from print_shop.bench.job import HERE, BenchJob, HostLost, JobResult, saved_files
 from print_shop.bench.pool import Pool
 from print_shop.bench.remote import NoRoom, Remote, RemoteHost, cores_of, cpuset, stated
+from print_shop.study.known import MemoryKnown
 from print_shop.study.loop import StudyLoop, StudyPart, run
 from print_shop.study.reading import BenchLoad
 from print_shop.study.table import table
@@ -437,7 +442,10 @@ def _study(part: StudyPart, tmp_path: Path, k: int,  # noqa: F811
     part.slots = slots
     part.loading = BenchLoad(tmp_path / "assembly.json", "bar", runner)
     part.workdir = tmp_path / f"study-{k}"
-    result = run(StudyLoop(chat=_script()), part)
+    # Each study reads its own: one study's reads aren't taken by the next (`study.known`), as
+    # it's the hosts' reads that are compared.
+    part.known = MemoryKnown()
+    result = run(StudyLoop(strategy=None, chat=_script()), part)
     assert result.recommended == "c1"
     hosts = [c.host for r in result.readings for c in r.cases]
     return table(result, "bar", [c.name for c in CASES]), hosts
@@ -747,7 +755,7 @@ def test_a_candidates_cases_are_all_read_on_one_host(
     pool = Pool(Slots(Budget(4 * 1024, 4)), [_remote(root)], here_runner=_slow_here(0.2))
     part.slots = pool
     part.loading = BenchLoad(tmp_path / "assembly.json", "bar", pool.run)
-    result = run(StudyLoop(chat=_script()), part)
+    result = run(StudyLoop(strategy=None, chat=_script()), part)
     by_candidate = {r.candidate.name: {c.host for c in r.cases} for r in result.readings}
     assert all(len(hosts) == 1 for hosts in by_candidate.values()), by_candidate
     assert set().union(*by_candidate.values()) == {"here", "spark"}
@@ -841,7 +849,7 @@ def test_a_placement_that_fails_is_never_the_parts_answer(
     monkeypatch.setattr(pool, "take", take)
     part.slots = pool
     part.loading = BenchLoad(tmp_path / "assembly.json", "bar", pool.run)
-    result = run(StudyLoop(chat=_script()), part)
+    result = run(StudyLoop(strategy=None, chat=_script()), part)
     for reading in result.readings:
         assert reading.error.startswith("not read: no host could take"), reading.error
         assert not any(c.verdict == "NO ANSWER" for c in reading.cases)
