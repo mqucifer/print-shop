@@ -580,6 +580,8 @@ def test_a_region_round_a_place_is_at_it_and_one_elsewhere_isnt() -> None:
     near = Region("r", ((30.0, 0.0, 0.0), (50.0, 20.0, 10.0)), Settings(infill=40.0))
     far = Region("s", Cylinder((70.0, 10.0, 0.0), (0.0, 0.0, 1.0), 3.0, 10.0),
                  Settings(infill=40.0))
-    holds: Callable[[Region, tuple[float, float, float]], bool] = (
-        lambda region, point: region.contains(point))
+
+    def holds(region: Region, point: tuple[float, float, float]) -> bool:
+        return region.contains(point)
+
     assert aim.at_place(near, holds) and not aim.at_place(far, holds)

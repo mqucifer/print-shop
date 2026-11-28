@@ -174,7 +174,8 @@ def test_the_read_tool_and_the_part_say_what_a_depth_holds(part: StudyPart) -> N
 
     described = next(t for t in TOOLS if t["function"]["name"] == "read")["function"]
     assert "one wall for each two bead spacings of its depth" in described["description"]
-    said = _user(part, StudyLoop(strategy=None, chat=Model()), Reading(Candidate("defaults", Settings())))
+    said = _user(part, StudyLoop(strategy=None, chat=Model()),
+                 Reading(Candidate("defaults", Settings())))
     assert "A bead's spacing is 0.41 mm: a region holds one wall of its own for each two of " \
            "them across its depth in the part." in said
 
