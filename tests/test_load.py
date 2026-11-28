@@ -1768,6 +1768,9 @@ def test_an_element_turned_inside_out_outside_load_s_own_read_is_never_left_to_a
     monkeypatch.setattr(progress, "stop", lambda: None)
     monkeypatch.setattr(cae, "clear_stale", lambda: None)
     monkeypatch.setattr(cae, "clear_own", lambda: None)
+    import types
+
     nothing: Any = None
-    load.run(nothing, nothing)
+    report: Any = types.SimpleNamespace(numbers={})
+    load.run(nothing, report)
     assert during == [True] and load._by_load["now"] is False
