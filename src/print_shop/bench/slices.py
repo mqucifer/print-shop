@@ -32,6 +32,8 @@ NUDGE = 1e-7
 #: Segments to a quarter circle in a buffer's round corner: a corner of radius r is out by
 #: r (1 - cos(pi / (4 QUAD))), 0.2% of r at 16.
 QUAD = 16
+#: A polygon of less area than this, in mm², is an overlay's sliver, not a layer's (`areal`).
+SLIVER_MM2 = 1e-9
 
 
 @dataclass
@@ -172,6 +174,18 @@ def _signed(ring: np.ndarray) -> float:
     return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y))
 
 
+def areal(shape: Any) -> Any:
+    """Only `shape`'s polygons with area, as one: a difference of two sections that share a
+    side leaves polygons of no area along it, and GEOS's union of them with another lost a real
+    piece beside them, a shell's strip 1.6 mm across on the planted bowed bar
+    (mqucifer/print-shop#363), so they're dropped before any more is read from it."""
+    import shapely
+
+    kept = [g for g in shapely.get_parts(shape)
+            if g.geom_type == "Polygon" and g.area > SLIVER_MM2]
+    return shapely.MultiPolygon(kept) if kept else shapely.Polygon()
+
+
 def rings_of(shape: Any) -> list[np.ndarray]:
     """A Shapely geometry's rings, outer and holes alike, for the even-odd rule."""
     import shapely
@@ -204,8 +218,8 @@ def layer_rings(mesh: Mesh, at: float, walls: float, top: float, bottom: float, 
     for along in (top * up, -bottom * up):
         if along == 0:
             continue
-        rest = own.difference(mesh.section(at + along))
-        taken = rest if taken is None else taken.union(rest)
+        rest = areal(own.difference(mesh.section(at + along)))
+        taken = rest if taken is None else areal(taken.union(rest))
     if taken is not None and not taken.is_empty:
         if margin > 0:
             taken = taken.buffer(margin, quad_segs=QUAD)

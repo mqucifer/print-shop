@@ -130,3 +130,21 @@ def test_a_layer_stands_for_another_only_where_its_section_moves_too_little_to_m
     # Beside an upright wall alone, the section doesn't move: it stands for all five.
     upright = slices.Mesh(points[4:] - [20, 0, 0], triangles[2:] - 4, 2).leans(50, 0.0, 0.2)
     assert classify.stands_for(upright, 12, 10, 0.2)
+
+
+def test_an_overlays_slivers_are_dropped_and_its_pieces_kept() -> None:
+    """mqucifer/print-shop#363: a difference of two sections that share a side leaves polygons
+    of no area along it; GEOS's union of them with another lost a real piece beside them, a
+    shell's strip on the planted bowed bar, so `areal` keeps only the polygons with area."""
+    import shapely
+
+    from print_shop.bench import slices
+
+    strip = shapely.box(6.25, 0, 7.81, 20)
+    sliver = shapely.Polygon([(108.9, 0), (110.6, 0), (109.5, 0)])
+    other = shapely.box(112.19, 0, 113.75, 20)
+    kept = slices.areal(shapely.GeometryCollection([strip, sliver, other,
+                                                    shapely.LineString([(0, 0), (1, 0)])]))
+    assert kept.geom_type == "MultiPolygon" and len(kept.geoms) == 2
+    assert kept.area == pytest.approx(strip.area + other.area)
+    assert slices.areal(sliver).is_empty
