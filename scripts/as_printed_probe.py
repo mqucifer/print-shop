@@ -185,13 +185,12 @@ def main(argv: list[str]) -> int:
                   f"({core.get('coarse_across_layers_pct', 0):.3f}% on the coarser mesh), "
                   f"stretch {core.get('stretch_pct', 0):.3f}% of "
                   f"{core.get('stretch_limit_pct', 0):.3g}% "
-                  f"({core.get('coarse_stretch_pct', 0):.3f}% on the coarser mesh), its cell "
-                  f"{core.get('across_cell_fill')} and {core.get('stretch_cell_fill')} core, of "
-                  f"{core.get('across_cell_elements')} and {core.get('stretch_cell_elements')} "
-                  f"elements of {core.get('across_cell_mesh_mm')} and "
-                  f"{core.get('stretch_cell_mesh_mm')} mm; "
-                  f"at its elements {core.get('at_elements_across_layers_pct', 0):.3f}% and "
-                  f"{core.get('at_elements_stretch_pct', 0):.3f}%", flush=True)
+                  f"({core.get('coarse_stretch_pct', 0):.3f}% on the coarser mesh), at its "
+                  f"elements' own points, in elements of {core.get('across_cell_mesh_mm')} and "
+                  f"{core.get('stretch_cell_mesh_mm')} mm; said beside it, its cell's average "
+                  f"{core.get('cell_across_layers_pct', 0):.3f}% and "
+                  f"{core.get('cell_stretch_pct', 0):.3f}%, its own nodes' "
+                  f"{core.get('core_nodal_across_pct', 0):.3f}% across", flush=True)
     for name, cells in numbers.get("printed", {}).items():
         k = names.index(name) + 1 if name in names else 0
         for number, cell in enumerate(cells, 1):

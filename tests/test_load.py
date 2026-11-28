@@ -1691,16 +1691,16 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     nearer = {"parts": {"leg": {**over["parts"]["leg"], "across_layers_pct": 1.3,
                                 "across_limit_pct": 1.0}}}
     assert load.refined(nearer, nearer, 20.0)
-    # Under its limit and out of doubt, but its worst cell unresolved, in elements many times
-    # its aim, and reading over `REFINE_UNRESOLVED` of it: refined, as such a cell's reading is
-    # the mesh's (mqucifer/print-shop#363's review). Resolved, or under that share: not.
+    # Under its limit and out of doubt, but its worst read in elements many times its aim:
+    # refined whatever its share, as such a reading is the mesh's (the Sponsor's decision on
+    # mqucifer/print-shop#363). Resolved: not.
     coarse = {"stretch_pct": 0.7 * 1.51, "stretch_cell_mesh_mm": 20.0,
               "across_cell_mesh_mm": 20.0}
     assert load.refined(_read_with(coarse), _read_with(coarse), 20.0)
     resolved = {**coarse, "stretch_cell_mesh_mm": near, "across_cell_mesh_mm": near}
     assert load.refined(_read_with(resolved), _read_with(resolved), 20.0) == []
     low = {**coarse, "stretch_pct": 0.3 * 1.51}
-    assert load.refined(_read_with(low), _read_with(low), 20.0) == []
+    assert load.refined(_read_with(low), _read_with(low), 20.0)
     # The coarser mesh refined at `REFINE_COARSER` times the finer's size, so the second check
     # reads the mesh there, not gmsh's spread at one size.
     places = load.refined(over, under, 20.0)

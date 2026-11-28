@@ -301,15 +301,15 @@ def test_the_second_check_reads_the_wedges_meshed_again_with_the_solid(cae: Any)
 
 
 def test_a_core_truly_overloaded_at_its_root_fails_there(cae: Any) -> None:
-    """Twice the weight at which the section's arithmetic stretches the beam's core at its
-    root to its limit: read over its own cell, the core is over its limit, at its root, and
-    no less stretched than that arithmetic says. An overload spans many cells, so its cell's
-    average doesn't hide it; and it reaches past its held face's zone, so judged from that
-    zone's edge on, Saint-Venant's way, it's still caught (mqucifer/print-shop#363's review)."""
+    """5% past the weight at which the section's arithmetic stretches the beam's core at its
+    root to its limit: read at its elements' own points, the core is over its limit, at its
+    root, and no less stretched than that arithmetic says; judged from its held face's corner
+    on, an element or 2 mm, so its root is read at its true moment (the Sponsor's decision on
+    mqucifer/print-shop#363), an overload only 5% over caught."""
     limit = infill.core(Settings(pattern="grid", infill=20, infill_angle=0),
                         MATERIALS["petg"]).along_pct  # fmt: skip
-    kg = math.ceil(2 * limit / core_at_root(2, 20))
-    heavy = cae("load", "load/printed-2-20.json", "--weight", str(kg), "--at", "115,10,10")
+    kg = round(1.05 * limit / core_at_root(2, 20), 3)
+    heavy = cae("load", "load/printed-2-20.json", "--weight", f"{kg:g}", "--at", "115,10,10")
     assert heavy.verdict == "FAIL", heavy.text
     core = heavy.numbers["parts"]["beam"]["cores"][0]
     assert core["stretch_pct"] > core["stretch_limit_pct"], core

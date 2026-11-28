@@ -2757,8 +2757,10 @@ class _Model:
         spacing = as_printed.wall_thickness(1, cell.settings.line_width,
                                             cell.settings.layer_height)
         size = infill.cell_mm(figures.pattern, figures.density_pct, spacing)
-        peak_across = peak_stretch = 0.0
         middles, means, weights, owners = [], [], [], []
+        # Each element's own points that are core, the verdict's (the Sponsor's decision on
+        # mqucifer/print-shop#363): its core's strain there as its blend recovers it.
+        point_strain, point_at, point_owner = [], [], []
         for number in numbers:
             hit = np.flatnonzero(self.element_core == number)
             for chunk in range(0, len(hit), CHUNK):
@@ -2773,10 +2775,9 @@ class _Model:
                 count = kept.sum(axis=1)
                 if not count.any():
                     continue
-                inside = strain[kept]
-                across = np.einsum("i,nij,j->n", way, inside, way)
-                peak_across = max(peak_across, float(across.max()))
-                peak_stretch = max(peak_stretch, float(np.abs(np.linalg.eigvalsh(inside)).max()))
+                point_strain.append(strain[kept])
+                point_at.append(places[kept])
+                point_owner.append(np.broadcast_to(some[:, None], kept.shape)[kept])
                 # Each of its 8 sub-tetrahedra's core, its 8 points that are (`fine_middles`):
                 # half the element across, so a cell smaller than it still averages over more
                 # than one; each weighted by its share of the element's exact core.
@@ -2810,44 +2811,50 @@ class _Model:
                 np.concatenate(weights), size, up=layered.layers, core_at=core_at,
                 step=layered.height)  # fmt: skip
             averaged.at = averaged.at @ turn.T + at
-        # Judged outside the held faces' zone; what's in it said as a point reading.
-        inside = self._in_held_zone(averaged.at) if len(averaged.at) else np.zeros(0, dtype=bool)
+        # The verdict at the core's own points, outside the held faces' zone; what's in it said
+        # as a point reading, never judged (the Sponsor's decision on mqucifer/print-shop#363).
+        if point_strain:
+            strains, places_at = np.concatenate(point_strain), np.concatenate(point_at)
+            whose_point = np.concatenate(point_owner)
+        else:
+            strains, places_at = np.zeros((1, 3, 3)), np.zeros((1, 3))
+            whose_point = np.zeros(1, dtype=int)
+        inside = self._in_held_zone(places_at)
         zone_read = None
         if inside.any() and not inside.all():
-            zone_read = figures.read(averaged.strain[inside], way, first, second)
-            averaged = classify.Averaged(averaged.strain[~inside], averaged.at[~inside],
-                                         averaged.fill[~inside], averaged.rows[~inside])
-        read: dict[str, Any] = dict(figures.read(averaged.strain, way, first, second))
+            zone_read = figures.read(strains[inside], way, first, second)
+            strains, places_at = strains[~inside], places_at[~inside]
+            whose_point = whose_point[~inside]
+        read: dict[str, Any] = dict(figures.read(strains, way, first, second))
         if zone_read is not None:
             read["held_zone"] = {"depth_mm": round(self.held_zone_mm(), 3),
                                  "across_layers_pct": zone_read["across_layers_pct"],
                                  "stretch_pct": zone_read["stretch_pct"]}
-        for key, fill in (("across_at", "across_cell_fill"), ("stretch_at", "stretch_cell_fill")):
-            row = read.pop(key)
-            read[key] = _list(averaged.at[row], 3)
-            read[fill] = round(float(averaged.fill[row]), 3)
+        rows = {key: int(read.pop(key)) for key in ("across_at", "stretch_at")}
+        for key, row in rows.items():
+            read[key] = _list(places_at[row], 3)
         read["cell_mm"] = round(size, 3)
-        # How many elements each worst cell's average is of, and how big they are, as a
-        # regular tetrahedron of their volume's edge: coarser than its cell, and it's read at
-        # the mesh's scale, not its cell's (`refined`).
-        if weights:
-            own = (np.concatenate(middles) - at) @ turn
-            whose = np.concatenate(owners)
-            weighed = np.concatenate(weights) > 0
-            for key in ("across", "stretch"):
-                centre = (np.asarray(read[f"{key}_at"], dtype=float) - at) @ turn
-                window = weighed & np.all((own - centre >= -size / 2)
-                                          & (own - centre < size / 2), axis=1)  # fmt: skip
-                them = np.unique(whose[window])
-                read[f"{key}_cell_elements"] = int(len(them))
-                corners = self.points[self._wired()[them][:, :4]]
-                volume = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6
-                read[f"{key}_cell_mesh_mm"] = (
-                    round(float(np.mean(np.cbrt(6 * math.sqrt(2) * volume))), 3)
-                    if len(them) else None)
-            read["near_limit"] = self._near_limit(averaged, whose, way, read, size)
-        read["at_elements_across_layers_pct"] = 100 * max(peak_across, 0.0)
-        read["at_elements_stretch_pct"] = 100 * peak_stretch
+        # The cell's average beside it, said for the beam test bed, never judged.
+        cell_in = (self._in_held_zone(averaged.at) if len(averaged.at)
+                   else np.zeros(0, dtype=bool))  # fmt: skip
+        if (~cell_in).any():
+            cell_read = figures.read(averaged.strain[~cell_in], way, first, second)
+            read["cell_across_layers_pct"] = cell_read["across_layers_pct"]
+            read["cell_stretch_pct"] = cell_read["stretch_pct"]
+        # The size of the elements its worst points are in, as a regular tetrahedron of their
+        # volume's edge: coarser than its aim, and it's read at a coarse mesh (`refined`).
+        wired = self._wired()
+        for key in ("across", "stretch"):
+            e = int(whose_point[rows[f"{key}_at"]])
+            corners = self.points[wired[e][:4]]
+            volume = abs(float(np.linalg.det(corners[1:] - corners[:1]))) / 6
+            read[f"{key}_cell_mesh_mm"] = round(float(np.cbrt(6 * math.sqrt(2) * volume)), 3)
+            read[f"{key}_cell_elements"] = 1
+        points = classify.Averaged(strains, places_at, np.ones(len(strains)),
+                                   np.arange(len(strains)))  # fmt: skip
+        read["near_limit"] = self._near_limit(points, whose_point, way, read, size)
+        read["at_elements_across_layers_pct"] = read["across_layers_pct"]
+        read["at_elements_stretch_pct"] = read["stretch_pct"]
         return read
 
     def _core_nodal(self, numbers: list[int], way: np.ndarray) -> float:
@@ -2898,61 +2905,57 @@ class _Model:
 
     def _near_limit(self, averaged: Any, whose: np.ndarray, way: np.ndarray,
                     read: dict[str, Any], cell: float) -> list[dict[str, Any]]:
-        """Each place a core's cell reads within `REFINE_MARGIN` of its limit, across its
-        layers or its stretch any way, in elements more than `REFINE_OVER` times what it
-        would be meshed at (`refined`): one for each box `REFINE_CELLS` cells or `HELD_ZONE`
-        across they fall in, the highest first, `REFINE_MOST` at the most. Its place in the
-        assembly's axes, which it read, how much, and its element's size."""
+        """The places a core reads highest, across its layers or its stretch any way, as shares
+        of its limits, in elements more than `REFINE_OVER` times what it would be meshed at
+        (`refined`): one for each box `REFINE_CELLS` cells or `HELD_ZONE` across they fall in,
+        its highest there, the highest first, `REFINE_MOST` at the most. Its place in the
+        assembly's axes, which it read, how much, and its element's size. Each element's own
+        points, its core's verdict's (the Sponsor's decision on mqucifer/print-shop#363)."""
         if not len(averaged.rows):
             return []
         near = max(REFINE_SIZE_CELLS * cell, HELD_FINEST)
         reach = max(REFINE_CELLS * cell, HELD_ZONE)
         element = whose[averaged.rows]
-        corners = self.points[self._wired()[element][:, :4]]
+        unique, back = np.unique(element, return_inverse=True)
+        corners = self.points[self._wired()[unique][:, :4]]
         volume = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6
-        sized = np.cbrt(6 * math.sqrt(2) * volume)
+        sized = np.cbrt(6 * math.sqrt(2) * volume)[back]
         across = 100 * np.einsum("i,nij,j->n", way, averaged.strain, way)
         stretch = 100 * np.abs(np.linalg.eigvalsh(averaged.strain)).max(axis=1)
-        found: dict[tuple[int, ...], dict[str, Any]] = {}
+        coarse = sized > REFINE_OVER * near
+        best: dict[tuple[int, ...], tuple[float, dict[str, Any]]] = {}
         for key, value, limit in (("across", across, read.get("across_limit_pct")),
                                   ("stretch", stretch, read.get("stretch_limit_pct"))):
-            if not limit:
+            if not limit or not coarse.any():
                 continue
             share = value / float(limit)
-            hit = np.flatnonzero((share >= min(1 - REFINE_MARGIN, REFINE_UNRESOLVED))
-                                 & (sized > REFINE_OVER * near))
-            for row in hit[np.argsort(-share[hit])]:
+            hit = np.flatnonzero(coarse)
+            boxes = np.floor(averaged.at[hit] / reach).astype(np.int64)
+            # Each box's highest, by sorting on the box then the share, highest last.
+            order = np.lexsort((share[hit], boxes[:, 2], boxes[:, 1], boxes[:, 0]))
+            keyed = boxes[order]
+            last = np.ones(len(order), dtype=bool)
+            last[:-1] = np.any(keyed[1:] != keyed[:-1], axis=1)
+            for row in hit[order[last]]:
                 box = tuple(np.floor(averaged.at[row] / reach).astype(int).tolist())
-                if box in found and found[box]["share"] >= share[row]:
+                if box in best and best[box][0] >= share[row]:
                     continue
-                found[box] = {"at": _list(averaged.at[row], 3), "reading": key,
-                              "pct": round(float(value[row]), 4), "share": float(share[row]),
-                              "mesh_mm": round(float(sized[row]), 3)}
-        ordered = sorted(found.values(), key=lambda f: -f["share"])[:REFINE_MOST]
-        # Whether each is within a held face's zone: refined there for its core, but its skin,
-        # a point reading at a singular edge, read as it was (`_Model.skin_unread`).
-        import FreeCAD as App
-        import Part
-
-        held_faces = [*self.fixed, *sum(self.standing.values(), [])]
-        zone = max((self.held_mesh() or (0.0, 0.0))[1], HELD_ZONE)
-        for one in ordered:
-            one.pop("share")
-            vertex = Part.Vertex(App.Vector(*one["at"]))
-            one["held"] = bool(held_faces) and min(
-                f.distToShape(vertex)[0] for f in held_faces) <= zone + reach  # fmt: skip
-        return ordered
+                best[box] = (float(share[row]), {
+                    "at": _list(averaged.at[row], 3), "reading": key,
+                    "pct": round(float(value[row]), 4), "mesh_mm": round(float(sized[row]), 3)})
+        ordered = [one for _, one in sorted(best.values(), key=lambda kv: -kv[0])]
+        return ordered[:REFINE_MOST]
 
     def held_zone_mm(self) -> float:
-        """How deep a printed part's held faces' zone is, in mm: where a held face's idealised,
-        rigid hold is singular, at its edges and corners, and the part isn't judged, Saint-
-        Venant's way, but read from the zone's edge on (mqucifer/print-shop#363's review, the
-        operator's ruling): `HELD_DEPTH` of its finest core's cell, or `HELD_ZONE`, whichever
-        is more; none where nothing's held."""
+        """How deep a printed part's held faces' zone is, in mm: the idealised, rigid hold's
+        singular corner only, an element at the held face or `HELD_CORNER_MM`, whichever is
+        less, said as a point reading and not judged; everything past it is, so a cantilever's
+        root is read at its true moment (the Sponsor's decision on mqucifer/print-shop#363).
+        None where nothing's held."""
         if not [*self.fixed, *sum(self.standing.values(), [])]:
             return 0.0
-        cell = self.finest_cell()
-        return max(HELD_DEPTH * cell, HELD_ZONE) if cell else HELD_ZONE
+        element = (self.held_mesh() or (self.size, 0.0))[0]
+        return min(element, HELD_CORNER_MM)
 
     def _in_held_zone(self, places: np.ndarray) -> np.ndarray:
         """Which of `places` lie within a held face's zone (`held_zone_mm`): each held face's
@@ -3411,6 +3414,8 @@ HELD_CELLS = 2.0
 HELD_FINEST = 1.0
 HELD_DEPTH = 2.0
 HELD_ZONE = 3.0
+#: The most a held face's zone, not judged, reaches from it, in mm (`_Model.held_zone_mm`).
+HELD_CORNER_MM = 2.0
 #: Where a printed core's verdict is in doubt, either mesh within `REFINE_DOUBT` under its
 #: limit or over it, not failing beyond doubt (`REFINE_SURE`), each place its cells read within
 #: `REFINE_MARGIN` of its limit in elements more than `REFINE_OVER` times what it'd be meshed
@@ -3421,16 +3426,11 @@ HELD_ZONE = 3.0
 #: meshes read its cell within 6% of each other; at its cell, 16%; at twice it, as a held face
 #: is meshed, 37%. Out two cells, a real part's core read a tenth over what it read out three;
 #: out four, the slotted bar's two meshes agreed best, within 2% either way, at 1.2 times three's
-#: time, so four. A held face's zone is refined as anywhere else. A core whose worst cell is
-#: unresolved is refined from `REFINE_UNRESOLVED` of its limit, in doubt or not; and the
-#: coarser mesh at `REFINE_COARSER` times the finer's size (mqucifer/print-shop#363's review).
+#: time, so four. A held face's zone is refined as anywhere else. A core or skin read in
+#: elements coarser than its aim is in doubt whatever its share (the Sponsor's decision on
+#: mqucifer/print-shop#363); and the coarser mesh is refined at `REFINE_COARSER` times the
+#: finer's size.
 REFINE_DOUBT = 0.10
-#: And a core whose worst cell is unresolved, in elements coarser than its aim, is refined
-#: where it reads this share of its limit or more, in doubt or not (mqucifer/print-shop#363's
-#: review, and the operator's ruling): such a cell's reading is the mesh's, not its own; a 60%
-#: core over-read at a beam's clamp, at 49% of its limit, under a 20% one at 41%, ranking
-#: them wrong, and a study ranks candidates.
-REFINE_UNRESOLVED = 0.40
 #: The coarser mesh refined at this many times the finer's size, so the second check reads
 #: the mesh there and not gmsh's spread at one size (`coarser_refine`).
 REFINE_COARSER = 1.5
@@ -3927,12 +3927,13 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
                 unresolved = any(size is not None and size > aim for size in sizes)
                 # Either side of its limit, within `REFINE_DOUBT` under it, or over it but
                 # not beyond doubt (`_fails_beyond_doubt`, already ruled out): its places
-                # within `REFINE_MARGIN`. Or its worst cell unresolved, in elements coarser
-                # than its aim, and over `REFINE_UNRESOLVED` of it: its places from that share.
+                # within `REFINE_MARGIN`. Or its worst read in elements coarser than its aim,
+                # in doubt by the same rule whatever its share (the Sponsor's decision on
+                # mqucifer/print-shop#363): its highest places.
                 if share >= 1 - REFINE_DOUBT:
-                    least = min(least or 1.0, 1 - REFINE_MARGIN)
-                elif unresolved and share >= REFINE_UNRESOLVED:
-                    least = min(least or 1.0, REFINE_UNRESOLVED)
+                    least = min(least if least is not None else 1.0, 1 - REFINE_MARGIN)
+                elif unresolved:
+                    least = 0.0
             if least is None:
                 continue
             for one in [*(core.get("near_limit") or []), *(other.get("near_limit") or [])]:
@@ -3947,6 +3948,38 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
                        "first_pct": one["pct"], "limit_pct": limit_pct,
                        "first_cell_mesh_mm": one["mesh_mm"], "held": bool(one.get("held"))}
                 found[box] = (share, (list(one["at"]), near, reach, why))
+    # A printed part's skin near its limit read in fine elements too (the Sponsor's decision
+    # on mqucifer/print-shop#363): where in doubt by the same rule, at its worst places on
+    # each mesh, at its finest core's size.
+    for name, part in fine.get("parts", {}).items():
+        theirs = coarse.get("parts", {}).get(name) or {}
+        cells = [float(c.get("cell_mm") or 0) for c in part.get("cores", []) or []]
+        if not part.get("printed") or not cells or min(cells) <= 0:
+            continue
+        cell = min(c for c in cells if c > 0)
+        near = max(REFINE_SIZE_CELLS * cell, HELD_FINEST)
+        reach = max(REFINE_CELLS * cell, HELD_ZONE)
+        if near >= size:
+            continue
+        for value, limit, at in (("across_layers_pct", "across_limit_pct", "across_at"),
+                                 ("stretch_pct", "stretch_limit_pct", "stretch_at")):
+            most = part.get(limit)
+            readings = [float(r) for r in (part.get(value), theirs.get(value)) if r]
+            if not most or not readings:
+                continue
+            share = max(r / float(most) for r in readings)
+            if share < 1 - REFINE_DOUBT:
+                continue
+            for one in (part, theirs):
+                if at not in one:
+                    continue
+                box = tuple(int(v // reach) for v in one[at])
+                if box in found and found[box][0] >= share:
+                    continue
+                why = {"part": name, "cell": "its skin", "reading": value.replace("_pct", ""),
+                       "first_pct": round(float(one[value]), 4), "limit_pct": most,
+                       "first_cell_mesh_mm": None, "held": False}
+                found[box] = (share, (list(one[at]), near, reach, why))
     ordered = sorted(found.values(), key=lambda kv: -kv[0])
     for _, place in ordered:
         place[3]["of"] = len(ordered)
@@ -4011,9 +4044,11 @@ def refined_said(places: list[Refine] | None) -> str:
     sizes = sorted({round(near, 3) for _, near, _, _ in places})
     reach = max(half for _, _, half, _ in places)
     first = "; ".join(
-        f"{why['part']}'s core {'across its layers' if why['reading'] == 'across' else 'stretch'}"
-        f" first {why['first_pct']:.3f}% of {why['limit_pct']}% in "
-        f"{why['first_cell_mesh_mm']:g} mm elements" for _, _, _, why in places[:REFINE_SAID])
+        f"{why['part']}'s {'skin' if why.get('cell') == 'its skin' else 'core'} "
+        f"{'across its layers' if why['reading'].startswith('across') else 'stretch'}"
+        f" first {why['first_pct']:.3f}% of {why['limit_pct']}%"
+        + (f" in {why['first_cell_mesh_mm']:g} mm elements" if why.get("first_cell_mesh_mm")
+           else "") for _, _, _, why in places[:REFINE_SAID])
     if len(places) > REFINE_SAID:
         first += f"; and {len(places) - REFINE_SAID} more, in the saved numbers' `refined`"
     many = max(int(why.get("of", len(places))) for _, _, _, why in places)
@@ -5038,20 +5073,15 @@ def _core(
         f"{core['stretch_from_layers_deg']:.0f}° out of its layers' plane and "
         f"{core['stretch_from_lines_deg']:.0f}° off its lines, against "
         f"{core['stretch_limit_pct']:.3g}%" + zone_said
-        + (f"; each averaged over its own cell, {core['cell_mm']:.2f} mm each way, "
-           f"{100 * core['across_cell_fill']:.0f}% and {100 * core['stretch_cell_fill']:.0f}% "
-           f"of it core there, its peak at its elements "
-           f"{core['at_elements_across_layers_pct']:.3f}% and "
-           f"{core['at_elements_stretch_pct']:.3f}%, finer than its stiffness means"
-           + (f"; its own elements' mean at a node, the element's scale, no skin's or wedge's, "
-              f"away from held faces and three-face corners: {core['core_nodal_across_pct']:.3f}"
-              "% across its layers, beside its cell's, for the beam test bed to tell which "
-              "predicts a print" if core.get("core_nodal_across_pct") is not None else "")
-           if "cell_mm" in core else "")
-        + ("; the core thinner than its cell there, under half of it core, read over what "
-           "core there is"
-           if min(core.get("across_cell_fill", 1.0), core.get("stretch_cell_fill", 1.0))
-           < 0.5 else "")
+        + ("; read at its elements' own points, as each blend recovers its core's strain, at the "
+           "mesh's own scale (the Sponsor's decision on mqucifer/print-shop#363)"
+           + (f"; said beside it for the beam test bed, never judged: averaged over its own "
+              f"cell, {core['cell_mm']:.2f} mm each way, {core['cell_across_layers_pct']:.3f}% "
+              f"across its layers and {core['cell_stretch_pct']:.3f}% its stretch"
+              if "cell_across_layers_pct" in core else "")
+           + (f"; its own elements' mean at a node, no skin's or wedge's, away from held faces "
+              f"and three-face corners, {core['core_nodal_across_pct']:.3f}% across its layers"
+              if core.get("core_nodal_across_pct") is not None else ""))
     )
     report.second(
         f"{where} on the coarser mesh: {rough['across_layers_pct']:.3f}% across its layers "
