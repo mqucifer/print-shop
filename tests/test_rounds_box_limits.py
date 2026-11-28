@@ -37,8 +37,8 @@ def test_a_design_run_s_printed_read_with_a_through_joint_is_given_the_hour(
     assert _limits(tmp_path, "through") == (host.TWO_PASSES, None)
 
 
-def test_a_design_run_s_printed_read_with_no_through_joint_keeps_load_s_own(
+def test_a_design_run_s_printed_read_with_no_through_joint_is_given_the_hour_too(
     tmp_path: Path,
 ) -> None:
-    timeout, longer = _limits(tmp_path, "bonded")
-    assert timeout is None and longer == host.TWO_PASSES
+    """The Sponsor's decision on mqucifer/print-shop#363: any printed read is given the hour."""
+    assert _limits(tmp_path, "bonded") == (host.TWO_PASSES, None)

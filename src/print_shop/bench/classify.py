@@ -1359,3 +1359,50 @@ def element_averaged(middles: np.ndarray, strains: np.ndarray, weights: np.ndarr
     rows = np.concatenate(rows_at)
     return Averaged(np.concatenate(strains_at), np.concatenate(places), np.concatenate(fills),
                     held[rows])
+
+
+def in_plane_averaged(places: np.ndarray, strains: np.ndarray, weights: np.ndarray,
+                      cell: float, up: int, step: float) -> np.ndarray:
+    """Each core point's strain for its verdict, the Sponsor's decision on
+    mqucifer/print-shop#363, the middle path: the mean of the core's own `places` within its
+    cell's square in the layers' plane, `cell` across centred on it, and `step` either way of
+    its own height across the layers, so across them it's the point's own; each by its
+    `weights`; no fit and no cap. Core points only, so a window by the core's edge is the core
+    there, never the skin's across it. In the part's own axes, its layers along `up`."""
+    n = len(places)
+    if not n:
+        return np.zeros((0, 3, 3))
+    size = np.full(3, float(cell))
+    size[up] = 2 * max(step, 1e-9)
+    key = np.floor(places / (size / 2)).astype(np.int64)
+    key -= key.min(axis=0)
+    shape = key.max(axis=0) + 3
+    flat = np.asarray(np.ravel_multi_index((key + 1).T, shape))
+    order = np.argsort(flat, kind="stable")
+    sorted_flat = flat[order]
+    values = strains.reshape(n, 9)
+    summed = np.zeros(n)
+    total = np.zeros((n, 9))
+    per_voxel = max(1, int(np.bincount(flat).max()))
+    chunk = max(1, 2_000_000 // (27 * per_voxel))
+    offsets = [np.array([dx, dy, dz]) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+               for dz in (-1, 0, 1)]  # fmt: skip
+    for start in range(0, n, chunk):
+        rows = np.arange(start, min(start + chunk, n))
+        for offset in offsets:
+            other = np.ravel_multi_index((key[rows] + 1 + offset).T, shape)
+            low = np.searchsorted(sorted_flat, other, side="left")
+            many = np.searchsorted(sorted_flat, other, side="right") - low
+            if not many.any():
+                continue
+            mine = np.repeat(rows, many)
+            count = np.arange(len(mine)) - np.repeat(np.cumsum(many) - many, many)
+            theirs = order[np.repeat(low, many) + count]
+            apart = places[theirs] - places[mine]
+            inside = np.all((apart >= -size / 2) & (apart < size / 2), axis=1)
+            mine, theirs = mine[inside], theirs[inside]
+            w = np.asarray(weights)[theirs]
+            summed += np.bincount(mine, weights=w, minlength=n)
+            for c in range(9):
+                total[:, c] += np.bincount(mine, weights=w * values[theirs, c], minlength=n)
+    return (total / np.maximum(summed, 1e-300)[:, None]).reshape(n, 3, 3)

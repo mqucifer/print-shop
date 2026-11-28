@@ -319,3 +319,24 @@ def test_a_core_pulled_hardest_by_its_walls_reads_its_edge_in_the_layers_plane_t
                                       step=0.2)  # fmt: skip
     across = found.strain[:, 2, 2].max()
     assert 0.95e-3 <= across <= 1.05e-3, across
+
+
+def test_a_core_point_is_read_over_its_cell_in_its_layers_plane_at_its_own_height() -> None:
+    """The Sponsor's decision on mqucifer/print-shop#363, the middle path: each core point's
+    strain is the mean of the core's own points within its cell's square in the layers' plane,
+    at its own height, a layer's step either way; no fit and no cap. Across the layers it's the
+    point's own: a core bent across them reads its points' own strain at every height. In the
+    plane it's the cell's: a single place's spike is spread over the cell's square there."""
+    spacing, cell, step = 1.0, 4.0, 0.2
+    where = grid_points((0, 0, 0), (20, 20, 8), spacing)
+    weights = np.full(len(where), spacing**3)
+    bent = np.zeros((len(where), 3, 3))
+    bent[:, 0, 0] = 1e-3 * (where[:, 2] - 4.0) / 4.0
+    read = classify.in_plane_averaged(where, bent, weights, cell, up=2, step=step)
+    assert np.allclose(read[:, 0, 0], bent[:, 0, 0])
+    spiked = np.zeros((len(where), 3, 3))
+    spot = int(np.argmin(np.linalg.norm(where - [10.5, 10.5, 4.5], axis=1)))
+    spiked[spot] = np.diag([1e-2, 0, 0])
+    read = classify.in_plane_averaged(where, spiked, weights, cell, up=2, step=step)
+    # Its cell's square holds 16 places at its height, the spike one of them.
+    assert read[:, 0, 0].max() == pytest.approx(1e-2 / 16, rel=1e-9)

@@ -2760,7 +2760,7 @@ class _Model:
         middles, means, weights, owners = [], [], [], []
         # Each element's own points that are core, the verdict's (the Sponsor's decision on
         # mqucifer/print-shop#363): its core's strain there as its blend recovers it.
-        point_strain, point_at, point_owner = [], [], []
+        point_strain, point_at, point_owner, point_weight = [], [], [], []
         for number in numbers:
             hit = np.flatnonzero(self.element_core == number)
             for chunk in range(0, len(hit), CHUNK):
@@ -2778,6 +2778,8 @@ class _Model:
                 point_strain.append(strain[kept])
                 point_at.append(places[kept])
                 point_owner.append(np.broadcast_to(some[:, None], kept.shape)[kept])
+                share = self.element_core_mm3[some] / np.maximum(count, 1)
+                point_weight.append(np.broadcast_to(share[:, None], kept.shape)[kept])
                 # Each of its 8 sub-tetrahedra's core, its 8 points that are (`fine_middles`):
                 # half the element across, so a cell smaller than it still averages over more
                 # than one; each weighted by its share of the element's exact core.
@@ -2816,6 +2818,12 @@ class _Model:
         if point_strain:
             strains, places_at = np.concatenate(point_strain), np.concatenate(point_at)
             whose_point = np.concatenate(point_owner)
+            # Each point over its cell in the layers' plane, at its own height, the core's own
+            # points only, no fit, no cap (the Sponsor's decision on mqucifer/print-shop#363).
+            layered = self.cores[part.name]
+            strains = classify.in_plane_averaged(
+                (places_at - at) @ turn, strains, np.concatenate(point_weight), size,
+                layered.layers, layered.height)  # fmt: skip
         else:
             strains, places_at = np.zeros((1, 3, 3)), np.zeros((1, 3))
             whose_point = np.zeros(1, dtype=int)
@@ -2828,6 +2836,7 @@ class _Model:
         read: dict[str, Any] = dict(figures.read(strains, way, first, second))
         if zone_read is not None:
             read["held_zone"] = {"depth_mm": round(self.held_zone_mm(), 3),
+                                 "corner_mm": round(self.held_corner_mm(), 3),
                                  "across_layers_pct": zone_read["across_layers_pct"],
                                  "stretch_pct": zone_read["stretch_pct"]}
         rows = {key: int(read.pop(key)) for key in ("across_at", "stretch_at")}
@@ -2957,18 +2966,29 @@ class _Model:
         element = (self.held_mesh() or (self.size, 0.0))[0]
         return min(element, HELD_CORNER_MM)
 
+    def held_corner_mm(self) -> float:
+        """How far a held face's zone reaches from its corners, where it meets two other faces,
+        a three-face corner at a held face, in mm: about a cell, the finest printed core's, or
+        `HELD_ZONE` where none (the Sponsor's decision on mqucifer/print-shop#363, (a))."""
+        return float(self.finest_cell() or HELD_ZONE)
+
     def _in_held_zone(self, places: np.ndarray) -> np.ndarray:
-        """Which of `places` lie within a held face's zone (`held_zone_mm`): each held face's
-        box grown by the zone's depth."""
+        """Which of `places` lie within a held face's zone: within `held_zone_mm` of it, each
+        held face's box grown by that; or within `held_corner_mm` of one of its corners, where
+        it meets two other faces."""
         zone = self.held_zone_mm()
         found = np.zeros(len(places), dtype=bool)
         if zone <= 0:
             return found
+        corner = self.held_corner_mm()
         for face in [*self.fixed, *sum(self.standing.values(), [])]:
             box = face.BoundBox
             low = np.array([box.XMin, box.YMin, box.ZMin]) - zone
             high = np.array([box.XMax, box.YMax, box.ZMax]) + zone
             found |= np.all((places >= low) & (places <= high), axis=1)
+            for vertex in face.Vertexes:
+                point = np.array([vertex.X, vertex.Y, vertex.Z])
+                found |= np.linalg.norm(places - point, axis=1) <= corner
         return found
 
     def _judged(self, part: PartAt, strain: np.ndarray, places: np.ndarray,
@@ -2983,6 +3003,7 @@ class _Model:
         found = dict(read(strain[~inside], places[~inside]))
         zone = read(strain[inside], places[inside])
         found["held_zone"] = {"depth_mm": round(self.held_zone_mm(), 3),
+                              "corner_mm": round(self.held_corner_mm(), 3),
                               "across_layers_pct": zone["across_layers_pct"],
                               "stretch_pct": zone["stretch_pct"]}
         return found
@@ -3030,7 +3051,7 @@ class _Model:
         zones = [r["held_zone"] for r in read if "held_zone" in r]
         if zones:
             best["held_zone"] = {
-                "depth_mm": zones[0]["depth_mm"],
+                "depth_mm": zones[0]["depth_mm"], "corner_mm": zones[0].get("corner_mm"),
                 "across_layers_pct": max(z["across_layers_pct"] for z in zones),
                 "stretch_pct": max(z["stretch_pct"] for z in zones)}
         best["nodes"] = sum(r["nodes"] for r in read)
@@ -3991,8 +4012,10 @@ def held_zone_said(zone: dict[str, Any] | None) -> str:
     there as a point reading at the idealised hold's singular edge, never judged."""
     if not zone:
         return ""
-    return (f"; judged from its held faces' zone's edge on, {zone['depth_mm']:g} mm from them, "
-            f"Saint-Venant's way: within it, at the idealised hold's singular edge, a point "
+    corner = f", {zone['corner_mm']:g} mm from their corners" if zone.get("corner_mm") else ""
+    return (f"; judged from its held faces' zone's edge on, {zone['depth_mm']:g} mm from them"
+            f"{corner}, Saint-Venant's way: within it, at the idealised hold's singular edge, "
+            f"a point "
             f"reading of {zone['across_layers_pct']:.3f}% across its layers and "
             f"{zone['stretch_pct']:.3f}% any way, at the mesh's scale, not judged")
 

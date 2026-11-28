@@ -288,9 +288,11 @@ def helper(module: str, args: list[str]) -> list[str]:
 
 def timeout_for(args: list[str], folder: Path | None = None) -> int:
     """How long a bench command may run: `TIMEOUT`, or its own in `TIMEOUTS`, or `TWO_PASSES`
-    for a `load` that asks for two passes with `--parts`, or that reads a part as printed in an
-    assembly, in `folder`, with a through joint (`reads_printed_through`)."""
-    if asks_two_passes(args) or reads_printed_through(args, folder):
+    for a `load` that asks for two passes with `--parts`, or that reads a part as printed, its
+    assembly in `folder` (`reads_printed`): refined where in doubt, including any read in coarse
+    elements, at up to 24 places, it's given the hour (the Sponsor's decision on
+    mqucifer/print-shop#363), its memory `load`'s own."""
+    if asks_two_passes(args) or reads_printed(args, folder):
         return TWO_PASSES
     return TIMEOUTS.get(command_word(args) or "", TIMEOUT)
 

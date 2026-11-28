@@ -315,7 +315,7 @@ def test_a_load_reading_a_part_as_printed_is_told_and_keeps_load_s_own_limits(
 ) -> None:
     """mqucifer/print-shop#363: a `load` of an assembly that gives a part a `print` is told from
     one that gives none, or any other command; its skin laid as wedges on its faces at `load`'s
-    own mesh, it runs in `load`'s own memory and time."""
+    own mesh, it runs in `load`'s own memory, and, its folder given, the hour."""
     (tmp_path / "printed.json").write_text(json.dumps(
         {"parts": [{"name": "a", "print": {"walls": 2}}, {"name": "b"}]}))
     (tmp_path / "solid.json").write_text(json.dumps({"parts": [{"name": "a"}]}))
@@ -328,7 +328,10 @@ def test_a_load_reading_a_part_as_printed_is_told_and_keeps_load_s_own_limits(
     assert not host.reads_printed(["clearance", "printed.json"], tmp_path)
     assert host.memory_for(printed) == host.memory_for(solid) == host.MEMORY
     assert host.timeout_for(printed) == host.timeout_for(solid)
-    assert host.timeout_for(printed, tmp_path) == host.timeout_for(solid, tmp_path) == host.TIMEOUT
+    # Given its folder, a printed read is given the hour (the Sponsor's decision on
+    # mqucifer/print-shop#363); a solid one keeps `TIMEOUT`.
+    assert host.timeout_for(printed, tmp_path) == host.TWO_PASSES
+    assert host.timeout_for(solid, tmp_path) == host.TIMEOUT
 
 
 def test_a_printed_read_of_an_assembly_with_a_through_joint_is_given_the_hour(
@@ -337,7 +340,8 @@ def test_a_printed_read_of_an_assembly_with_a_through_joint_is_given_the_hour(
     """mqucifer/print-shop#363: a `load` that reads a part as printed in an assembly with a
     `through` joint is given `TWO_PASSES`' limit from the start, judging its bolts as a solid
     read does, with the direct solve a part read as printed needs; its memory `load`'s own. A
-    solid one, or a printed one with no through joint, keeps `TIMEOUT`."""
+    printed one with no through joint is given it too (the Sponsor's decision on
+    mqucifer/print-shop#363); a solid one keeps `TIMEOUT`."""
     joint = {"between": ["a", "b"], "kind": "through"}
     (tmp_path / "printed.json").write_text(json.dumps(
         {"parts": [{"name": "a", "print": {"walls": 2}}, {"name": "b"}], "joints": [joint]}))
@@ -351,6 +355,6 @@ def test_a_printed_read_of_an_assembly_with_a_through_joint_is_given_the_hour(
     assert host.timeout_for(["load", "printed.json", *words], tmp_path) == host.TWO_PASSES
     assert host.offered(["load", "printed.json", *words], tmp_path) is None
     assert host.timeout_for(["load", "solid.json", *words], tmp_path) == host.TIMEOUT
-    assert host.timeout_for(["load", "glued.json", *words], tmp_path) == host.TIMEOUT
+    assert host.timeout_for(["load", "glued.json", *words], tmp_path) == host.TWO_PASSES
     assert host.timeout_for(["load", "printed.json", *words]) == host.TIMEOUT
     assert host.memory_for(["load", "printed.json", *words]) == host.MEMORY
