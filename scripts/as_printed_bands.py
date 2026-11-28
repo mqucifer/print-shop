@@ -35,11 +35,40 @@ sys.path.insert(0, "/opt/bench")
 sys.path.append("/opt/conda/lib")
 import FreeCAD as App  # noqa: F401 - before Part
 import numpy as np
-from bench import classify
+import shapely
+from bench import areas, classify
 from bench.cli import main
 
 FOUND = []
 original = classify.exact_checked
+original_exact = classify.exact
+PRISMS = {}
+
+
+def exact(layered, corners, prisms):
+    found = original_exact(layered, corners, prisms)
+    PRISMS[id(found)] = prisms
+    return found
+
+
+def overlap(layered, prisms, layers):
+    # What the wedges' sections overlap by, in mm3, at the middle of each of `layers`.
+    if not len(prisms):
+        return 0.0
+    axis = layered.layers
+    low, high = prisms[..., axis].min(axis=1), prisms[..., axis].max(axis=1)
+    over = 0.0
+    for k in layers:
+        at = layered.low + (k + 0.5) * layered.height
+        live = np.flatnonzero((low < at) & (high > at))
+        if not len(live):
+            continue
+        poly, count = areas.sections(prisms[live], areas.PRISM_EDGES, axis, np.full(len(live), at))
+        shapes = [shapely.Polygon(p[:c]).buffer(0) for p, c in zip(poly, count) if c >= 3]
+        shapes = [g for g in shapes if g.area > 0]
+        if shapes:
+            over += (sum(g.area for g in shapes) - shapely.union_all(shapes).area) * layered.height
+    return over
 
 
 def checked(layered, found, share, band=classify.BAND):
@@ -55,19 +84,38 @@ def checked(layered, found, share, band=classify.BAND):
     wedges = np.bincount(where, weights=found.layer_wedges, minlength=count)
     orca = np.bincount(where, weights=found.layer_core, minlength=count)
     elements = np.array([len(np.unique(element[which == b])) for b in range(count)])
+    own = np.maximum(found.whole, 1e-12)
+    raw = (found.core + found.in_wedges - found.wedges_core) / own
+    lost = np.maximum(raw - 1, 0) * own
+    clipped = np.bincount(which, weights=lost[element] * volume / own[element], minlength=count)
+    held_w = np.bincount(which, weights=found.in_wedges[element] * volume / own[element],
+                         minlength=count)
+    prisms = PRISMS.get(id(found), np.zeros((0, 6, 3)))
     full = whole > 0
     short = np.where(full, (orca - (mesh - wedges)) / np.where(full, whole, 1), 0.0)
-    order = np.argsort(-short)[:3]
+    picked = [*np.argsort(-short)[:3], int(np.argmax(-short))]
+
+    def said(b):
+        mine = np.flatnonzero(where == b)
+        picks = np.linspace(0, len(mine) - 1, min(len(mine), 5)).astype(int)
+        sample = mine[picks] if len(mine) else []
+        lap = overlap(layered, prisms, sample) * len(mine) / max(len(sample), 1)
+        return {"height": float((b + 0.5) / count), "short_pct": float(100 * short[b]),
+                "wedges_pct": float(100 * wedges[b] / whole[b]),
+                "core_pct": float(100 * orca[b] / whole[b]),
+                "overlap_pct": float(100 * lap / whole[b]),
+                "clipped_pct": float(100 * clipped[b] / whole[b]),
+                "outside_pct": float(100 * (wedges[b] - held_w[b]) / whole[b]),
+                "elements": int(elements[b])}
+
     FOUND.append({"bands": int(full.sum()), "short_pct": bands.short * 100,
                   "over_pct": bands.over * 100, "strided_pct": bands.strided * 100,
-                  "unread": bands.unread, "worst": [{
-                      "height": float((b + 0.5) / count), "short_pct": float(100 * short[b]),
-                      "wedges_pct": float(100 * wedges[b] / whole[b]) if whole[b] else 0.0,
-                      "core_pct": float(100 * orca[b] / whole[b]) if whole[b] else 0.0,
-                      "elements": int(elements[b])} for b in order if full[b]]})
+                  "unread": bands.unread,
+                  "worst": [said(int(b)) for b in dict.fromkeys(picked) if full[b]]})
     return bands
 
 
+classify.exact = exact
 classify.exact_checked = checked
 try:
     code = main(["load", *sys.argv[1:]])
@@ -75,6 +123,16 @@ finally:
     json.dump(FOUND, open("bands.json", "w"))
 sys.exit(code)
 '''
+
+
+def kind_of(reply: str) -> str:
+    """A NO ANSWER's kind, its words without its figures or names: what refused it."""
+    found = re.search(r"^verdict: NO ANSWER: (.*)$", reply, re.M)
+    if not found:
+        return "none"
+    words = re.sub(r"\([^)]*\)", "", found.group(1))
+    words = re.sub(r"-?\d[\d.,]*", "#", words)
+    return re.sub(r"the part \S+", "the part", words)[:160]
 
 
 def main(argv: list[str]) -> int:
@@ -93,6 +151,7 @@ def main(argv: list[str]) -> int:
                         image=host.CAE_IMAGE)  # fmt: skip
         verdict = re.search(r"^verdict: (OK|FAIL|DISAGREE|NO ANSWER|UNREAD)", done.stdout, re.M)
         print(f"verdict: {verdict.group(1) if verdict else 'none said'}")
+        print(f"why: {kind_of(done.stdout)}")
         found_file = work / "bands.json"
         if not found_file.exists():
             print("nothing watched")
@@ -104,7 +163,11 @@ def main(argv: list[str]) -> int:
             for band in one["worst"]:
                 print(f"  at {band['height']:.2f} of its height: short {band['short_pct']:.2f}% "
                       f"of the band; its wedges {band['wedges_pct']:.1f}% of it, Orca's core "
-                      f"{band['core_pct']:.1f}%; {band['elements']} elements")
+                      f"{band['core_pct']:.1f}%; the wedges overlapping by "
+                      f"{band['overlap_pct']:.2f}% "
+                      f"of it, the shares' clip at all core losing {band['clipped_pct']:.2f}%, "
+                      f"the wedges outside every element {band['outside_pct']:.2f}%; "
+                      f"{band['elements']} elements")
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return 0

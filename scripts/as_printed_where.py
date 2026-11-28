@@ -30,6 +30,7 @@ from pathlib import Path
 from print_shop.bench import host
 
 sys.path.insert(0, str(Path(__file__).parent))
+from as_printed_bands import kind_of  # noqa: E402
 from as_printed_profile import files_of  # noqa: E402
 
 RUNNER = r'''
@@ -114,6 +115,7 @@ def main(argv: list[str]) -> int:
         verdict = re.search(r"^verdict: (OK|FAIL|DISAGREE|NO ANSWER|UNREAD)", done.stdout, re.M)
         print(f"verdict: {verdict.group(1) if verdict else 'none said'}"
               + (" (refined anyway)" if anyway else ""))
+        print(f"why: {kind_of(done.stdout)}")
         found_file = work / "where.json"
         if not found_file.exists():
             print("nothing watched")
