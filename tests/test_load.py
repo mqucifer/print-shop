@@ -1657,6 +1657,13 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     found = load.refined(over, under, 20.0)
     assert sorted(p[:3] for p in found) == [([0.0, 0.0, 0.0], near, reach),
                                             ([5.0, 5.0, 5.0], near, reach)]
+    # A place in elements no coarser than its aim is said, marked resolved, and not refined:
+    # it tells a study's strategy where (mqucifer/print-shop#385).
+    marked = _read_with({"across_layers_pct": 0.55, "near_limit": [
+        {"at": [0.0, 0.0, 0.0], "reading": "across", "pct": 0.5, "mesh_mm": 20.0},
+        {"at": [5.0, 5.0, 5.0], "reading": "stretch", "pct": 1.3, "mesh_mm": near,
+         "resolved": True}]})
+    assert [p[0] for p in load.refined(marked, marked, 20.0)] == [[0.0, 0.0, 0.0]]
     why = next(p[3] for p in found if p[0] == [0.0, 0.0, 0.0])
     assert why["reading"] == "across" and why["first_pct"] == 0.5
     assert why["limit_pct"] == 0.481 and why["first_cell_mesh_mm"] == 20.0

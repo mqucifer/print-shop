@@ -3076,11 +3076,14 @@ class _Model:
     def _near_limit(self, averaged: Any, whose: np.ndarray, way: np.ndarray,
                     read: dict[str, Any], cell: float) -> list[dict[str, Any]]:
         """The places a core reads highest, across its layers or its stretch any way, as shares
-        of its limits, in elements more than `REFINE_OVER` times what it would be meshed at
-        (`refined`): one for each box `REFINE_CELLS` cells or `HELD_ZONE` across they fall in,
-        its highest there, the highest first, `REFINE_MOST` at the most. Its place in the
-        assembly's axes, which it read, how much, and its element's size. Each element's own
-        points, its core's verdict's (the Sponsor's decision on mqucifer/print-shop#363)."""
+        of its limits: one for each box `REFINE_CELLS` cells or `HELD_ZONE` across they fall in,
+        its highest there, the highest first, `REFINE_MOST` at the most, of those in elements
+        more than `REFINE_OVER` times what it would be meshed at (`refined`), and as many again
+        of those in elements no coarser, marked `resolved`, which aren't refined: a resolved
+        core near its limit says where too, for a study's strategy (mqucifer/print-shop#385).
+        Its place in the assembly's axes, which it read, how much, and its element's size. Each
+        element's own points, its core's verdict's (the Sponsor's decision on
+        mqucifer/print-shop#363)."""
         if not len(averaged.rows):
             return []
         near = max(REFINE_SIZE_CELLS * cell, HELD_FINEST)
@@ -3093,13 +3096,25 @@ class _Model:
         across = 100 * np.einsum("i,nij,j->n", way, averaged.strain, way)
         stretch = 100 * np.abs(np.linalg.eigvalsh(averaged.strain)).max(axis=1)
         coarse = sized > REFINE_OVER * near
+        found: list[dict[str, Any]] = []
+        for mask, resolved in ((coarse, False), (~coarse, True)):
+            found += self._highest(averaged, mask, across, stretch, sized, read, reach,
+                                   resolved)
+        return found
+
+    @staticmethod
+    def _highest(averaged: Any, mask: np.ndarray, across: np.ndarray, stretch: np.ndarray,
+                 sized: np.ndarray, read: dict[str, Any], reach: float,
+                 resolved: bool) -> list[dict[str, Any]]:
+        """`_near_limit`'s places among the points `mask` picks: each box's highest, the highest
+        first, `REFINE_MOST` at the most, each marked `resolved` or not."""
         best: dict[tuple[int, ...], tuple[float, dict[str, Any]]] = {}
         for key, value, limit in (("across", across, read.get("across_limit_pct")),
                                   ("stretch", stretch, read.get("stretch_limit_pct"))):
-            if not limit or not coarse.any():
+            if not limit or not mask.any():
                 continue
             share = value / float(limit)
-            hit = np.flatnonzero(coarse)
+            hit = np.flatnonzero(mask)
             boxes = np.floor(averaged.at[hit] / reach).astype(np.int64)
             # Each box's highest, by sorting on the box then the share, highest last.
             order = np.lexsort((share[hit], boxes[:, 2], boxes[:, 1], boxes[:, 0]))
@@ -3112,7 +3127,8 @@ class _Model:
                     continue
                 best[box] = (float(share[row]), {
                     "at": _list(averaged.at[row], 3), "reading": key,
-                    "pct": round(float(value[row]), 4), "mesh_mm": round(float(sized[row]), 3)})
+                    "pct": round(float(value[row]), 4), "mesh_mm": round(float(sized[row]), 3),
+                    "resolved": resolved})
         ordered = [one for _, one in sorted(best.values(), key=lambda kv: -kv[0])]
         return ordered[:REFINE_MOST]
 
@@ -4140,6 +4156,8 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
             if least is None:
                 continue
             for one in [*(core.get("near_limit") or []), *(other.get("near_limit") or [])]:
+                if one.get("resolved"):
+                    continue
                 limit_pct = core.get(f"{one['reading']}_limit_pct")
                 share = float(one["pct"]) / float(limit_pct) if limit_pct else 0.0
                 if share < least:
