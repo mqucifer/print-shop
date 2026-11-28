@@ -1737,3 +1737,146 @@ def test_a_held_face_s_coarser_mesh_is_coarser_there_too() -> None:
     near_coarse, deep_coarse = held_coarse
     assert near_coarse == pytest.approx(load.COARSER * near)
     assert deep_coarse == pytest.approx(deep)
+
+
+def _inverted_model(banded: bool, leading: tuple[list[str], int] | Exception) -> Any:
+    """A model as far as `_Model._inverted_read` asks: its size, its parts, banded or not, and
+    which of the elements turned inside out its `_leading` puts in a band's leading."""
+    import types
+
+    def found(numbers: list[int]) -> tuple[list[str], int]:
+        if isinstance(leading, Exception):
+            raise leading
+        return leading
+
+    parts = [
+        types.SimpleNamespace(name="frame", band="band.step" if banded else None),
+        types.SimpleNamespace(name="block", band=None),
+    ]
+    return types.SimpleNamespace(
+        size=3.0, assembly=types.SimpleNamespace(parts=parts), _leading=found
+    )
+
+
+#: CalculiX's words for two elements turned inside out, the second twice.
+INVERTED_SAID = (
+    " *ERROR in e_c3d: nonpositive jacobian\n        determinant in element 7\n"
+    " *ERROR in e_c3d: nonpositive jacobian\n        determinant in element 9\n"
+    " *ERROR in e_c3d: nonpositive jacobian\n        determinant in element 9\n"
+)
+WHERE = ": 2 element(s), the first in frame"
+ADVICE = ". One with a curved side on a small hole or a tight round can be: give a finer --mesh"
+
+
+def test_elements_turned_inside_out_in_a_glass_band_s_leading_leave_the_whole_unread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mqucifer/print-shop#382: where each element CalculiX finds turned inside out is in a
+    glass band's leading, the whole is unread, not for memory, so the band's lower bound is read
+    next, and its why says where they are. No advice to mesh finer goes with it."""
+    from print_shop.bench import load
+
+    monkeypatch.setitem(load._by_load, "now", True)
+    model = _inverted_model(True, (["frame"], 0))
+    found = load._Model._inverted_read(model, INVERTED_SAID, WHERE)
+    assert isinstance(found, load._Unread) and not found.memory
+    assert found.evidence == (
+        "CalculiX solved nothing: an element of the mesh, at most 3 mm, is turned inside out, "
+        "and each one it found is in a glass band's leading, frame's, the faces nearest it "
+        "within the band: 2 element(s), the first in frame"
+    )
+    assert str(found).endswith(
+        ". The whole is unread, and each part that names its glass band is read next with it "
+        "left out, as a lower bound"
+    )
+    assert "--mesh" not in str(found)
+
+
+@pytest.mark.parametrize(
+    ("banded", "leading", "said"),
+    [
+        # Away from any band: no band is tried, and the advice stands.
+        (True, ([], 2), "; 2 of the 2 in no glass band's leading, so no band is left out for them"),
+        # One in the leading and one elsewhere: the one elsewhere isn't the band's.
+        (True, (["frame"], 1),
+         "; 1 of the 2 in no glass band's leading, so no band is left out for them"),
+        # Where it can't be found, it's said, and nothing is left to the band.
+        (True, ValueError("forced"),
+         "; whether they're in a glass band's leading couldn't be found: load stopped finding "
+         "whether the 2 element(s) CalculiX found turned inside out are in a glass band's "
+         "leading: ValueError: forced"),
+        # No part names a band: as it was.
+        (False, (["frame"], 0), ""),
+    ],
+)  # fmt: skip
+def test_an_element_turned_inside_out_outside_any_band_s_leading_is_no_answer(
+    banded: bool, leading: tuple[list[str], int] | Exception, said: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mqucifer/print-shop#382: an element turned inside out away from any glass band's leading
+    (a bolt's bore, a tight round elsewhere) stays `NO ANSWER`, with its advice to give a finer
+    `--mesh`, as before; and where the assembly names no band, its words are as they were."""
+    from print_shop.bench import load
+
+    monkeypatch.setitem(load._by_load, "now", True)
+    found = load._Model._inverted_read(_inverted_model(banded, leading), INVERTED_SAID, WHERE)
+    assert type(found) is NoAnswer
+    assert str(found) == (
+        f"CalculiX solved nothing: an element of the mesh, at most 3 mm, is turned inside out"
+        f"{WHERE}{said}{ADVICE}"
+    )
+
+
+def test_the_band_s_own_read_never_leaves_an_element_turned_inside_out_to_the_band_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mqucifer/print-shop#382: with each band left out already, a face where the band was cut
+    away lies on its band, so an element turned inside out there is no answer: the band's read
+    can't be left to itself."""
+    from print_shop.bench import load
+
+    monkeypatch.setitem(load._by_load, "now", True)
+    monkeypatch.setitem(load._bands, "frame", object())
+    found = load._Model._inverted_read(_inverted_model(True, (["frame"], 0)), INVERTED_SAID, WHERE)
+    assert type(found) is NoAnswer and str(found).endswith(WHERE + ADVICE)
+
+
+def test_an_element_turned_inside_out_outside_load_s_own_read_is_never_left_to_a_band(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The operator's review of mqucifer/print-shop#382: `optimise` solves through `load`'s
+    model and places its part with `load._placed`, which empties `_bands`, but never reads a
+    band's bound. So outside `load`'s own read an element turned inside out in a band's leading
+    is no answer, with the advice to give a finer --mesh, as it was, never the whole unread for
+    a band's read that doesn't follow. `load.run` says it's reading while it reads, and after."""
+    from print_shop.bench import load
+
+    looked: list[str] = []
+    model = _inverted_model(True, (["frame"], 0))
+
+    def leading(numbers: list[int]) -> tuple[list[str], int]:
+        looked.append("looked")
+        return ["frame"], 0
+
+    model._leading = leading
+    found = load._Model._inverted_read(model, INVERTED_SAID, WHERE)
+    assert type(found) is NoAnswer and str(found).endswith(WHERE + ADVICE)
+    assert looked == [], "nothing is looked for that nothing follows"
+    during: list[bool] = []
+
+    def reading(args: Any, report: Any) -> None:
+        during.append(load._by_load["now"])
+
+    from print_shop.bench import cae, progress
+
+    monkeypatch.setattr(load, "_read", reading)
+    monkeypatch.setattr(progress, "watch", lambda: None)
+    monkeypatch.setattr(progress, "stop", lambda: None)
+    monkeypatch.setattr(cae, "clear_stale", lambda: None)
+    monkeypatch.setattr(cae, "clear_own", lambda: None)
+    import types
+
+    nothing: Any = None
+    report: Any = types.SimpleNamespace(numbers={})
+    load.run(nothing, report)
+    assert during == [True] and load._by_load["now"] is False

@@ -71,9 +71,13 @@ held to `--friction` where that's given.
 axes and turns and moves with the part, and a part turned off the assembly's axes is cut round
 its dovetail in its own. Where gmsh can't curve every element onto the parts' faces without
 turning one inside out, as on a traced glass frame, the mesh is made again with straight sides,
-and the reply says why. On that mesh a triangle is on a face where its corners are, as its
-mid-side nodes are on its chords, off a curved face, so a part drawn in its print pose and placed
-by its turns, as a design run places it, is told from the curved parts it meets
+and the reply says why. Where CalculiX still finds an element of it turned inside out, it's
+`NO ANSWER`, unless each one is in a glass band's leading, its nearest faces a banded part's
+and within its band: then the whole is unread, as where it meets the memory, and each banded
+part is read next with its band left out, a lower bound (mqucifer/print-shop#382). On the
+straight mesh a triangle is on a face where its corners are, as its mid-side nodes are on its
+chords, off a curved face, so a part drawn in its print pose and placed by its turns, as a
+design run places it, is told from the curved parts it meets
 (mqucifer/print-shop#319). Where gmsh refuses the joined parts because its triangles on one face
 cross another's, as where a cap sits in its counterbore with play round it and the two
 cylinders' chords sag into each other, the pairs of faces that meet nowhere and lie closer than
@@ -567,6 +571,28 @@ def on_band(face: Any, band: list[Any]) -> bool:
     )
     middle = Part.Vertex(App.Vector(*corners[int(areas.argmax())].mean(axis=0)))
     return any(s.distToShape(middle)[0] <= ON_BAND for s in near)
+
+
+def in_band(face: Any, band: list[Any]) -> bool:
+    """Whether a face of a whole part lies within its glass band's region, as its leading's
+    faces do (mqucifer/print-shop#382): the middle of each of its own triangles is inside one of
+    the band's solids, or on it, within `ON_BAND`. A face that only meets the band along an
+    edge, or runs on past it, is off it."""
+    import FreeCAD as App
+
+    box = App.BoundBox(face.BoundBox)
+    box.enlarge(ON_BAND)
+    near = [s for s in band if s.BoundBox.intersect(box)]
+    if not near:
+        return False
+    points, triangles = face.tessellate(ON_BAND_CHORD)
+    if not triangles:
+        return False
+    corners = np.array([[[p.x, p.y, p.z] for p in (points[i] for i in t)] for t in triangles])
+    return all(
+        any(s.isInside(App.Vector(*middle), ON_BAND, True) for s in near)
+        for middle in corners.mean(axis=1)
+    )
 
 
 def _moved(solid: Any, part: PartAt) -> Any:
@@ -1522,7 +1548,17 @@ class _Model:
         self._results_back(fea)
         self.solve_s = round(time.time() - began, 2)
         results = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject")]
-        self._inverted(fea)
+        if "nonpositive jacobian" in str(getattr(fea, "ccx_stdout", "")):
+            tidy_solve(fea)
+            where = self._inverted_said(str(fea.ccx_stdout))
+            if not self.straight:
+                raise _Curved(
+                    "CalculiX found an element of the curved mesh, at most "
+                    f"{self.size:g} mm, turned inside out{where}",
+                    self.closes,
+                    self.tight,
+                )
+            raise self._inverted_read(str(fea.ccx_stdout), where)
         # Two passes, and a glass band's read, which nothing follows (the operator, on a design
         # run's assembly on mqucifer/print-shop#376), are solved again iteratively where the
         # direct solver met the memory.
@@ -1551,6 +1587,111 @@ class _Model:
             self.printed = _printed(os.path.splitext(fea.inp_file_name)[0] + ".dat", self.row)
         tidy_solve(fea)
         self._balance()
+
+    def _inverted_read(self, said: str, where: str) -> NoAnswer:
+        """What the straight mesh says where CalculiX finds elements turned inside out: no answer,
+        with the advice to give a finer --mesh; or, where each one lies in a glass band's
+        leading (`_leading`), as on a traced frame's tiny arcs, the whole unread, so each part
+        that names its band is read next with it left out, a lower bound, as where the whole
+        meets the memory or the time or the mesh doesn't part it (mqucifer/print-shop#382). Only
+        in `load`'s own read (`_by_load`), which reads that bound: `optimise` solves through
+        this model and never does, so there it's no answer, as it was. The band's own read, with
+        every band left out already, is never left to it again."""
+        mesh = f"an element of the mesh, at most {self.size:g} mm,"
+        numbers = list(dict.fromkeys(int(n) for n in INVERTED.findall(said)))
+        found = ""
+        banded = any(p.band is not None for p in self.assembly.parts)
+        if numbers and _by_load["now"] and not _bands and banded:
+            try:
+                with step(
+                    f"finding whether the {len(numbers)} element(s) CalculiX found turned inside "
+                    "out are in a glass band's leading"
+                ):
+                    leading, elsewhere = self._leading(numbers)
+            except NoAnswer as unfound:
+                # Where it can't be found, nothing is left to the band: said as it is.
+                found = f"; whether they're in a glass band's leading couldn't be found: {unfound}"
+            else:
+                if leading and not elsewhere:
+                    evidence = (
+                        f"CalculiX solved nothing: {mesh} is turned inside out, and each one it "
+                        f"found is in a glass band's leading, {', '.join(leading)}'s, the faces "
+                        f"nearest it within the band{where}"
+                    )
+                    return _Unread(
+                        f"{evidence}. The whole is unread, and each part that names its glass "
+                        "band is read next with it left out, as a lower bound",
+                        evidence,
+                    )
+                found = (
+                    f"; {elsewhere} of the {len(numbers)} in no glass band's leading, so no band "
+                    "is left out for them"
+                )
+        return NoAnswer(
+            f"CalculiX solved nothing: {mesh} is turned inside out{where}{found}. One with a "
+            "curved side on a small hole or a tight round can be: give a finer --mesh"
+        )
+
+    def _leading(self, numbers: list[int]) -> tuple[list[str], int]:
+        """Which of the elements CalculiX found turned inside out lie in a glass band's leading
+        (mqucifer/print-shop#382): an element does where it's in a part that names its band,
+        and each of its nearest faces, those within its longest side of its middle, or the one
+        nearest it where none is, no further than the mesh's size, is a face of that part and
+        lies within that band's region, where the assembly puts it (`in_band`). A face two parts
+        share is the banded one's too, but an element of the other part beside it is that
+        part's. The names of the parts whose leading holds any, and how many lie elsewhere: one
+        with no face within the mesh's size of it is elsewhere."""
+        import FreeCAD as App
+        import Part
+
+        folder = Path(self.assembly.path).parent
+        regions = {
+            k: [_moved(s, part) for s in Part.read(str(folder / part.band)).Solids
+                if s.Volume > 1e-6]
+            for k, part in enumerate(self.assembly.parts)
+            if part.band is not None
+        }  # fmt: skip
+        faces = self.whole.Faces
+        boxes = np.array(
+            [[b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax] for b in (f.BoundBox for f in faces)]
+        ).reshape(-1, 6)
+        owners = self._face_owners()
+        #: Each face looked at, by its index: the parts it's a face of whose band it lies in.
+        banded: dict[int, set[int]] = {}
+        held: set[int] = set()
+        elsewhere = 0
+        for number in numbers:
+            corners = np.array([self.nodes[n] for n in self.fem.getElementNodes(number)[:4]])
+            middle = corners.mean(axis=0)
+            longest = max(float(np.linalg.norm(a - b)) for a in corners for b in corners)
+            reach = max(longest, self.size)
+            close = np.nonzero(
+                np.all(boxes[:, :3] - reach <= middle, axis=1)
+                & np.all(middle <= boxes[:, 3:] + reach, axis=1)
+            )[0]
+            point = Part.Vertex(App.Vector(*middle))
+            near = sorted((float(faces[i].distToShape(point)[0]), int(i)) for i in close)
+            mine = [i for d, i in near if d <= longest] or [
+                i for d, i in near[:1] if d <= self.size
+            ]
+            for i in mine:
+                if i not in banded:
+                    banded[i] = {
+                        k for k in owners[i] if k in regions and in_band(faces[i], regions[k])
+                    }
+            # The banded parts it's in whose band holds each of its nearest faces.
+            inside = App.Vector(*middle)
+            theirs = {
+                k
+                for k in set.intersection(*(banded[i] for i in mine))
+                if self.solids[k].isInside(inside, 1e-6, True)
+            } if mine else set()  # fmt: skip
+            if theirs:
+                held.update(theirs)
+            else:
+                elsewhere += 1
+        close_faces._let_go(*faces)
+        return [self.assembly.parts[k].name for k in sorted(held)], elsewhere
 
     def _unparted_read(self, unparted: _Unparted) -> NoAnswer:
         """What two passes say of a mesh that gives parts no element of their own: the whole
@@ -1595,7 +1736,9 @@ class _Model:
             f"{fem.NodeCount:,} nodes, takes about {need / 2**30:.2f} GiB to set up in load's "
             f"own process, and the container's memory has {max(left, 0) / 2**30:.2f} GiB left, "
             "by its own count: so it isn't set up"
-            + (", as held high, where a lower bound can follow, it may not fit" if high else "")
+            + (", as held high, where a lower bound can follow, it may not fit" if high else ""),
+            need,
+            max(left, 0),
         )
 
     def _write_need(self, fem: Any) -> float:
@@ -1627,7 +1770,9 @@ class _Model:
             f"{fem.NodeCount:,} nodes, takes about {need / 2**30:.2f} GiB {what} in load's own "
             f"process, and the container's memory has {max(left, 0) / 2**30:.2f} GiB left, by "
             "its own count: so it isn't done"
-            + (", as held high, where a lower bound can follow, it may not fit" if high else "")
+            + (", as held high, where a lower bound can follow, it may not fit" if high else ""),
+            need,
+            max(left, 0),
         )
 
     def _results_back(self, fea: Any) -> None:
@@ -1669,7 +1814,10 @@ class _Model:
                 f"{STRAIGHT if self.straight else ''}, and its mesh takes about "
                 f"{need / 2**30:.2f} GiB read back, where the container's memory has "
                 f"{max(left, 0) / 2**30:.2f} GiB left, by its own count: so it isn't read back"
-                + (", as held high, where a lower bound can follow, it may not fit" if high else "")
+                + (", as held high, where a lower bound can follow, it may not fit"
+                   if high else ""),
+                need,
+                max(left, 0),
             )
         full = memory_met(kills)
         if full is None:
@@ -1964,11 +2112,7 @@ class _Model:
                 self.closes,
                 self.tight,
             )
-        raise NoAnswer(
-            f"CalculiX solved nothing: an element of the mesh, at most {self.size:g} mm, is "
-            f"turned inside out{where}. One with a curved side on a small hole or a tight "
-            "round can be: give a finer --mesh"
-        )
+        raise self._inverted_read(str(fea.ccx_stdout), where)
 
     def _iterated(self, fea: Any, analysis: Any, limit: int, printed: bool = False,
                   direct: bool = False, least: int = 1) -> bool:
@@ -3516,12 +3660,23 @@ class _Unread(NoAnswer):
     solves. A part that names its glass band is read again without it (mqucifer/print-shop#295).
     `evidence` is what it met, without what to do."""
 
-    def __init__(self, said: str, evidence: str | None = None, memory: bool = False) -> None:
+    def __init__(
+        self,
+        said: str,
+        evidence: str | None = None,
+        memory: bool = False,
+        need: float | None = None,
+        room: float | None = None,
+    ) -> None:
         super().__init__(said)
         self.evidence = said if evidence is None else evidence
         #: Whether it met the container's memory, which two passes read within
         #: (mqucifer/print-shop#301).
         self.memory = memory
+        if memory:
+            # Kept, with the need and room in bytes where a check said them, so that where the
+            # answer isn't the whole read the host can offer it more (mqucifer/print-shop#380).
+            progress.met(need, room)
 
 
 class _Unparted(NoAnswer):
@@ -3559,13 +3714,17 @@ def _banded_to_do() -> str:
     )
 
 
-def _model_unread(model: Any, evidence: str) -> NoReturn:
+def _model_unread(
+    model: Any, evidence: str, need: float | None = None, room: float | None = None
+) -> NoReturn:
     """`_memory_unread`, for a model: banded where any of its parts names its glass band."""
     parts = getattr(getattr(model, "assembly", None), "parts", [])
-    _memory_unread(evidence, any(getattr(p, "band", None) is not None for p in parts))
+    _memory_unread(evidence, any(getattr(p, "band", None) is not None for p in parts), need, room)
 
 
-def _memory_unread(evidence: str, banded: bool = False) -> NoReturn:
+def _memory_unread(
+    evidence: str, banded: bool = False, need: float | None = None, room: float | None = None
+) -> NoReturn:
     """The whole unread for the container's memory, `evidence` what it met
     (mqucifer/print-shop#375, mqucifer/print-shop#376), with what to do: `banded` where its
     glass bands are named."""
@@ -3581,6 +3740,10 @@ def _memory_unread(evidence: str, banded: bool = False) -> NoReturn:
         f"holds: {to_do}. {evidence}. Every part, joint and bolt of it is left unread",
         evidence,
         memory=True,
+        # The need and the room a check held it to, in bytes, for the host to say where it's
+        # offered more (mqucifer/print-shop#380).
+        need=need,
+        room=room,
     )
 
 
@@ -4193,11 +4356,23 @@ def run(args: Any, report: Report) -> None:
     # The container's memory said as it goes, for the host to say where it was killed
     # (mqucifer/print-shop#336).
     progress.watch()
+    progress.forget_met()
     # A killed command's mesh and solve files, left on disk, go (mqucifer/print-shop#376).
     cae.clear_stale()
     try:
+        _by_load["now"] = True
         _read(args, report)
+    except NoAnswer:
+        # Where its read met the container's memory on the way, the host may read it again on
+        # a host with more (mqucifer/print-shop#380).
+        progress.say_met()
+        raise
+    else:
+        if "lower_bound" in report.numbers:
+            # Read as a bound, where the whole met the memory: the whole may read with more.
+            progress.say_met()
     finally:
+        _by_load["now"] = False
         cae.clear_own()
         _clock["now"] = None
         _joined.clear()
@@ -4965,6 +5140,10 @@ def _give_back() -> None:
     give_back()
 
 
+#: Whether `load`'s own read is running (`run`), which reads a glass band's lower bound where the
+#: whole is unread: `optimise`, which solves through the same model, never does
+#: (mqucifer/print-shop#382).
+_by_load: dict[str, bool] = {"now": False}
 #: Two passes' clock (mqucifer/print-shop#301); or the one pass's, where it could go on to two
 #: passes (`_OnePass`, mqucifer/print-shop#331); or None, where nothing stops early.
 _clock: dict[str, Any] = {"now": None}
