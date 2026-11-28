@@ -33,7 +33,9 @@ Nothing here changes how the bench reads anything else.
   (mqucifer/print-shop#363);
 - `wrong-rings`: each layer's core rings, as GEOS reads them from the mesh Orca slices, made
   0.1 mm smaller all round, as a wrong reading of them would be, which the band check, held
-  to those same rings, can't see (mqucifer/print-shop#363's review).
+  to those same rings, can't see (mqucifer/print-shop#363's review);
+- `slow`: a second left of the read's limit, so a refined read's direct solve is projected past
+  it and solved by the iterative solver instead, corrected (mqucifer/print-shop#363).
 
 And either of these may follow MODE, for two runs read on the same meshes
 (mqucifer/print-shop#348): gmsh's high-order optimisation numbers each patch of elements it
@@ -98,6 +100,8 @@ elif mode == "iterative":
     # A part read as printed solved by CalculiX's iterative solver from the start, corrected to
     # the nodes' balance (mqucifer/print-shop#363).
     load.ITERATE_PRINTED = True
+elif mode == "slow":
+    load._time_left = lambda: 1.0
 elif mode == "wrong-rings":
     slices: Any = importlib.import_module("bench.slices")
     import shapely

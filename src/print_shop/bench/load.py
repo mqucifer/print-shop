@@ -677,6 +677,10 @@ class _Model:
         #: worst cell held too few elements for its reading to be its cell's (`refined`,
         #: mqucifer/print-shop#363).
         self.refine_at: list[Refine] = []
+        #: The first read's direct solve, its seconds and elements, where this is a refined
+        #: read (`too_slow`); and why it's solved iteratively, where it is for that.
+        self.first_solve: tuple[float, int] | None = None
+        self.slow_said: str | None = None
         #: How many times the finer mesh's size its held faces are meshed at: `COARSER` on the
         #: coarser mesh (`coarser`).
         self.held_scale = 1.0
@@ -1531,7 +1535,18 @@ class _Model:
             with step(f"CalculiX's solve of the joined parts, as a part is printed, {made}"):
                 # Corrected where a joint's force is read from the nodes' balance; with no
                 # joint, the first solve is the answer.
-                solved = not ITERATE_PRINTED and self._iterated(
+                slow = self.first_solve is not None and too_slow(
+                    *self.first_solve, fem.VolumeCount, _time_left())
+                if slow and self.first_solve is not None:
+                    first_s, first_n = self.first_solve
+                    self.slow_said = (
+                        f"a part is read as printed, and its direct solve at "
+                        f"{fem.VolumeCount} elements was projected to take "
+                        f"{projected_direct_s(first_s, first_n, fem.VolumeCount):.0f} s, from "
+                        f"its first read's {first_s:.0f} s at {first_n}, past half the "
+                        f"{_time_left():.0f} s left, so it's solved by CalculiX's iterative "
+                        "solver,")
+                solved = not ITERATE_PRINTED and not slow and self._iterated(
                     fea, analysis, 0, printed=True, direct=True,
                     least=1 if self.assembly.joints else 0)
                 if not solved:
@@ -2193,7 +2208,9 @@ class _Model:
             text = _cload(text, left, self.row)
         self.residuals = runs
         why = (
-            "a part is read as printed, so it's solved by CalculiX's direct solver,"
+            self.slow_said
+            if printed and not direct and self.slow_said
+            else "a part is read as printed, so it's solved by CalculiX's direct solver,"
             if direct
             else "a part is read as printed, and it's solved by CalculiX's iterative solver, as "
             "it was asked to be,"
@@ -4017,6 +4034,7 @@ def _solved(
     cores: dict[str, list[Any]] | None = None,
     coarser_of: tuple[list[Any], int] | None = None,
     refine: list[Refine] | None = None,
+    first: tuple[float, int] | None = None,
 ) -> dict[str, Any]:
     """One solve at one mesh, and everything read from it, meshed finer round each place in
     `refine` (`refined`). Where gmsh can't curve every
@@ -4033,6 +4051,7 @@ def _solved(
     def model(straight: bool) -> _Model:
         made = _Model(assembly, placed, args, size, straight, two_pass, spread, cores)
         made.refine_at = list(refine or [])
+        made.first_solve = first
 
         if weighed is not None:
             made.weighed = weighed
@@ -4181,6 +4200,37 @@ def held_zone_said(zone: dict[str, Any] | None) -> str:
             f"a point "
             f"reading of {zone['across_layers_pct']:.3f}% across its layers and "
             f"{zone['stretch_pct']:.3f}% any way, at the mesh's scale, not judged")
+
+
+#: How a direct solve's seconds grow with its elements' count (`projected_direct_s`), and the
+#: share of the time left a refined read's direct solve may be projected to take before it's
+#: solved iteratively instead (`too_slow`), its refined coarser read still to come.
+DIRECT_GROWTH = 1.5
+SLOW_SHARE = 0.5
+
+
+def projected_direct_s(first_s: float, first_elements: int, elements: int) -> float:
+    """A direct solve's projected seconds at `elements`, from a first solve's `first_s` at
+    `first_elements`, grown by their ratio to the `DIRECT_GROWTH`."""
+    return float(first_s * (elements / max(first_elements, 1)) ** DIRECT_GROWTH)
+
+
+def too_slow(first_s: float | None, first_elements: int, elements: int, left: float) -> bool:
+    """Whether a refined printed read's direct solve is projected past `SLOW_SHARE` of the
+    seconds `left` (mqucifer/print-shop#363, the operator's ruling): then it's solved by the
+    iterative solver and corrected, held to the same balance, so it ends. None known, not."""
+    if first_s is None:
+        return False
+    return projected_direct_s(first_s, first_elements, elements) > SLOW_SHARE * left
+
+
+def _time_left() -> float:
+    """The seconds this command has left of its limit (`BENCH_TIMEOUT`), infinite where none."""
+    try:
+        limit = float(os.environ.get("BENCH_TIMEOUT", "inf"))
+    except ValueError:
+        return float("inf")
+    return limit - progress.since()
 
 
 def coarser_refine(places: list[Refine]) -> list[Refine]:
@@ -4788,11 +4838,13 @@ def _run(
             # finer round every place it reads near its limit, and read again, both meshes.
             with step("meshing again finer round a printed core's worst cells"):
                 pass
-            fine = {**_solved(assembly, placed, args, size, cores=cores, refine=places),
-                    "refined": places}
+            first_fine = (float(fine["solve_s"]), int(fine["elements"]))
+            first_coarse = (float(coarse["solve_s"]), int(coarse["elements"]))
+            fine = {**_solved(assembly, placed, args, size, cores=cores, refine=places,
+                              first=first_fine), "refined": places}
             coarse = _solved(
                 assembly, placed, args, round(size * COARSER, 3), cores=cores,
-                coarser_of=fine["closes"], refine=coarser_refine(places),
+                coarser_of=fine["closes"], refine=coarser_refine(places), first=first_coarse,
             )
 
 

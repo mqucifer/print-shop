@@ -1886,3 +1886,16 @@ def test_an_element_turned_inside_out_outside_load_s_own_read_is_never_left_to_a
     report: Any = types.SimpleNamespace(numbers={})
     load.run(nothing, report)
     assert during == [True] and load._by_load["now"] is False
+
+
+def test_a_refined_read_too_big_for_the_direct_solver_in_the_time_left_is_solved_iteratively(
+) -> None:
+    """mqucifer/print-shop#363, the operator's ruling: a refined printed read whose direct
+    solve is projected past half the time left, from the first read's solve's seconds scaled by
+    its elements' count to the 1.5, the direct solver's usual growth, is solved by the
+    iterative solver and corrected, held to the same balance; one that fits, by the direct."""
+    assert load.projected_direct_s(100.0, 7_000, 71_736) == pytest.approx(
+        100.0 * (71_736 / 7_000) ** 1.5)
+    assert load.too_slow(100.0, 7_000, 71_736, left=3600 - 2180)
+    assert not load.too_slow(100.0, 7_000, 8_000, left=3000)
+    assert not load.too_slow(None, 7_000, 71_736, left=3000)

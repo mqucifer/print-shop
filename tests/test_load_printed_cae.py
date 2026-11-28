@@ -244,6 +244,19 @@ def forced(cae: Any, mode: str, *args: str) -> Answer:
     return asked[(mode, args)]
 
 
+def test_a_refined_read_too_slow_for_the_direct_solver_is_solved_iteratively(cae: Any) -> None:
+    """mqucifer/print-shop#363, the operator's ruling: where a refined printed read's direct
+    solve is projected past half the time left, it's solved by the iterative solver and
+    corrected, held to the same balance, so it ends; it reads as the direct solver does, and
+    the reply says which solver read it and why. Planted with a second left (`slow`)."""
+    slow = forced(cae, "slow", "load", "load/printed-2-20.json", *TIP)
+    direct = cae("load", "load/printed-2-20.json", *TIP)
+    assert slow.numbers.get("refined"), slow.text
+    assert "projected to take" in slow.text and "iterative solver" in slow.text, slow.text
+    assert slow.verdict == direct.verdict, slow.text
+    assert slow.numbers["moves_mm"] == pytest.approx(direct.numbers["moves_mm"], rel=1e-3)
+
+
 def test_a_read_whose_layer_rings_are_wrong_is_refused(cae: Any) -> None:
     """mqucifer/print-shop#363's review: the band check's "Orca's" side is the same rings the
     elements are clipped by, so a wrong reading of them it can't see. Each part's rings are
