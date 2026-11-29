@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 from print_shop.bench import overlap as overlap_module
+from print_shop.rounds import standing
 from print_shop.rounds.box import Ran
 from print_shop.rounds.needs import Need
 from print_shop.rounds.run import Run
@@ -278,22 +279,23 @@ def test_a_lip_rule_set_by_a_person_is_kept_at_a_resume_and_read_by_capture(
         tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=GLASS, **DONE),
         answers=("OK", "OK", ("OK", {"least_open_pct": 61.5, "least_open_file": "pane.step"})),
     )
-    run.set_glass_lips(dict(LIPS), "sponsor")
+    lips = standing.lips_from(["references/frame.step=1.2,0.55,60", "1.2,0.6,70"])
+    run.set_glass_lips(lips, "sponsor")
     again = Run.load(run.folder, Scripted([tool("blocked", reason="Out of turns.")]))
-    assert again.state.glass_lips == {**LIPS, "by": "sponsor"}, "a resume keeps the rule"
+    assert again.state.glass_lips == {**lips, "by": "sponsor"}, "a resume keeps the rule"
     events = [json.loads(line) for line in run.session.events.read_text().splitlines()]
-    assert {"kind": "glass_lips", "by": "sponsor", **LIPS}.items() <= next(
-        e for e in events if e["kind"] == "glass_lips"
-    ).items()
+    kept = next(e for e in events if e["kind"] == "glass_lips")
+    assert kept["by"] == "sponsor" and kept["frames"] == {"references/frame.step": LIPS}
     in_rounds(run, THICK)
     run.drive()
     asked = [" ".join(a[2:]) for a in run.box.asked]  # type: ignore[attr-defined]
     assert f"{HOLD} --full-rim 1.2 --least-rim 0.55 --min-visible 60" in asked, asked
     done = replies(run)[0]
     assert (
-        "- The harness's own `capture` reads at the request's lip rule, set by sponsor: a full "
-        "rim of 1.2 mm and never under 0.55 mm, both before play, with 60% of each pane visible."
-    ) in done["reply"]
+        "- The harness's own `capture` reads `references/frame.step` at the request's lip rule, "
+        "set by sponsor: a full rim of 1.2 mm and never under 0.55 mm, both before play, with "
+        "60% of each pane visible."
+    ) in done["reply"], "the frame's own rule, not the bare one"
 
 
 def test_an_asks_question_says_the_lip_rule_capture_read_at(tmp_path: Path) -> None:
@@ -305,7 +307,7 @@ def test_an_asks_question_says_the_lip_rule_capture_read_at(tmp_path: Path) -> N
         variants=[{"name": "A", "files": ["pane.step"]}],
         glass=GLASS,
     )
-    for lips in (None, dict(LIPS)):
+    for lips in (None, standing.lips_from(["1.2,0.55,60"])):
         run = started(tmp_path / str(bool(lips)), asked, tool("send_ask", says="The pane."))
         if lips:
             run.set_glass_lips(lips, "sponsor")
@@ -321,8 +323,9 @@ def test_a_run_started_with_a_lip_rule_keeps_it_as_the_starts(tmp_path: Path) ->
     from tests.test_holding import REQUEST
 
     model = Scripted([tool("blocked", reason="Out of turns.")])
-    run = Run.start(tmp_path, "r", REQUEST, [], model, glass_lips=dict(LIPS), sleep=lambda _: None)
-    assert Run.load(run.folder, model).state.glass_lips == {**LIPS, "by": "start"}
+    lips = standing.lips_from(["1.2,0.55,60"])
+    run = Run.start(tmp_path, "r", REQUEST, [], model, glass_lips=lips, sleep=lambda _: None)
+    assert Run.load(run.folder, model).state.glass_lips == {**lips, "by": "start"}
     plain = started(tmp_path / "plain")
     assert plain.state.glass_lips is None, "none unless given"
 

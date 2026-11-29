@@ -39,8 +39,10 @@ it sits needs support, and the way out of that isn't to weaken the check.
 **The request's lip rule is the person's** (mqucifer/print-shop#400). A request that sizes
 each pane's rim by the share left visible gives three figures: the full rim and the least, in mm
 before play, and the share, in percent. Whoever starts or resumes the run gives them, with
-`scripts/rounds.py ... --glass-lips FULL,LEAST,MINVIS`; the run keeps them with who gave them
-(`State.glass_lips`), and the standing `capture` reads every frame at them. The model never sets
+`scripts/rounds.py ... --glass-lips FULL,LEAST,MINVIS`, and a frame built at a share of its own
+`--glass-lips FRAME=FULL,LEAST,MINVIS`, the bare rule for every frame not named. The run keeps
+them with who gave them (`State.glass_lips`), and the standing `capture` reads each frame at its
+rule (`rule_for`). The model never sets
 them: a `glass` that gives a lip rule is refused. With none set, `capture` reads at its own least
 lip, as before, and each stop says which rule it read at.
 
@@ -95,8 +97,8 @@ LIPS = ("full_rim", "least_rim", "min_visible")
 #: A `glass` that gives a lip rule: it's the person's, not the model's.
 LIPS_REFUSED = (
     "`glass` gives no lip rule: `capture`'s rims sized to the visible share are set by the person "
-    "who starts or resumes the run (`--glass-lips FULL,LEAST,MINVIS`), and the harness reads "
-    "every frame at them. Leave out `full_rim`, `least_rim` and `min_visible`. "
+    "who starts or resumes the run (`--glass-lips [FRAME=]FULL,LEAST,MINVIS`), and the harness "
+    "reads each frame at its own. Leave out `full_rim`, `least_rim` and `min_visible`. "
 )
 KEYS = {"frame", "panes", "with", "pocket_z", "clearance", "pane_thickness"}
 #: A flush frame's own keys (mqucifer/print-shop#293).
@@ -160,15 +162,15 @@ class Glass:
             kept["face_clearance"] = self.face_clearance
         return kept
 
-    def commands(self, lips: dict[str, Any] | None = None) -> dict[str, str]:
-        """Each check's command, by its name: `capture` at the person's lip rule where the run
-        has one (`lips`, mqucifer/print-shop#400), and at its own where it hasn't."""
+    def commands(self, rule: dict[str, Any] | None = None) -> dict[str, str]:
+        """Each check's command, by its name: `capture` at the person's lip rule for this frame
+        where the run has one (`rule`, mqucifer/print-shop#400), and at its own where it hasn't."""
         q = shlex.quote
         others = "".join(f" --with {q(name)}" for name in self.others)
         rims = (
             " --full-rim {full_rim:g} --least-rim {least_rim:g} --min-visible {min_visible:g}"
-            .format(**lips)
-            if lips
+            .format(**rule)
+            if rule
             else ""
         )
         return {
@@ -480,7 +482,7 @@ def borne_out(glass: list[Glass], steps: dict[str, Any]) -> str:
 
 
 def _as_a_need(
-    name: str, one: Glass, ran: list[tuple[Need, Reading]], lips: dict[str, Any] | None = None
+    name: str, one: Glass, ran: list[tuple[Need, Reading]], rule: dict[str, Any] | None = None
 ) -> tuple[Need, Reading] | None:
     """A settled need that runs this check on this frame, and on every pane of it: its reading is
     the standing check's, at the request's own figures. A rim sized by the request's share can be
@@ -496,7 +498,7 @@ def _as_a_need(
             # A flush frame's raised faces are read too: a need that doesn't read them isn't
             # the standing check (mqucifer/print-shop#293).
             continue
-        if name == HOLD and lips and not _at_lips(words, lips):
+        if name == HOLD and rule and not _at_lips(words, rule):
             # Where the person set the lip rule, only a need read at it is the standing check
             # (mqucifer/print-shop#400).
             continue
@@ -504,17 +506,21 @@ def _as_a_need(
     return None
 
 
-def lips_from(given: str) -> dict[str, float]:
-    """The person's lip rule from `--glass-lips FULL,LEAST,MINVIS`, as `capture` takes it: the
-    full rim and the least, in mm before play, the least no more than the full, and the share
-    left visible, in percent. ValueError, saying what's wrong, where it isn't."""
+#: `--glass-lips`, as it's given: a rule for every frame not named, or one for a frame.
+LIPS_FORM = "[FRAME=]FULL,LEAST,MINVIS"
+
+
+def rule_from(given: str) -> dict[str, float]:
+    """One lip rule, `FULL,LEAST,MINVIS`, as `capture` takes it: the full rim and the least, in
+    mm before play, the least no more than the full, and the share left visible, in percent.
+    ValueError, saying what's wrong, where it isn't."""
     words = [w.strip() for w in given.split(",")]
     try:
         full, least, share = (float(w) for w in words)
     except ValueError:
         raise ValueError(
-            f"--glass-lips is FULL,LEAST,MINVIS, three numbers: the full rim and the least, in "
-            f"mm before play, and the share of each pane left visible, in percent: not {given!r}"
+            f"--glass-lips is {LIPS_FORM}, three numbers: the full rim and the least, in mm "
+            f"before play, and the share of each pane left visible, in percent: not {given!r}"
         ) from None
     if not all(math.isfinite(v) for v in (full, least, share)) or not 0 < least <= full:
         raise ValueError("--glass-lips: the least rim is over 0 and no more than the full rim")
@@ -523,19 +529,78 @@ def lips_from(given: str) -> dict[str, float]:
     return {"full_rim": full, "least_rim": least, "min_visible": share}
 
 
-def lips_said(lips: dict[str, Any] | None) -> str:
-    """The lip rule the harness's own `capture` reads at, in a line."""
+def lips_from(given: list[str]) -> dict[str, Any]:
+    """The person's lip rules from each `--glass-lips [FRAME=]FULL,LEAST,MINVIS`: one bare rule
+    for every frame not named (`all`), and one for each frame named as `glass` names it
+    (`frames`). ValueError, saying what's wrong, where they aren't."""
+    found: dict[str, Any] = {"all": None, "frames": {}}
+    for one in given:
+        frame, _, figures = one.rpartition("=")
+        frame = frame.strip()
+        rule = rule_from(figures)
+        if not frame:
+            if "=" in one:
+                raise ValueError(f"--glass-lips {one!r}: a frame's name goes before its `=`")
+            if found["all"] is not None:
+                raise ValueError(
+                    "--glass-lips gives one rule for every frame not named, and a frame's own as "
+                    "FRAME=FULL,LEAST,MINVIS: two were given with no frame"
+                )
+            found["all"] = rule
+        elif frame in found["frames"]:
+            raise ValueError(f"--glass-lips names `{frame}` twice")
+        else:
+            found["frames"][frame] = rule
+    return found
+
+
+def rule_for(lips: dict[str, Any] | None, frame: str) -> dict[str, Any] | None:
+    """The rule a frame is read at: its own, or the one for every frame not named, or None,
+    `capture`'s own."""
     if not lips:
-        return (
-            "The harness's own `capture` reads at its own lip rule, 0.4 mm after play: no lip "
-            "rule was set for this run (`--glass-lips`)."
-        )
-    by = f", set by {lips['by']}" if lips.get("by") else ""
+        return None
+    rule = (lips.get("frames") or {}).get(frame) or lips.get("all")
+    return dict(rule) if rule else None
+
+
+def _rule_words(rule: dict[str, Any]) -> str:
     return (
-        f"The harness's own `capture` reads at the request's lip rule{by}: a full rim of "
-        f"{lips['full_rim']:g} mm and never under {lips['least_rim']:g} mm, both before play, "
-        f"with {lips['min_visible']:g}% of each pane visible."
+        f"a full rim of {rule['full_rim']:g} mm and never under {rule['least_rim']:g} mm, both "
+        f"before play, with {rule['min_visible']:g}% of each pane visible"
     )
+
+
+def lips_said(lips: dict[str, Any] | None, frames: list[str]) -> list[str]:
+    """The lip rule the harness's own `capture` read each frame at, a line for each rule, with
+    who set it, and a line for a frame given a rule that no frame read has."""
+    by = f", set by {lips['by']}" if lips and lips.get("by") else ""
+    rules: dict[str, list[str]] = {}
+    for frame in dict.fromkeys(frames):
+        rule = rule_for(lips, frame)
+        key = _rule_words(rule) if rule else ""
+        rules.setdefault(key, []).append(f"`{frame}`")
+    lines = []
+    for words, named in rules.items():
+        if words:
+            lines.append(
+                f"The harness's own `capture` reads {', '.join(named)} at the request's lip "
+                f"rule{by}: {words}."
+            )
+        else:
+            lines.append(
+                f"The harness's own `capture` reads {', '.join(named)} at its own lip rule, "
+                "0.4 mm after play: no lip rule was set for "
+                + ("it" if len(named) == 1 else "them")
+                + " (`--glass-lips`)."
+            )
+    unread = [f for f in (lips or {}).get("frames") or {} if f not in frames]
+    if unread:
+        said = ", ".join(f"`{f}`" for f in unread)
+        lines.append(
+            f"`--glass-lips` gives {said} a rule, and no frame of that name was read: a frame's "
+            "rule is named as `glass` names the frame."
+        )
+    return lines
 
 
 def _at_lips(words: list[str], lips: dict[str, Any]) -> bool:
@@ -561,12 +626,13 @@ def check(
     lips: dict[str, Any] | None = None,
 ) -> list[judge.Standing]:
     """`light`, `capture` and `pause` on each frame and its panes, each in a fresh container, or as
-    a settled need already read it (`ran`); `capture` at the person's lip rule where the run has
-    one (`lips`)."""
+    a settled need already read it (`ran`); `capture` at the person's lip rule for that frame
+    where the run has one (`lips`, `rule_for`)."""
     found = []
     for one in glass:
-        for name, command in one.commands(lips).items():
-            mine = _as_a_need(name, one, ran or [], lips)
+        rule = rule_for(lips, one.frame)
+        for name, command in one.commands(rule).items():
+            mine = _as_a_need(name, one, ran or [], rule)
             if mine is not None:
                 need, reading = mine
                 unsure = reading.verdict in UNSURE or not reading.verdict
@@ -655,8 +721,9 @@ def said(found: list[judge.Standing], lips: dict[str, Any] | None = None) -> lis
     for one in found:
         mark = "ok" if one.passed else "can't tell" if one.unsure else "FAIL"
         lines.append(f"- `{one.command}`, {mark}: {one.why}")
-    if any(one.check == HOLD for one in found):
-        lines.append(f"- {lips_said(lips)}")
+    held = [one.file for one in found if one.check == HOLD]
+    if held:
+        lines += [f"- {line}" for line in lips_said(lips, held)]
     return lines
 
 

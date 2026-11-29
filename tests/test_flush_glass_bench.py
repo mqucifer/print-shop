@@ -185,7 +185,7 @@ def test_a_flush_frame_at_a_set_lip_rule_passes_its_raised_faces_and_rims(
     `--glass-lips`, the harness's `capture` reads the raised faces and each pane's rim at the
     request's figures, and passes (mqucifer/print-shop#400)."""
     entry = _build(work, "fl-share", "--flush", "--lip", "1.2,0.6", "--min-visible", "85")["glass"]
-    lips = standing.lips_from("1.2,0.6,85")
+    lips = standing.lips_from(["1.2,0.6,85"])
     glass = _declared(work, entry)
     read = standing.check(Box(work), glass, work, tmp_path / "standing", lips=lips)
     (hold,) = [r for r in read if r.check == standing.HOLD]

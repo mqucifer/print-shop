@@ -269,9 +269,10 @@ class State:
     # person at a resume, never by the model. Only such a run's `done` takes an assembly file in
     # `part` (mqucifer/print-shop#310).
     assembly_run: bool = False
-    # The request's lip rule for stained glass's own `capture`, its full rim and least in mm
-    # before play and the share left visible, with who gave it: set by whoever starts the run or
-    # a person at a resume, never by the model (mqucifer/print-shop#400). None reads at
+    # The request's lip rules for stained glass's own `capture`, each its full rim and least in
+    # mm before play and the share left visible: `all` for every frame not named, `frames` by
+    # the frame, and who gave them (`standing.lips_from`). Set by whoever starts the run or a
+    # person at a resume, never by the model (mqucifer/print-shop#400). None reads at
     # `capture`'s own.
     glass_lips: dict[str, Any] | None = None
 
@@ -461,7 +462,7 @@ class Run:
         alias: str = ALIAS,
         sleep: Callable[[float], None] | None = None,
         assembly_run: bool = False,
-        glass_lips: dict[str, float] | None = None,
+        glass_lips: dict[str, Any] | None = None,
     ) -> Run:
         """A new run's folder, made once, before any call. `assembly_run` marks a run given
         approved parts to put together, which finishes with its assembly file
@@ -958,10 +959,11 @@ class Run:
         self.session._record("assembly_run", by=who, at_call=self.session.requests)
         self.save()
 
-    def set_glass_lips(self, lips: dict[str, float], who: str) -> None:
-        """A person's lip rule for stained glass's own `capture`, from the request, at a resume
-        (mqucifer/print-shop#400): from here on every frame is read at it. Kept in its state and
-        its events, never the model's to set."""
+    def set_glass_lips(self, lips: dict[str, Any], who: str) -> None:
+        """A person's lip rules for stained glass's own `capture`, from the request, at a resume
+        (mqucifer/print-shop#400), as `standing.lips_from` reads them: one for every frame not
+        named, and each named frame's. From here on each frame is read at its own, in place of
+        any set before. Kept in its state and its events, never the model's to set."""
         self.state.glass_lips = {**lips, "by": who}
         self.session._record("glass_lips", by=who, at_call=self.session.requests, **lips)
         self.save()
@@ -5137,7 +5139,10 @@ class Run:
             lines += [
                 "## The lip rule for the harness's own `capture`",
                 "",
-                glass_checks.lips_said(self.state.glass_lips),
+                *glass_checks.lips_said(
+                    self.state.glass_lips,
+                    [one["file"] for one in draft["standing"] if one["check"] == glass_checks.HOLD],
+                ),
                 "",
             ]
         failing = [one for one in draft["standing"] if not one["passed"]]

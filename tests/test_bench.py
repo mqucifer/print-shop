@@ -2115,8 +2115,8 @@ def test_a_lip_rule_set_by_glass_lips_passes_a_lip_capture_s_own_refuses(bench: 
         "capture rims/lip-0p56.step --pocket-z 2 --clearance 0.25 --pane-thickness 1 --panes 1"
     ), "read as before"
     assert "under 0.4 mm after 0.25 mm of play" in own.why, own.why
-    assert "at its own lip rule, 0.4 mm after play" in standing.said([own])[-1]
-    lips = {**standing.lips_from("1.2,0.55,88"), "by": "sponsor"}
+    assert "`rims/lip-0p56.step` at its own lip rule, 0.4 mm after" in standing.said([own])[-1]
+    lips = {**standing.lips_from(["1.2,0.55,88"]), "by": "sponsor"}
     held = _hold(bench, entry, lips)
     assert held.command.endswith("--full-rim 1.2 --least-rim 0.55 --min-visible 88")
     assert held.passed, held.why
@@ -2124,6 +2124,32 @@ def test_a_lip_rule_set_by_glass_lips_passes_a_lip_capture_s_own_refuses(bench: 
     assert pane["rim"]["needs_mm"] == pytest.approx(0.5596, abs=0.001)
     assert pane["rim"]["has_mm"] == pytest.approx(0.56, abs=0.005)
     assert "the request's lip rule, set by sponsor" in standing.said([held], lips)[-1]
+
+
+def test_two_frames_built_at_two_shares_are_each_read_at_their_own(bench: Any) -> None:
+    """One run's frames built at different shares: each named with its own rule, each passes
+    at it, and swapped, each fails, so one rule for the run couldn't hold both
+    (mqucifer/print-shop#400). `rims/held` has rims sized to 60%; the 0.56 mm frame's to 88%."""
+    small = {"frame": "rims/lip-0p56.step", "panes": ["rims/pane-10.step"], "pocket_z": 2,
+             "clearance": 0.25, "pane_thickness": 1}  # fmt: skip
+    big = {**small, "frame": "rims/held.step", "panes": ["glass/pane_a.step", "glass/pane_c.step"]}
+
+    def held(entry: dict[str, Any], lips: dict[str, Any]) -> Any:
+        return _hold(bench, entry, lips)
+
+    each = standing.lips_from(["rims/lip-0p56.step=1.2,0.55,88", "rims/held.step=1.2,0.55,60"])
+    at_88, at_60 = held(small, each), held(big, each)
+    assert at_88.passed and at_88.command.endswith("--min-visible 88"), at_88.why
+    assert at_60.passed and at_60.command.endswith("--min-visible 60"), at_60.why
+    swapped = standing.lips_from(["rims/lip-0p56.step=1.2,0.55,60", "rims/held.step=1.2,0.55,88"])
+    for entry in (small, big):
+        wrong = held(entry, swapped)
+        assert not wrong.passed and not wrong.unsure, (entry["frame"], wrong.why)
+    said = standing.said([at_88, at_60], each)
+    assert "reads `rims/lip-0p56.step` at the request's lip rule" in said[-2]
+    assert "with 88% of each pane visible" in said[-2]
+    assert "reads `rims/held.step` at the request's lip rule" in said[-1]
+    assert "with 60% of each pane visible" in said[-1]
 
 
 # The enclosure (mqucifer/print-shop#60)
