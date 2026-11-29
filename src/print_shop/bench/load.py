@@ -121,7 +121,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -1516,7 +1516,9 @@ class _Model:
         made = f"a mesh of {fem.VolumeCount} elements and {fem.NodeCount} nodes"
         if self.cores:
             with step(f"reading each element of the printed parts by their layers, {made}"):
+                classifying = time.time()
                 self._classify()
+                self.classify_s = round(time.time() - classifying, 2)
         fea = ccxtools.FemToolsCcx(analysis, solver)
         fea.update_objects()
         # On disk, where /tmp is the container's memory (`cae.scratch`, mqucifer/print-shop#376).
@@ -2218,6 +2220,10 @@ class _Model:
                 break
             text = _cload(text, left, self.row)
         self.residuals = runs
+        # Why the iterative solver: a projected slow solve; asked for; the direct solver
+        # meeting the memory, by the container's own count; or giving no result (the operator,
+        # mqucifer/print-shop#363: a real leg's direct solve gave none at its memory and the
+        # reply said it was asked to be solved so).
         why = (
             self.slow_said
             if printed and not direct and self.slow_said
@@ -2225,14 +2231,22 @@ class _Model:
             if direct
             else "a part is read as printed, and it's solved by CalculiX's iterative solver, as "
             "it was asked to be,"
+            if printed and ITERATE_PRINTED
+            else f"a part is read as printed, and CalculiX's direct solver met the container's "
+            f"memory, {limit / 2**30:g} GiB, as the container's own count of what it stopped "
+            "for memory says, so it's solved by its iterative solver,"
+            if printed and limit
+            else "a part is read as printed, and CalculiX's direct solver gave no result, so "
+            "it's solved by its iterative solver,"
             if printed
             else f"CalculiX's direct solver met the container's memory, {limit / 2**30:g} GiB, "
             "as the container's own count of what it stopped for memory says, so it's solved by "
             "its iterative solver"
         )
+        # To three figures, so a residual a hair over its bound doesn't read as on it.
         self.iterated = (
             f"{why} and corrected {len(runs) - 1} time(s), each time for what was left "
-            f"unbalanced, to {runs[-1]:.1e} of the load"
+            f"unbalanced, to {runs[-1]:.2e} of the load"
         )
         if direct and least == 0:
             self.iterated = None
@@ -3037,14 +3051,9 @@ class _Model:
         points = classify.Averaged(strains, places_at, np.ones(len(strains)),
                                    np.arange(len(strains)))  # fmt: skip
         read["near_limit"] = self._near_limit(points, whose_point, way, read, size)
-        # Its worst readings within a cell of a held face's edge, where a rigid hold is
+        # Its worst readings within its own cell of a held face's edge, where a rigid hold is
         # singular: unresolved, said, never beyond doubt (the operator's ruling, (B)).
-        edged = []
-        for key in ("across", "stretch"):
-            off = self._held_edge_mm(np.asarray(read[f"{key}_at"], dtype=float))
-            if off is not None and off <= self.held_corner_mm():
-                edged.append({"reading": key, "off_mm": round(off, 3),
-                              "cell_mm": round(self.held_corner_mm(), 3)})
+        edged = held_edged(read, size, self._held_edge_mm)
         if edged:
             read["held_edge"] = edged
         # Its worst readings still in elements coarser than their aim, once read, refined or
@@ -3976,6 +3985,12 @@ _placed_now: list[Any] = []
 _bands: dict[str, Band] = {}
 #: Which of CalculiX's solvers read the last read's mesh and its coarser one (`_run`).
 _solvers: list[str] = []
+#: Each solve's own times, in the order they ran, for the reply's `numbers.steps`, whether the
+#: read ends or not (the operator, mqucifer/print-shop#363: a real leg's NO ANSWER after two
+#: hours said nothing of where they went): its mesh's size and counts, and its seconds to
+#: mesh, to read its printed parts' elements by their layers, to solve, each of CalculiX's
+#: tries, and to read the solve.
+_steps: list[dict[str, Any]] = []
 
 
 def keep(shapes: list[Any]) -> None:
@@ -4151,7 +4166,8 @@ def _solved(
 Refine = tuple[list[float], float, float, dict[str, Any]]
 
 
-def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[Refine]:
+def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float,
+            rest: bool = False) -> list[Refine]:
     """Where a read's printed cores are meshed finer and read again (mqucifer/print-shop#363):
     every place either mesh lists in a core's elements more than `REFINE_OVER` times what it
     would be meshed at (`_Model._near_limit`), its reading at least its limit over
@@ -4163,7 +4179,9 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
     most. Each is meshed at `REFINE_SIZE_CELLS` of its cell, no finer than `HELD_FINEST`, out
     that box each way; none where that's no finer than the mesh. A verdict not in doubt, or a
     core read in elements near its cell, is read as it was; and so is a read that fails beyond
-    doubt already (`_fails_beyond_doubt`)."""
+    doubt already (`_fails_beyond_doubt`). With `rest`, the places past `REFINE_MOST`
+    instead, which aren't meshed again, so each core or skin they're in is said unresolved
+    (`unrefined_said`, the delta review of mqucifer/print-shop#363)."""
     if _fails_beyond_doubt(fine, coarse):
         return []
     found: dict[tuple[int, ...], tuple[float, Refine]] = {}
@@ -4246,7 +4264,32 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
     ordered = sorted(found.values(), key=lambda kv: -kv[0])
     for _, place in ordered:
         place[3]["of"] = len(ordered)
+    if rest:
+        return [place for _, place in ordered[REFINE_MOST:]]
     return [place for _, place in ordered[:REFINE_MOST]]
+
+
+def unrefined_said(read: dict[str, Any], left: list[Refine]) -> None:
+    """Each core, or skin, with places a coarse read could take to its limit that weren't
+    meshed again, `REFINE_MOST` being the most a read refines, marked so in `read`'s parts
+    (`unrefined`: how many, and the most): unresolved, said, never taken beyond doubt, as what
+    a coarse read under-reads there no read has looked at again (the delta review of
+    mqucifer/print-shop#363)."""
+    counts: dict[tuple[str, str], int] = {}
+    for _, _, _, why in left:
+        key = (str(why["part"]), str(why.get("cell")))
+        counts[key] = counts.get(key, 0) + 1
+    for (name, cell), many in counts.items():
+        part = read.get("parts", {}).get(name)
+        if part is None:
+            continue
+        mark = {"places": many, "most": REFINE_MOST}
+        if cell == "its skin":
+            part["unrefined"] = mark
+            continue
+        for core in part.get("cores") or []:
+            if core.get("cell") == cell:
+                core["unrefined"] = mark
 
 
 def held_zone_said(zone: dict[str, Any] | None) -> str:
@@ -4297,6 +4340,22 @@ def coarser_refine(places: list[Refine]) -> list[Refine]:
     """The places a read's coarser mesh is refined round: the finer's, at `REFINE_COARSER`
     times its size there, as the coarser mesh is coarser elsewhere."""
     return [(at, REFINE_COARSER * near, half, why) for at, near, half, why in places]
+
+
+def held_edged(read: dict[str, Any], cell: float,
+               off_of: Callable[[np.ndarray], float | None]) -> list[dict[str, Any]]:
+    """A core's worst readings, across its layers and its stretch, within its own `cell` of a
+    held face's edge, as `off_of` measures it, where the rigid hold is singular: each with how
+    far it is and the cell, the operator's ruling (B) on mqucifer/print-shop#363. Its own
+    cell, not the finest of any part's, as a doubt's reach is safer wide: the finest, a fine
+    region's 1.36 mm, left a 20% core's worst 2.2 mm from its clamp's edge, inside its 4.07 mm
+    cell, unsaid (the delta review of mqucifer/print-shop#363)."""
+    found = []
+    for key in ("across", "stretch"):
+        off = off_of(np.asarray(read[f"{key}_at"], dtype=float))
+        if off is not None and off <= cell:
+            found.append({"reading": key, "off_mm": round(off, 3), "cell_mm": round(cell, 3)})
+    return found
 
 
 def _polyline_distance(places: np.ndarray, line: np.ndarray) -> np.ndarray:
@@ -4438,6 +4497,12 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
     import FreeCAD as App
 
     mesh = f"a mesh of at most {size:g} mm" + (STRAIGHT if model.straight else "")
+    # Its own times, kept whether it ends or not (`_steps`).
+    entry: dict[str, Any] = {"mesh_mm": size, "straight": bool(model.straight),
+                             "refined_places": len(getattr(model, "refine_at", []) or [])}
+    _steps.append(entry)
+    began = time.time()
+    reading: float | None = None
     try:
         with step("joining the parts"):
             model.join(doc)
@@ -4445,6 +4510,7 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
             model.hold()
         with step(f"meshing and solving the joined parts, at {mesh}"):
             model.solve(doc)
+        reading = time.time()
         joints = {}
         for joint in assembly.joints:
             with step(f"reading the joint {joint.name}, at {mesh}"):
@@ -4478,6 +4544,19 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
             **({"tractions": model.tractions()} if model.two_pass else {}),
         }
     finally:
+        fem = getattr(model, "fem", None)
+        entry.update({
+            "elements": getattr(fem, "VolumeCount", None),
+            "nodes": getattr(fem, "NodeCount", None),
+            "mesh_s": getattr(model, "mesh_s", None),
+            "classify_s": getattr(model, "classify_s", None),
+            "solve_s": getattr(model, "solve_s", None),
+            "solves": [{"solver": kind, "s": round(float(took), 2)}
+                       for kind, took in getattr(model, "tries", []) or []],
+            "residuals": [float(f"{r:.3e}") for r in getattr(model, "residuals", None) or []],
+            "read_s": round(time.time() - reading, 2) if reading is not None else None,
+            "total_s": round(time.time() - began, 2),
+        })
         App.closeDocument(doc.Name)
 
 
@@ -4531,6 +4610,7 @@ def run(args: Any, report: Report) -> None:
     it name their glass band, read again with each band left out, as a lower bound
     (mqucifer/print-shop#295). The reply leads with that, names the parts and says why."""
     _clock["now"] = None
+    _steps.clear()
     # The container's memory said as it goes, for the host to say where it was killed
     # (mqucifer/print-shop#336).
     progress.watch()
@@ -4550,6 +4630,9 @@ def run(args: Any, report: Report) -> None:
             # Read as a bound, where the whole met the memory: the whole may read with more.
             progress.say_met()
     finally:
+        if _steps:
+            report.numbers["steps"] = [dict(one) for one in _steps]
+        _steps.clear()
         _by_load["now"] = False
         cae.clear_own()
         _clock["now"] = None
@@ -4957,6 +5040,7 @@ def _run(
             assembly, placed, args, round(size * COARSER, 3), cores=cores, coarser_of=fine["closes"]
         )
         places = refined(fine, coarse, size)
+        left = refined(fine, coarse, size, rest=True)
         if places:
             # A core's verdict in doubt, read in elements coarser than its cell: meshed again
             # finer round every place it reads near its limit, and read again, both meshes.
@@ -4970,6 +5054,7 @@ def _run(
                 assembly, placed, args, round(size * COARSER, 3), cores=cores,
                 coarser_of=fine["closes"], refine=coarser_refine(places), first=first_coarse,
             )
+            unrefined_said(fine, left)
 
 
     # Which of CalculiX's solvers read each mesh, for a glass band's read (mqucifer/print-shop#376).
@@ -5394,6 +5479,10 @@ def _parts(
             f"of {one['stretch_pct']:.3f}%, at {_xyz(one['stretch_at'])}, {lies:.0f}° out of "
             f"its layers' plane ({'across them' if lies > 45 else 'along them'}), against "
             f"{one['stretch_limit_pct']:g}%" + held_zone_said(one.get("held_zone"))
+            + (f"; unresolved: {one['unrefined']['places']} more of its skin's places near its "
+               "limit weren't meshed again, as a read meshes again round "
+               f"{one['unrefined']['most']} at most, so it's never taken beyond doubt"
+               if one.get("unrefined") else "")
         )
         report.second(
             f"the part {name}{skin} on the coarser mesh: {other['across_layers_pct']:.3f}% "
@@ -5473,6 +5562,10 @@ def _core(
            + "".join(f"; unresolved: its worst {one['reading']} read in elements of "
                      f"{one['mesh_mm']:g} mm, past its aim of {one['aim_mm']:g} mm, so at the "
                      "mesh's scale, not its own" for one in core.get("unresolved") or ())
+           + (f"; unresolved: {core['unrefined']['places']} more of its places a coarse read "
+              "could take to its limit weren't meshed again, as a read meshes again round "
+              f"{core['unrefined']['most']} at most, so it's never taken beyond doubt"
+              if core.get("unrefined") else "")
            + (f"; said beside it for the beam test bed, never judged: averaged over its own "
               f"cell, {core['cell_mm']:.2f} mm each way, {core['cell_across_layers_pct']:.3f}% "
               f"across its layers and {core['cell_stretch_pct']:.3f}% its stretch"

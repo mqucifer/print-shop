@@ -1121,6 +1121,13 @@ def printed() -> None:
     settings = {**PRINT, "walls": 2, "infill": 20, "regions": [root, band]}
     row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}
     assembly(out / "printed-band.json", [row], held=wall)
+    # A box at its tip at 60%, far from its clamp, so the finest cell is the box's and the
+    # 20% core's worst lies by the clamp (the delta review of mqucifer/print-shop#363).
+    tip = {"name": "tip", "box": [[90, -1, -1], [BEAM_L + 1, BEAM_W + 1, BEAM_T + 1]],
+           "infill": 60, "why": "denser at its tip"}
+    settings = {**PRINT, "walls": 2, "infill": 20, "regions": [tip]}
+    row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}
+    assembly(out / "printed-tip-dense.json", [row], held=wall)
     # The beam printed turned over, own -z up: its 5 top layers on its z 0 face.
     settings = {**PRINT, "walls": 2, "infill": 20, "up": "-z"}
     row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}

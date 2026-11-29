@@ -885,3 +885,35 @@ def test_a_bar_printed_on_its_side_reads_as_it_does_turned(cae: Any, name: str) 
         assert any(u["reading"] == "stretch" for u in core.get("unresolved") or []), core
         assert any(h["reading"] == "stretch" for h in core.get("held_edge") or []), core
     assert one["stretch_pct"] == pytest.approx(two["stretch_pct"], rel=SECOND_AGREE), (one, two)
+
+
+def test_a_coarse_core_s_worst_by_its_clamp_is_said_at_its_edge_though_a_region_is_finer(
+    cae: Any,
+) -> None:
+    """The delta review of mqucifer/print-shop#363, on the operator's ruling (B): the 2-20 beam
+    with a 60% box at its tip, far from its clamp, so the finest cell is the box's 1.36 mm. Its
+    20% core's worst lies by its clamp, within its own 4.07 mm cell of the clamp's edge, so it's
+    said unresolved there with that cell (`held_edge`), and never beyond doubt."""
+    answer = forced(cae, "unrefined", "load", "load/printed-tip-dense.json", *TIP)
+    cores = {c["cell"]: c for c in answer.numbers["parts"]["beam"]["cores"]}
+    assert set(cores) == {"tip", "the part"}
+    base, tip = cores["the part"], cores["tip"]
+    assert tip["cell_mm"] < base["cell_mm"]
+    said = {one["reading"]: one for one in base.get("held_edge") or []}
+    assert said, base
+    for one in said.values():
+        assert one["cell_mm"] == pytest.approx(base["cell_mm"], abs=1e-3), base
+        assert one["off_mm"] <= one["cell_mm"]
+    # Past the finest cell, so the finest's reach, the rule before, wouldn't have said it: 2.13
+    # mm off here, within 4.07 and past 1.36.
+    assert any(one["off_mm"] > tip["cell_mm"] for one in said.values()), said
+    assert "held face's edge, within its" in answer.text, answer.text
+    # Each solve's own times and counts, in order (the operator, mqucifer/print-shop#363): here
+    # its mesh and its coarser one, unrefined.
+    steps = answer.numbers["steps"]
+    assert [one["mesh_mm"] for one in steps] == [5.0, 7.5], steps
+    for one in steps:
+        assert one["elements"] > 0 and one["nodes"] > 0 and one["refined_places"] == 0, one
+        for key in ("mesh_s", "classify_s", "solve_s", "read_s", "total_s"):
+            assert one[key] is not None and one[key] >= 0, one
+        assert one["solves"] and one["solves"][0]["solver"] == "direct", one

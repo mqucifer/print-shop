@@ -105,11 +105,11 @@ elif mode == "iterative":
     # the nodes' balance (mqucifer/print-shop#363).
     load.ITERATE_PRINTED = True
 elif mode == "unrefined":
-    load.refined = lambda fine, coarse, size: []
+    load.refined = lambda fine, coarse, size, rest=False: []
 elif mode == "mitred":
     # The physical reference at an edge across the stress: every square edge mitred, as the
     # wedges stand it at `load`'s own mesh, read unrefined (mqucifer/print-shop#363).
-    load.refined = lambda fine, coarse, size: []
+    load.refined = lambda fine, coarse, size, rest=False: []
     setattr(importlib.import_module("bench.wedges"), "GROUP_DEGREES", 100.0)  # noqa: B010
 elif mode == "slow":
     load._time_left = lambda: 1.0

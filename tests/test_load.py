@@ -2019,3 +2019,45 @@ def test_a_held_face_s_mere_edge_vertices_are_never_its_corners() -> None:
     ell = _Face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 4.0, 0.0), (4.0, 4.0, 0.0),
                  (4.0, 10.0, 0.0), (0.0, 10.0, 0.0)])
     assert len(load._corners_of(ell)) == 6
+
+
+def test_a_core_s_worst_within_its_own_cell_of_a_held_edge_is_said_however_fine_another_s() -> None:
+    """The delta review of mqucifer/print-shop#363, on the operator's ruling (B): a core's worst
+    within its own cell of a held face's edge is unresolved, said with that cell. A 20% core's
+    4.07 mm cell, its worst 2.2 mm from its clamp's edge, is said, though a fine region's 1.36 mm
+    cell, the finest, wouldn't reach it; its worst 4.5 mm off isn't."""
+    read = {"across_at": [30.0, 10.0, 5.0], "stretch_at": [2.2, 10.0, 0.0]}
+    off: dict[tuple[float, ...], float] = {(30.0, 10.0, 5.0): 4.5, (2.2, 10.0, 0.0): 2.2}
+
+    def off_of(place: np.ndarray) -> float | None:
+        return off[tuple(float(v) for v in place)]
+
+    said = load.held_edged(read, 4.071, off_of)
+    assert said == [{"reading": "stretch", "off_mm": 2.2, "cell_mm": 4.071}]
+    assert load.held_edged(read, 1.357, off_of) == []
+    assert load.held_edged(read, 4.071, lambda place: None) == []
+
+
+def test_places_past_the_most_a_read_refines_leave_their_core_unresolved_and_said() -> None:
+    """The delta review of mqucifer/print-shop#363: past `REFINE_MOST`, a core's places a coarse
+    read could take to its limit aren't meshed again, so its core is marked unresolved with how
+    many (`unrefined`), said, and never taken beyond doubt; the places refined are the highest,
+    and those left the rest."""
+    reach = max(load.REFINE_CELLS * 1.2, load.HELD_ZONE)
+    many = load.REFINE_MOST + 5
+    # Each in a box of its own, all at least its limit over the coarse factor.
+    places = [{"at": [k * 2 * reach, 0.0, 0.0], "reading": "stretch",
+               "pct": 1.0 + k / 100, "mesh_mm": 20.0} for k in range(many)]
+    read = _read_with({"stretch_pct": 1.4, "near_limit": places})
+    kept = load.refined(read, read, 20.0)
+    left = load.refined(read, read, 20.0, rest=True)
+    assert len(kept) == load.REFINE_MOST and len(left) == 5
+    assert min(p[3]["first_pct"] for p in kept) > max(p[3]["first_pct"] for p in left)
+    assert all(p[3]["of"] == many for p in [*kept, *left])
+    after = _read_with({"stretch_pct": 1.4})
+    load.unrefined_said(after, left)
+    assert after["parts"]["leg"]["cores"][0]["unrefined"] == {"places": 5,
+                                                             "most": load.REFINE_MOST}
+    few = _read_with({"stretch_pct": 1.4})
+    load.unrefined_said(few, load.refined(_read_with({"stretch_pct": 1.4}), few, 20.0, rest=True))
+    assert "unrefined" not in few["parts"]["leg"]["cores"][0]

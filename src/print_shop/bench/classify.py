@@ -1011,10 +1011,12 @@ class Exact:
     #: What of each element a wedge covers that isn't core, in each layer, as (element, layer,
     #: mm³) rows: with its core there, where its share of core lies (`exact_checked`).
     covered_spans: np.ndarray
-    #: Each wedge's own share of its volume: what it covers that no other wedge does, and half
-    #: what it shares with one, a third with two (mqucifer/print-shop#363, the operator's
-    #: (a1)): wedges go straight in at a sharp edge, and at a convex one two overlap. Each
-    #: wedge's stiffness and its cover of the solid are weighted by it, so the skin counts once.
+    #: Each wedge's own share of its volume: the integral over it of one over how many wedges
+    #: cover each place, so a place one other covers too is half its, and the shares of all
+    #: the wedges over a place sum to one (mqucifer/print-shop#363, the operator's (a1), and
+    #: its cold review): wedges go straight in at a sharp edge, and at a convex one two
+    #: overlap. Each wedge's stiffness and its cover of the solid are weighted by it, so the
+    #: skin counts once (`_overlaps`).
     wedge_share: np.ndarray
 
 
@@ -1159,12 +1161,17 @@ def _overlaps(prisms: np.ndarray, pw_a: np.ndarray, pw_b: np.ndarray, w_low: np.
               w_high: np.ndarray, bottom: float, top: float, axis: int,
               own: np.ndarray) -> None:
     """What the wedges that overlap in one layer, `bottom` to `top`, share, taken off `own`,
-    exactly whatever their count: their sections at the layer's middle cut into the pieces
-    their outlines make (Shapely's polygonize), each piece's area split evenly among the
-    wedges over it, so each wedge owns the integral of one over how many cover it (`exact`).
+    exactly whatever their count and wherever each starts or stops in the layer: the layer cut
+    at each such wedge's ends, so the same wedges are over each slab of it throughout, and in
+    each slab their sections at its middle cut into the pieces their outlines make (Shapely's
+    polygonize), each piece's area split evenly among the wedges over it, so each wedge owns
+    the integral of one over how many cover it, and their shares sum to their union's volume.
     Pairs and triples alone summed the shares past one where four or more wedges met, 2.0 for
     four identical prisms, and a coarse cylinder's rim read stiffer than printed
-    (mqucifer/print-shop#363's cold review)."""
+    (mqucifer/print-shop#363's cold review); and sections at the layer's middle alone missed
+    a wedge stopping short of it, which kept its whole share where it overlapped another (the
+    delta review). Each involved wedge's own in the layer is its owned volume, in place of
+    what `exact` counted, its section at its own span's middle by its span."""
     import shapely
 
     from . import areas
@@ -1185,27 +1192,41 @@ def _overlaps(prisms: np.ndarray, pw_a: np.ndarray, pw_b: np.ndarray, w_low: np.
     if not hit.any():
         return
     involved = np.unique(np.concatenate([a[hit], b[hit]]))
-    middle = (bottom + top) / 2
-    span = np.minimum(w_high[involved], top) - np.maximum(w_low[involved], bottom)
-    sections, count = areas.sections(prisms[involved], areas.PRISM_EDGES, axis, middle)
-    shapes = [shapely.Polygon(q[:c]) if c >= 3 else shapely.Polygon()
-              for q, c in zip(sections, count, strict=True)]
-    whole = np.array([g.area for g in shapes])
-    pieces = shapely.get_parts(shapely.polygonize(shapely.get_parts(shapely.union_all(
-        [g.boundary for g in shapes if not g.is_empty]))))
-    tree = shapely.STRtree(shapes)
+    starts = np.maximum(w_low[involved], bottom)
+    ends = np.minimum(w_high[involved], top)
+    # What `exact` counted for each, which its owned volume takes the place of.
+    sections, count = areas.sections(prisms[involved], areas.PRISM_EDGES, axis,
+                                     (starts + ends) / 2)  # fmt: skip
+    counted = areas.area(sections, count) * np.maximum(ends - starts, 0.0)
+    cuts = np.unique(np.concatenate([[bottom, top], starts, ends]))
     owned = np.zeros(len(involved))
-    for piece in pieces:
-        if piece.area <= 1e-12:
+    for low, high in zip(cuts[:-1], cuts[1:], strict=True):
+        thick = high - low
+        if thick <= 1e-12:
             continue
-        # Over it: each wedge holding most of it, by area, as a thin piece's one point can lie
-        # on a wedge's own side by rounding and be read in none.
-        over_it = [int(n) for n in tree.query(piece)
-                   if shapes[int(n)].intersection(piece).area > piece.area / 2]
-        for n in over_it:
-            owned[n] += piece.area / len(over_it)
-    # Each involved wedge's own, in place of the whole of its section `exact` counted.
-    np.add.at(own, involved, (owned - whole) * np.maximum(span, 0.0))
+        here = np.flatnonzero((starts < high - 1e-12) & (ends > low + 1e-12))
+        if not len(here):
+            continue
+        sections, count = areas.sections(prisms[involved[here]], areas.PRISM_EDGES, axis,
+                                         (low + high) / 2)  # fmt: skip
+        shapes = [shapely.Polygon(q[:c]) if c >= 3 else shapely.Polygon()
+                  for q, c in zip(sections, count, strict=True)]
+        if len(here) == 1:
+            owned[here[0]] += shapes[0].area * thick
+            continue
+        pieces = shapely.get_parts(shapely.polygonize(shapely.get_parts(shapely.union_all(
+            [g.boundary for g in shapes if not g.is_empty]))))
+        tree = shapely.STRtree(shapes)
+        for piece in pieces:
+            if piece.area <= 1e-12:
+                continue
+            # Over it: each wedge holding most of it, by area, as a thin piece's one point can
+            # lie on a wedge's own side by rounding and be read in none.
+            over_it = [int(n) for n in tree.query(piece)
+                       if shapes[int(n)].intersection(piece).area > piece.area / 2]
+            for n in over_it:
+                owned[here[n]] += piece.area / len(over_it) * thick
+    np.add.at(own, involved, owned - counted)
 
 
 def exact_checked(layered: Layered, found: Exact, share: np.ndarray, band: float = BAND,

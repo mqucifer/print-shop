@@ -589,3 +589,32 @@ def test_wedges_over_one_place_share_it_whatever_their_count(many: int) -> None:
     found = classify.exact(Cubed(), corners, prisms)  # type: ignore[arg-type]
     assert found.wedge_share.sum() == pytest.approx(2.0, rel=1e-6)
     assert found.wedge_share == pytest.approx(np.full(len(prisms), 1.0 / many), rel=1e-6)
+
+
+@pytest.mark.parametrize("stops", [0.4, 0.7, None])
+def test_wedges_overlapping_in_part_of_a_layer_share_it_to_their_union(stops: float | None) -> None:
+    """The delta review of mqucifer/print-shop#363: a wedge spanning a layer and another over it
+    in part, stopping below its middle, above it, or starting above it, own between them their
+    union's volume exactly, each place's share split between the wedges over it. Read at the
+    layer's middle alone, a wedge wholly below it kept its whole share and their overlap
+    counted twice."""
+    import shapely
+
+    from print_shop.bench import areas, classify
+
+    def prism(outline: list[tuple[float, float]], low: float, high: float) -> np.ndarray:
+        return np.array([[x, y, low] for x, y in outline] + [[x, y, high] for x, y in outline])
+
+    a_outline = [(0.0, 0.0), (6.0, 0.0), (0.0, 6.0)]
+    b_outline = [(2.0, 0.0), (8.0, 0.0), (2.0, 6.0)]
+    b_low, b_high = (0.0, stops) if stops is not None else (0.6, 1.0)
+    prisms = np.array([prism(a_outline, 0.0, 1.0), prism(b_outline, b_low, b_high)])
+    w_low, w_high = np.array([0.0, b_low]), np.array([1.0, b_high])
+    sections, count = areas.sections(prisms, areas.PRISM_EDGES, 2, (w_low + w_high) / 2)
+    own = areas.area(sections, count) * (w_high - w_low)
+    classify._overlaps(prisms, np.array([0]), np.array([1]), w_low, w_high, 0.0, 1.0, 2, own)
+    a, b = shapely.Polygon(a_outline), shapely.Polygon(b_outline)
+    union = a.union(b).area * (b_high - b_low) + a.area * (1.0 - (b_high - b_low))
+    assert own.sum() == pytest.approx(union, rel=1e-9)
+    shared = a.intersection(b).area * (b_high - b_low)
+    assert own[1] == pytest.approx(b.area * (b_high - b_low) - shared / 2, rel=1e-9)
