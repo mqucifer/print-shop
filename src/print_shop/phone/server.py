@@ -266,6 +266,13 @@ class PageServer(ThreadingHTTPServer):
         """Why the page answers nothing now, while it runs, or "": for the queue's live line."""
         return self.certificate.trouble() if self.certificate is not None else ""
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """A request whose answer raised: its traceback logged, where the run's log keeps it
+        (mqucifer/print-shop#386), not written to stderr as the standard library's is. The
+        server goes on."""
+        host = client_address[0] if isinstance(client_address, tuple) else client_address
+        logger.error("phone page, from %s: answering raised", host, exc_info=True)
+
 
 def make_server(
     *, home: Home, phones: Phones, starts: Starts | None, confirms: Confirms | None = None,
@@ -456,6 +463,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass  # a request is logged only where it's refused, without its cookie or code
+
+    def log_error(self, format: str, *args: object) -> None:  # noqa: A002
+        """The standard library's word on a request it couldn't read (a bad request line, a
+        timeout), logged at INFO: kept in the run's log, off the terminal
+        (mqucifer/print-shop#386). It holds a request's first line at most, never a header or
+        a form's field."""
+        logger.info("phone page, from %s: %s", self._peer(), format % args)
 
     # -- the screens ---------------------------------------------------------
 
