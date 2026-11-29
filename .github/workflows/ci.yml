@@ -181,8 +181,9 @@ jobs:
   # two at once on a 16 GiB runner, so each test has a part's worker to itself; a test that
   # can't end in 25 minutes fails alone (pytest-timeout), and every test's time is printed.
   # The ten that can't end in a 30-minute job on CI, or end within a twentieth of the 25
-  # minutes, (`printed_slow`) run nightly instead (`nightly.yml`, the Sponsor's choice). `scripts/check_shards.py` holds the parts to the
-  # whole, here and there.
+  # minutes (`printed_slow`), run nightly instead (`nightly.yml`, the Sponsor's choice), and on
+  # a PR labelled `slow-tests`. `scripts/check_shards.py` holds the parts to the whole, here
+  # and there.
   cae-printed:
     needs: [image, cae-image]
     runs-on: ubuntu-24.04

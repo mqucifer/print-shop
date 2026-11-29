@@ -4,11 +4,16 @@
 # the iterative solver's, the beam's formula at any mesh and the bar's walls and infill, which
 # ran past or within a twentieth of CI's 25 minutes once every coarse place that might reach
 # its limit was refined. Each alone on a runner's worker ran past CI's 25 minutes, or nearly.
-# Run nightly on main, and by hand on any branch (`workflow_dispatch`), in five parts of
-# two, two at once on a 16 GiB runner,
-# each job 90 minutes at most and each test 85 (pytest-timeout), every test's time printed.
+# Run nightly on main, and by hand on any branch (`workflow_dispatch`), in five parts of two,
+# two at once on a 16 GiB runner, each job 90 minutes at most and each test 85
+# (pytest-timeout), every test's time printed.
 # `scripts/check_shards.py` holds the parts to the whole; `ci.yml`'s cae-printed runs the rest
 # of `-m printed`, so each printed test runs in exactly one of the two.
+#
+# A pull request runs them on demand from its own copy of this file, as `workflow_dispatch`
+# finds a workflow only once it's on main: label it `slow-tests`, and they run when the label
+# is added and again on each push while it's on. Another label added runs nothing; a newer
+# push stops the PR's run before it.
 
 name: nightly
 
@@ -16,6 +21,20 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize]
+
+# A PR's runs that test share a group, so a newer push stops the one before; any other run,
+# another label's that tests nothing among them, is in a group of its own and stops none.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request' &&
+        ((github.event.action == 'labeled' && github.event.label.name == 'slow-tests') ||
+         (github.event.action == 'synchronize' &&
+          contains(github.event.pull_request.labels.*.name, 'slow-tests'))) &&
+        format('nightly-pr-{0}', github.event.pull_request.number) ||
+        format('nightly-{0}', github.run_id) }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -23,6 +42,12 @@ permissions:
 jobs:
   # The two images, as `ci.yml` builds them, for amd64; nothing cached between nights.
   image:
+    # The others need it, so they're skipped with it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'slow-tests') ||
+      (github.event.action == 'synchronize' &&
+       contains(github.event.pull_request.labels.*.name, 'slow-tests'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
