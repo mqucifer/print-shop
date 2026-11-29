@@ -32,12 +32,15 @@ from typing import TextIO
 
 from print_shop.env import load_env
 
-__all__ = ["LOG_NAME", "REDACTED", "SAID", "JobLog", "JobLogs", "Terminal", "secrets"]
+__all__ = ["FORMAT", "LOG_NAME", "REDACTED", "SAID", "JobLog", "JobLogs", "Terminal", "secrets"]
 
 #: The log's name in the job's folder.
 LOG_NAME = "job.log"
 
 REDACTED = "[redacted]"
+
+#: How a log record is written in a job's log.
+FORMAT = "%(asctime)s %(levelname)s %(message)s"
 
 #: A log record's words as the terminal says them, in `extra`: a wait said among the screens as
 #: `orientation`'s is, with no time or level (mqucifer/print-shop#223). The job's log keeps the
@@ -72,6 +75,7 @@ class JobLog:
         self._file: TextIO | None = None
         self._closed = False
         self._quiet = local()
+        self._watching: list[tuple[Callable[[TextIO], None], Callable[[], None]]] = []
         self.path: Path | None = None
 
     def redact(self, text: str) -> str:
@@ -110,6 +114,27 @@ class JobLog:
             self._file.writelines(self._held)
             self._file.flush()
             self._held.clear()
+            for opened, _ in self._watching:
+                opened(self._file)
+
+    def watch(self, opened: Callable[[TextIO], None], closing: Callable[[], None]) -> None:
+        """`opened(file)` once the log's file is open (now, if it is), and `closing()` before it's
+        closed: for what writes to the file itself, as `faulthandler` does
+        (mqucifer/print-shop#386)."""
+        with self._lock:
+            if self._closed:
+                return
+            self._watching.append((opened, closing))
+            if self._file is not None:
+                opened(self._file)
+
+    def unwatch(self, closing: Callable[[], None]) -> None:
+        """`closing()` now, if the file's open, and the pair `watch` was given it with dropped."""
+        with self._lock:
+            kept = [pair for pair in self._watching if pair[1] != closing]
+            if len(kept) != len(self._watching) and self._file is not None:
+                closing()
+            self._watching = kept
 
     def close(self) -> None:
         """Write what's left of the last line, and stop. Held text with no folder is dropped:
@@ -122,7 +147,10 @@ class JobLog:
                 self._partial = ""
             self._closed = True
             if self._file is not None:
+                for _, closing in self._watching:
+                    closing()
                 self._file.close()
+            self._watching.clear()
 
     def reader(self, read: Callable[[str], str]) -> Callable[[str], str]:
         """`read` (`input`), with the prompt and the answer typed kept as the screen shows
@@ -140,11 +168,12 @@ class JobLog:
         return logged
 
     @contextmanager
-    def capturing(self) -> Iterator[None]:
-        """stdout, stderr and log records also go here, while it's open."""
+    def capturing(self, fmt: str = FORMAT) -> Iterator[None]:
+        """stdout, stderr and log records also go here, while it's open, each record as `fmt`
+        says it."""
         out, err = sys.stdout, sys.stderr
         handler = _Handler(self)
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setFormatter(logging.Formatter(fmt))
         root = logging.getLogger()
         sys.stdout, sys.stderr = _Tee(out, self), _Tee(err, self)
         root.addHandler(handler)
