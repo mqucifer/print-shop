@@ -1982,3 +1982,40 @@ def test_a_held_face_s_corners_are_where_two_of_its_edges_meet_at_an_angle() -> 
                     (0.0, 10.0, 0.0)])
     corners = sorted(tuple(np.round(p, 6).tolist()) for p in load._corners_of(square))
     assert corners == [(0.0, 0.0, 0.0), (0.0, 10.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]
+
+
+class _Circle(_Edge):
+    """A circle's one edge, round from its seam vertex back to it, as OCCT makes it."""
+
+    def __init__(self, radius: float) -> None:  # noqa: D107
+        super().__init__((radius, 0.0, 0.0), (radius, 0.0, 0.0))
+        self.radius = radius
+        self.Vertexes = [_Point(radius, 0.0, 0.0), _Point(radius, 0.0, 0.0)]
+
+    def discretize(self, Number: int = 2, Distance: float | None = None) -> list[_Point]:  # noqa: N803
+        return [_Point(self.radius * math.cos(t), self.radius * math.sin(t), 0.0)
+                for t in np.linspace(0, 2 * math.pi, Number)]
+
+
+def test_a_held_face_s_mere_edge_vertices_are_never_its_corners() -> None:
+    """The operator's check on mqucifer/print-shop#363's corner rule: the held zone's spheres go
+    only where the held face meets two other faces, never at a vertex an edge runs on through.
+    A planar face's edge borders one other face, and a plane meets it in one line, so two of
+    its edges at an angle are two other faces: a three-face corner, as an L's six, its inner one
+    too. A circle's seam, a polygon's sides split, and a 32-sided circle's facets' vertices, each
+    turning 11.25 degrees, are not; nor a kink as shallow as 160 degrees, which the held edge's
+    rule takes (a core's worst within a cell of it is unresolved)."""
+    circle = _Face([(0.0, 0.0, 0.0)])
+    circle.Edges, circle.Vertexes = [_Circle(5.0)], [_Point(5.0, 0.0, 0.0)]
+    assert load._corners_of(circle) == []
+    facets = _Face([(5 * math.cos(t), 5 * math.sin(t), 0.0)
+                    for t in np.linspace(0, 2 * math.pi, 32, endpoint=False)])
+    assert load._corners_of(facets) == []
+    shallow = _Face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0),
+                     (10.0 + 10 * math.cos(math.radians(20)), 10 * math.sin(math.radians(20)), 0.0),
+                     (0.0, 10.0, 0.0)])
+    found = {tuple(np.round(p, 6).tolist()) for p in load._corners_of(shallow)}
+    assert (10.0, 0.0, 0.0) not in found and len(found) == 3
+    ell = _Face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 4.0, 0.0), (4.0, 4.0, 0.0),
+                 (4.0, 10.0, 0.0), (0.0, 10.0, 0.0)])
+    assert len(load._corners_of(ell)) == 6
