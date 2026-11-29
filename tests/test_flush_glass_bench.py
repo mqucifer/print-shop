@@ -109,7 +109,7 @@ def test_a_flush_frame_declared_with_its_laid_files_passes_every_reading(
         (standing.LIGHT, True), (standing.HOLD, True), (standing.INSERT, True),
     ], [r.why for r in read]  # fmt: skip
     light, hold, pause = read
-    assert light.numbers["stepped"] == flush["panes"], "the raised faces are the glass that shows"
+    assert light.numbers["stepped"] == flush["panes"], "each flush pane is named stepped"
     assert "--raised-faces" in hold.command and hold.numbers["faces"] == 3
     assert hold.numbers["face_play_least_mm"] >= 0.25 - 0.004
     assert pause.why.startswith("OK: pause after layer 10, at z=2"), pause.why

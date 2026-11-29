@@ -11,11 +11,13 @@ points inside each footprint, and a point is open where no ray meets the frame. 
 pieces are, the narrowest band of frame between two of them is the leading as a person sees it,
 and rays along the line across it read it again.
 
-A **stepped pane**, a flush pane's raised face on its body (mqucifer/print-shop#287), shows
-glass only where it's that all through: its raised face. The ring of play round the face is
-open, but what shows through it is the body under air, not glass level with the lead, so
-neither method counts it: the first takes what the pane is at every height, the second opens
-only a ray that crosses the pane's whole height. Its share is of its whole footprint.
+A **stepped pane**, a flush pane's raised face on its body (mqucifer/print-shop#287), is read
+as a flat pane is: its glass that shows is its opening, the footprint less the frame's shadow,
+by both methods. A flush pane is the flat pane with a raised face, a plateau, filling its
+opening to the bed, and its body lies under the ring of play round that face, so the pane's
+colour shows right to the lead (mqucifer/print-shop#396). Read on the face alone, a flush
+pane came out less open than the same pane built flat. It's still found, and named
+(`stepped`): the rounds harness fails a stepped pane in a frame declared flat.
 
 **Thickness** (`thickness PANE...`): each pane's thickness straight through. The first method is
 the fine mesh's height; the second, rays straight up through the pane from a grid, each reading
@@ -96,29 +98,6 @@ def _steps(pane: Part) -> list[float]:
     ]
 
 
-def _shows(pane: Part, steps: list[float]) -> Any:
-    """What of a stepped pane shows as glass straight through: what it is at every height, its
-    sections between each two steps as one. A flush pane's raised face, which fills its
-    opening to the play round it (mqucifer/print-shop#287): through that ring, its body shows
-    under air, not glass level with the lead."""
-    mesh = pane.fine()
-    low, high = (float(v) for v in np.asarray(mesh.bounds)[:, 2])
-    edges = [low, *sorted(steps), high]
-    built = pane.manifold()
-    cuts = [slice_at(built, (a + b) / 2.0) for a, b in zip(edges, edges[1:], strict=False)]
-    found = cuts[0]
-    for cut in cuts[1:]:
-        found = found.intersection(cut)
-    return found
-
-
-def _through(pane: Any, x: float, y: float, low: float, high: float) -> bool:
-    """Whether a ray straight up at (x, y) crosses the pane's whole height in glass."""
-    met = sorted(float(h.position[2]) for h in pane.ray_cast((x, y, low - 1.0), (x, y, high + 1.0)))
-    crossed = sum(met[k + 1] - met[k] for k in range(0, len(met) - 1, 2))
-    return crossed >= high - low - 2 * LEVEL
-
-
 def grid(region: Any, count: int) -> tuple[np.ndarray, float]:
     """Points inside a region, about `count` of them, on a square grid offset by half a step."""
     x0, y0, x1, y1 = region.bounds
@@ -145,27 +124,15 @@ def visible(pane: Any, cover: Any) -> tuple[Any, float]:
 
 
 def visible_by_rays(
-    pane: Any,
-    region: Any,
-    built: list[Any],
-    low: float,
-    high: float,
-    count: int,
-    stepped: tuple[Any, float, float] | None = None,
+    pane: Any, region: Any, built: list[Any], low: float, high: float, count: int
 ) -> tuple[float, int, float]:
     """The same share a different way: rays straight up through the frame from a grid in the
     pane, open where none meets it. Its share, how many rays, and how far a grid that fine can be
-    from the area, in percentage points. With `stepped`, a stepped pane's own mesh and its
-    bottom and top: a ray is open only where it crosses the pane's whole height in glass too."""
+    from the area, in percentage points."""
     points, step = grid(pane, count)
     if not len(points):
         raise NoAnswer("a pane is too small for a ray to land in")
-    clear = sum(
-        1
-        for x, y in points
-        if not _blocked(built, float(x), float(y), low, high)
-        and (stepped is None or _through(stepped[0], float(x), float(y), stepped[1], stepped[2]))
-    )
+    clear = sum(1 for x, y in points if not _blocked(built, float(x), float(y), low, high))
     edges = float(pane.boundary.length) + float(region.boundary.length)
     band = max(FLOOR_PCT, 100.0 * EDGE_SHARE * edges * step / float(pane.area))
     return 100.0 * clear / len(points), len(points), band
@@ -199,29 +166,16 @@ def run_light(args: Any, report: Report) -> None:
     differs: list[str] = []
     opened: list[tuple[str, Any]] = []
     stepped_files: list[str] = []
-    # Each stepped pane's mesh and heights, and what of its footprint isn't its raised face.
-    rings: list[tuple[tuple[Any, float, float], Any]] = []
     for name, pane in panes:
         foot = _footprint(pane)
         if foot.is_empty or foot.area <= 0:
             raise NoAnswer(f"{name} has no section to read: is it a solid?")
-        steps = _steps(pane)
-        if steps:
-            # A stepped pane: the glass that shows is what it is all through, and it's said of
-            # its whole footprint.
-            shows = _shows(pane, steps)
-            open_region = shows.difference(cover)
-            pct = 100.0 * float(open_region.area) / float(foot.area)
-            bottom, top = (float(v) for v in np.asarray(pane.fine().bounds)[:, 2])
-            stepped = (pane.manifold(), bottom, top)
+        if _steps(pane):
+            # A stepped pane, a flush pane's body on its raised face: named, and read as a flat
+            # pane is. Its footprint is its body's, and what of it shows is its opening.
             stepped_files.append(name)
-            rings.append((stepped, foot.difference(shows)))
-        else:
-            open_region, pct = visible(foot, cover)
-            stepped = None
-        pct_rays, rays, band = visible_by_rays(
-            foot, open_region, built, low, high, args.rays, stepped
-        )
+        open_region, pct = visible(foot, cover)
+        pct_rays, rays, band = visible_by_rays(foot, open_region, built, low, high, args.rays)
         x0, y0, x1, y1 = foot.bounds
         row = {
             "file": name,
@@ -255,9 +209,9 @@ def run_light(args: Any, report: Report) -> None:
     if stepped_files:
         report.numbers["stepped"] = stepped_files
         report.line(
-            f"{', '.join(stepped_files)}: stepped, a flush pane's raised face on its body, so "
-            "the glass that shows is the raised face, what the pane is all through, and the "
-            "ring of play round it isn't counted; by rays, where a ray crosses the whole pane"
+            f"{', '.join(stepped_files)}: stepped, a flush pane's raised face on its body, and "
+            "read as the same pane built flat: the glass that shows is its opening, as its body "
+            "lies under the ring of play round its face"
         )
     least = min(rows, key=lambda r: r["open_pct"])
     report.fact(
@@ -270,7 +224,7 @@ def run_light(args: Any, report: Report) -> None:
         "rays straight up through the frame from a grid in each pane's footprint: "
         + "; ".join(f"{r['file']} {r['open_pct_rays']:.1f}% of {r['rays']}" for r in rows)
     )
-    _narrowest_band(opened, built, low, high, report, differs, rings)
+    _narrowest_band(opened, built, low, high, report, differs)
     problems = []
     if args.min_open is not None:
         short = [r for r in rows if under(r["open_pct"], args.min_open)]
@@ -306,11 +260,8 @@ def _narrowest_band(
     high: float,
     report: Report,
     differs: list[str],
-    rings: list[tuple[tuple[Any, float, float], Any]] | None = None,
 ) -> None:
-    """The narrowest frame between two open pieces, as a person sees the leading. A ray in
-    the ring round a stepped pane's raised face is covered too, where it crosses less than the
-    pane's whole height: that ring isn't the glass that shows."""
+    """The narrowest frame between two open pieces, as a person sees the leading."""
     if len(opened) < 2:
         report.note("fewer than two open pieces, so there's no band of frame between them")
         report.numbers["narrowest_band_mm"] = None
@@ -334,17 +285,7 @@ def _narrowest_band(
     # Rays straight up along the line across it: the length of it the frame covers.
     steps = max(2, int(np.ceil(gap / BAND_STEP)) + 1)
     line = np.linspace([near.x, near.y], [far.x, far.y], steps)
-
-    def covers(x: float, y: float) -> bool:
-        if _blocked(built, x, y, low, high):
-            return True
-        return any(
-            ring.buffer(1e-6).contains(shapely.Point(x, y))
-            and not _through(mesh, x, y, bottom, top)
-            for (mesh, bottom, top), ring in rings or []
-        )
-
-    covered = sum(1 for x, y in line[1:-1] if covers(float(x), float(y)))
+    covered = sum(1 for x, y in line[1:-1] if _blocked(built, float(x), float(y), low, high))
     across = gap * covered / max(1, steps - 1)
     report.second(
         f"rays straight up along the line across the narrowest band, every {gap / (steps - 1):.3f}"
