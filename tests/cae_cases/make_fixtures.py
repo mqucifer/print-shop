@@ -1260,6 +1260,30 @@ def slotted() -> None:
     assembly(out / "printed-slotted.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
 
 
+#: The stepped and notched bars (mqucifer/print-shop#363, the Sponsor's safe-side choice): the
+#: beam with its top stepped down to 6 mm at its middle, and with a notch 4 wide and 3 deep
+#: across its top there, each a sharp edge across its bending, held at x 0 and printed as the
+#: 2-20 beam: the wedges' shares read their skin soft there, never stiff.
+STEP_AT, STEP_TALL, NOTCH_WIDE, NOTCH_INTO = 60.0, 6.0, 4.0, 3.0
+
+
+def edged() -> None:
+    """The stepped and notched bars, printed, each held on its face at x 0."""
+    out = Path("load")
+    shapes = {
+        "stepped": box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
+            box((STEP_AT, -1, STEP_TALL), (BEAM_L + 1, BEAM_W + 1, BEAM_T + 1))),
+        "notched": box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
+            box((STEP_AT, -1, BEAM_T - NOTCH_INTO), (STEP_AT + NOTCH_WIDE, BEAM_W + 1,
+                                                      BEAM_T + 1))),
+    }
+    for name, shape in shapes.items():
+        save(shape, out / f"{name}.step")
+        row = {"name": "bar", "file": f"{name}.step", "layers": "z",
+               "print": {**PRINT, "walls": 2, "infill": 20}}
+        assembly(out / f"printed-{name}.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
+
+
 #: The webbed bosses (mqucifer/print-shop#363): two round bosses 12 across and 20 tall, their
 #: axes 40 apart, joined by a web between them, 1.75 thick, its core 0.12 mm across between its
 #: 2 walls, under what Orca's opening leaves infill in, and 2.0 thick, 0.37 mm, over it.
@@ -1366,6 +1390,7 @@ def main() -> None:
     printed()
     bowed()
     slotted()
+    edged()
     webbed()
     tile()
     throughs()

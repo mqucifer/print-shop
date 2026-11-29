@@ -34,6 +34,8 @@ Nothing here changes how the bench reads anything else.
 - `wrong-rings`: each layer's core rings, as GEOS reads them from the mesh Orca slices, made
   0.1 mm smaller all round, as a wrong reading of them would be, which the band check, held
   to those same rings, can't see (mqucifer/print-shop#363's review);
+- `mitred`: every square edge's wedges mitred, unrefined, the reference at an edge across the
+  stress where the mitre stands, as at `load`'s own mesh;
 - `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
   the operator's (a1): a read held to its formula at every mesh, refined or not);
 - `slow`: a second left of the read's limit, so a refined read's direct solve is projected past
@@ -104,6 +106,11 @@ elif mode == "iterative":
     load.ITERATE_PRINTED = True
 elif mode == "unrefined":
     load.refined = lambda fine, coarse, size: []
+elif mode == "mitred":
+    # The physical reference at an edge across the stress: every square edge mitred, as the
+    # wedges stand it at `load`'s own mesh, read unrefined (mqucifer/print-shop#363).
+    load.refined = lambda fine, coarse, size: []
+    setattr(importlib.import_module("bench.wedges"), "GROUP_DEGREES", 100.0)  # noqa: B010
 elif mode == "slow":
     load._time_left = lambda: 1.0
 elif mode == "wrong-rings":

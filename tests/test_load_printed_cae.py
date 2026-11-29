@@ -428,8 +428,10 @@ def test_a_printed_part_s_joint_carries_what_statics_says(cae: Any) -> None:
     read from the nodes' own balance with each element's own stiffness, skin, core or blend,
     are the weight and its moment about the joint by statics, as for the solid halves, within
     0.3% of the weight: read from CalculiX's seven figures of each movement, as the skin's thin
-    flat elements made the .frd's six 3.9% out; and the halves, each walled where they meet,
-    are stiffer than the one-piece printed beam."""
+    flat elements made the .frd's six 3.9% out. And the halves, each walled where they meet,
+    move as the one-piece printed beam within `edged`'s bound, at `load`'s mesh and at half
+    it: the joint face's edges run across the bending, where the wedges' shares read the skin
+    soft, never stiff (the Sponsor's safe-side choice on mqucifer/print-shop#363)."""
     two = cae("load", "load/printed-two.json", *TIP)
     assert two.verdict == "OK", two.text
     joint = two.numbers["joints"]["root+tip"]
@@ -439,8 +441,48 @@ def test_a_printed_part_s_joint_carries_what_statics_says(cae: Any) -> None:
     assert joint["bolt_pull_n"] == pytest.approx(joint["bolt_pull_statics_n"], rel=2e-3)
     for name in ("root", "tip"):
         assert two.numbers["parts"][name]["printed"], name
-    one = cae("load", "load/printed-2-20.json", *TIP)
-    assert two.numbers["moves_mm"] < one.numbers["moves_mm"]
+    for mesh in ((), ("--mesh", "2.5")):
+        halves = cae("load", "load/printed-two.json", *TIP, *mesh)
+        one = cae("load", "load/printed-2-20.json", *TIP, *mesh)
+        edged(halves.numbers["moves_mm"], one.numbers["moves_mm"], mesh)
+
+
+#: How much stiffer than its physical reference a part with a sharp edge across its bending
+#: may read, as a share: the 0.27% stiffer the mitre reads the joined halves than the one-piece
+#: beam at `load`'s mesh, where it stands; and how much softer: a straight wedge's share takes
+#: its overlap off its whole, so about half a skin depth's compliance at each such edge, 2.9% on
+#: the joined halves refined (the Sponsor's safe-side choice on mqucifer/print-shop#363).
+EDGE_STIFF, EDGE_SOFT = 0.0027, 0.035
+
+
+def edged(moves: float, reference: float, why: object) -> None:
+    """A part with sharp edges across its bending moves no less than its reference does, but
+    for `EDGE_STIFF`, and no more than `EDGE_SOFT` more: its skin read soft there, never
+    stiff."""
+    assert moves >= reference * (1 - EDGE_STIFF), (why, moves, reference)
+    assert moves <= reference * (1 + EDGE_SOFT), (why, moves, reference)
+
+
+@pytest.mark.parametrize(("name", "at"), [("stepped", "115,10,6"), ("notched", "115,10,10")])
+def test_a_step_or_notch_across_a_bent_bar_reads_its_skin_soft_never_stiff(
+    cae: Any, name: str, at: str,
+) -> None:
+    """mqucifer/print-shop#363, the Sponsor's safe-side choice: the 2-20 beam stepped down at its
+    middle, or notched across its top there, each a sharp edge across its bending, moves at
+    `load`'s mesh and at half it within `edged`'s bound of its physical reference: the same part
+    with its square edges mitred, as the wedges stand it at `load`'s mesh, read unrefined. None
+    of its wedges turned or thinned, its reference's either."""
+    words = ("load", f"load/printed-{name}.json", "--weight", "1", "--at", at)
+    reference = forced(cae, "mitred", *words)
+    cell = reference.numbers["printed"]["bar"][0]
+    assert reference.verdict == "OK", reference.text
+    assert cell["faces_inverted"] == 0 and cell["wedges_thinned"] == 0, cell
+    for mesh in ((), ("--mesh", "2.5")):
+        read = cae(*words, *mesh)
+        assert read.verdict == "OK", (mesh, read.text)
+        cell = read.numbers["printed"]["bar"][0]
+        assert cell["faces_inverted"] == 0 and cell["wedges_thinned"] == 0, (mesh, cell)
+        edged(read.numbers["moves_mm"], reference.numbers["moves_mm"], (name, mesh))
 
 
 def test_lines_along_the_bar_hold_it_stiffer_than_lines_across_it(cae: Any) -> None:
