@@ -4551,7 +4551,7 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
             "mesh_s": getattr(model, "mesh_s", None),
             "classify_s": getattr(model, "classify_s", None),
             "solve_s": getattr(model, "solve_s", None),
-            "solves": [{"solver": kind, "s": round(float(took), 2)}
+            "solves": [{"solver": kind, "took_s": round(float(took), 2)}
                        for kind, took in getattr(model, "tries", []) or []],
             "residuals": [float(f"{r:.3e}") for r in getattr(model, "residuals", None) or []],
             "read_s": round(time.time() - reading, 2) if reading is not None else None,
