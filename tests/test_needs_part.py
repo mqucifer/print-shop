@@ -242,6 +242,46 @@ def test_a_stained_glass_done_names_its_frames_and_panes(tmp_path: Path) -> None
     assert not (run.folder / "rounds" / "001" / "judged").exists(), "nothing was checked"
 
 
+RIMS = {"full_rim": 1.2, "least_rim": 0.55, "min_visible": 60}
+
+
+def test_a_lip_rule_the_request_doesnt_give_is_refused_and_one_it_gives_is_read(
+    tmp_path: Path,
+) -> None:
+    """A declared lip rule replaces `capture`'s own only where the request gives it
+    (mqucifer/print-shop#400): the request here gives no rim, so it's refused; given it, the
+    harness's `capture` reads the frame at it."""
+    glass = [{**GLASS[0], **RIMS}]
+    run = started(
+        tmp_path, tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=glass, **DONE)
+    )
+    in_rounds(run, THICK)
+    run.drive()
+    (told,) = replies(run)[:1]
+    assert told["why"] == "not_glass"
+    assert "lip rule has `full_rim` 1.2 mm, `least_rim` 0.55 mm, `min_visible` 60 %" in (
+        told["reply"]
+    )
+    assert "which the request doesn't give" in told["reply"]
+    given = started(
+        tmp_path / "given",
+        tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=glass, **DONE),
+        answers=("OK", "OK", ("OK", {"least_open_pct": 61.5, "least_open_file": "pane.step"})),
+    )
+    request = given.folder / "request.md"
+    request.write_text(
+        request.read_text().replace(
+            "- The pane sits in the frame.",
+            "- The pane sits in the frame, its rim 1.2 mm and never under 0.55 mm, so 60% of "
+            "it shows.",
+        )
+    )
+    in_rounds(given, THICK)
+    given.drive()
+    asked = [" ".join(a[2:]) for a in given.box.asked]  # type: ignore[attr-defined]
+    assert f"{HOLD} --full-rim 1.2 --least-rim 0.55 --min-visible 60" in asked, asked
+
+
 def test_done_runs_light_and_capture_on_every_pane_and_isnt_met_while_one_fails(
     tmp_path: Path,
 ) -> None:

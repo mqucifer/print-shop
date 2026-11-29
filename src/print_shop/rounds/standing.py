@@ -36,6 +36,13 @@ refinement pass's plates). A declaration's thicknesses are read against its file
 taken (`borne_out`), and a stepped pane declared flat fails `light`: read alone, a flush pane as
 it sits needs support, and the way out of that isn't to weaken the check.
 
+**The request's lip rule** (mqucifer/print-shop#400). A request that sizes each pane's rim by
+the share left visible gives three figures: the full rim, the least rim, both before play, and
+the share. `glass` carries them as `full_rim`, `least_rim` and `min_visible`, all three or none,
+each the request's own figure, and `capture` reads the frame at them. Where they're not given,
+`capture` reads it at its own lip, and the stop says so in a line. A declared rule replaces the
+bench's only where the request gives one: a figure the request doesn't give is refused.
+
 **Their limits.** Where a settled need runs the same check on that frame (and, for `light`, every
 pane of it), the need's reading is the standing check's, at the request's own figures: a rim the
 request sizes by share can be under the bench's 0.4 mm, and would fail every such design. Where
@@ -81,10 +88,21 @@ FLUSH_SHAPE = (
     "`face_clearance` the play round the raised face, `clearance` unless given: `pieces build "
     "--flush` gives the whole of it as `glass` in its numbers."
 )
+RIM_SHAPE = (
+    "Where the request sizes each pane's rim to its visible share, `glass` carries its lip rule, "
+    "for a flat frame or a flush one, as the request gives it: "
+    '"full_rim": 1.2, "least_rim": 0.55, "min_visible": 60, the full rim and the least, in mm '
+    "before play, and the share of each pane left visible, in percent; all three or none. "
+    "`capture` reads the frame at them; with none, at its own least lip, 0.4 mm after play."
+)
 HEADING = "Every pane, by `light`, `capture` and `pause`, whatever the needs say:"
 KEYS = {"frame", "panes", "with", "pocket_z", "clearance", "pane_thickness"}
 #: A flush frame's own keys (mqucifer/print-shop#293).
 FLUSH_KEYS = {"laid", "face_thickness", "face_clearance"}
+#: The request's lip rule, by share (mqucifer/print-shop#400): `capture`'s three options.
+RIM_KEYS = ("full_rim", "least_rim", "min_visible")
+#: Every key a frame of `glass` may give.
+GIVEN = KEYS | FLUSH_KEYS | set(RIM_KEYS)
 #: How far a declared thickness may be from what its files bear out, in mm: the meshes' level
 #: faces, read to a thousandth of a mm.
 THICK_TOL = 0.01
@@ -108,10 +126,22 @@ class Glass:
     laid: tuple[tuple[str, str], ...] = field(default=())
     face_thickness: float | None = None
     face_clearance: float | None = None
+    #: The request's lip rule, where `glass` gives it: the full rim and the least, in mm before
+    #: play, and the share left visible, in percent (mqucifer/print-shop#400).
+    full_rim: float | None = None
+    least_rim: float | None = None
+    min_visible: float | None = None
 
     @property
     def flush(self) -> bool:
         return bool(self.laid)
+
+    @property
+    def rims(self) -> tuple[float, float, float] | None:
+        """The request's lip rule, or None where `capture` reads at its own."""
+        if self.full_rim is None or self.least_rim is None or self.min_visible is None:
+            return None
+        return self.full_rim, self.least_rim, self.min_visible
 
     def prints_from(self) -> dict[str, str]:
         """Each flush pane's file where it sits, by the file it prints from."""
@@ -142,18 +172,25 @@ class Glass:
             kept["laid"] = dict(self.laid)
             kept["face_thickness"] = self.face_thickness
             kept["face_clearance"] = self.face_clearance
+        if self.rims is not None:
+            kept.update(zip(RIM_KEYS, self.rims, strict=True))
         return kept
 
     def commands(self) -> dict[str, str]:
         """Each check's command, by its name."""
         q = shlex.quote
         others = "".join(f" --with {q(name)}" for name in self.others)
+        rims = (
+            ""
+            if self.rims is None
+            else " --full-rim {:g} --least-rim {:g} --min-visible {:g}".format(*self.rims)
+        )
         return {
             LIGHT: f"light {q(self.frame)} {' '.join(q(p) for p in self.panes)}{others}",
             HOLD: (
                 f"capture {q(self.frame)} --pocket-z {self.pocket_z:g} --clearance "
                 f"{self.clearance:g} --pane-thickness {self.pane_thickness:g} --panes "
-                f"{self.count()}"
+                f"{self.count()}{rims}"
                 + (
                     f" --raised-faces {' '.join(q(p) for p in self.panes)} --face-play "
                     f"{self.face_clearance:g}"
@@ -182,6 +219,7 @@ def load(kept: list[dict[str, Any]] | None) -> list[Glass]:
             tuple((d.get("laid") or {}).items()),
             d.get("face_thickness"),
             d.get("face_clearance"),
+            *(d.get(key) for key in RIM_KEYS),
         )
         for d in kept or []
     ]
@@ -258,7 +296,7 @@ def read(given: Any, part: list[str], work: Path, whole: bool = True) -> list[Gl
     found: list[Glass] = []
     named: list[str] = []
     for entry in given:
-        if not isinstance(entry, dict) or not {"frame", "panes"} <= set(entry) <= KEYS | FLUSH_KEYS:
+        if not isinstance(entry, dict) or not {"frame", "panes"} <= set(entry) <= GIVEN:
             return SHAPE
         frame, panes, others = entry["frame"], entry["panes"], entry.get("with") or []
         if not isinstance(frame, str) or not frame.strip():
@@ -283,6 +321,9 @@ def read(given: Any, part: list[str], work: Path, whole: bool = True) -> list[Gl
         if isinstance(flush, str):
             return flush
         laid, face, face_play = flush
+        rims = _rims_of(entry, frame, figures["clearance"] or 0.0)
+        if isinstance(rims, str):
+            return rims
         for name in [frame, *panes, *others, *(one for _, one in laid)]:
             if name in named:
                 return f"`{name}` is named twice in `glass`: each file is one frame, pane or `with`"
@@ -303,6 +344,7 @@ def read(given: Any, part: list[str], work: Path, whole: bool = True) -> list[Gl
                 laid,
                 face,
                 face_play,
+                *rims,
             )
         )
     left = [name for name in part if name not in named]
@@ -313,6 +355,55 @@ def read(given: Any, part: list[str], work: Path, whole: bool = True) -> list[Gl
             f"`light`, `capture` and `pause` read every pane. {SHAPE}"
         )
     return found
+
+
+def _rims_of(
+    entry: dict[str, Any], frame: str, clearance: float
+) -> tuple[float, float, float] | tuple[None, None, None] | str:
+    """The request's lip rule as `glass` gives it, all three figures or none, as `capture` takes
+    them, or what's wrong with it (mqucifer/print-shop#400)."""
+    given = [key for key in RIM_KEYS if key in entry]
+    if not given:
+        return None, None, None
+    full, least, share = (_figure(entry, key) for key in RIM_KEYS)
+    if full is None or least is None or share is None:
+        said = ", ".join(f"`{key}`" for key in RIM_KEYS if _figure(entry, key) is None)
+        return f"`{frame}`'s lip rule takes all three figures, each over 0: {said}. {RIM_SHAPE}"
+    if not clearance < least <= full:
+        return (
+            f"`{frame}`'s `least_rim` is more than the play, {clearance:g} mm, and no more than "
+            f"`full_rim`, both before play. {RIM_SHAPE}"
+        )
+    if not share < 100:
+        return f"`{frame}`'s `min_visible` is a share in percent, under 100. {RIM_SHAPE}"
+    return full, least, share
+
+
+def rims_unsaid(glass: list[Glass], text: str) -> str:
+    """Where a declared lip rule has a figure the request doesn't give, what's wrong, or
+    nothing: a declared rule replaces `capture`'s own only where the request gives one
+    (mqucifer/print-shop#400). `text` is the request, with what the Sponsor said and noted."""
+    from print_shop.rounds import figures
+
+    given = {(round(f.value, 6), f.unit) for f in figures.read(text)}
+    for one in glass:
+        if one.rims is None:
+            continue
+        full, least, share = one.rims
+        missing = [
+            f"`{key}` {value:g} {unit}"
+            for key, value, unit in zip(
+                RIM_KEYS, (full, least, share), ("mm", "mm", "%"), strict=True
+            )
+            if (round(value, 6), unit) not in given
+        ]
+        if missing:
+            return (
+                f"`{one.frame}`'s lip rule has {', '.join(missing)}, which the request doesn't "
+                "give: a declared rule is the request's own, each figure as it gives it, and "
+                f"replaces `capture`'s only so. Leave the three out to read at its own. {RIM_SHAPE}"
+            )
+    return ""
 
 
 def _flush_of(
@@ -569,12 +660,34 @@ def _stepped_flat(name: str, one: Glass, numbers: dict[str, Any]) -> str:
     )
 
 
+#: Said once under the readings where `capture` read a frame at its own lip, with no rule from
+#: the request or a need (mqucifer/print-shop#400).
+DEFAULT_RIMS = (
+    "`capture` read {frames} at its own lip rule, 0.4 mm after play, as `glass` gives no "
+    "`full_rim`, `least_rim` and `min_visible` from the request"
+)
+
+
+def _at_default(command: str) -> bool:
+    """Whether a `capture` command reads at the bench's own lip: neither one rim given
+    (`--min-lip`) nor a rim sized to the share (`--full-rim`)."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return bool(words) and words[0] == CHECKS[HOLD] and not {"--min-lip", "--full-rim"} & set(words)
+
+
 def said(found: list[judge.Standing]) -> list[str]:
-    """Each reading, a line each, as `done`'s reply and the stop give them."""
+    """Each reading, a line each, as `done`'s reply and the stop give them, and a line for the
+    frames `capture` read at its own lip rule."""
     lines = []
     for one in found:
         mark = "ok" if one.passed else "can't tell" if one.unsure else "FAIL"
         lines.append(f"- `{one.command}`, {mark}: {one.why}")
+    default = [f"`{one.file}`" for one in found if one.check == HOLD and _at_default(one.command)]
+    if default:
+        lines.append(f"- {DEFAULT_RIMS.format(frames=', '.join(dict.fromkeys(default)))}.")
     return lines
 
 

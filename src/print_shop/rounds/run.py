@@ -4924,6 +4924,14 @@ class Run:
         found = glass_checks.read(given, part, self.work, whole=tool == "done")
         if isinstance(found, str):
             return Judged(tool, "failed", found, "not_glass")
+        # A declared lip rule is the request's own, or `capture` reads at its own
+        # (mqucifer/print-shop#400).
+        if any(one.rims is not None for one in found):
+            request = (self.folder / "request.md").read_text(encoding="utf-8")
+            text = "\n".join([request, *self.state.said, *self.state.notes])
+            unsaid = glass_checks.rims_unsaid(found, text)
+            if unsaid:
+                return Judged(tool, "failed", unsaid, "not_glass")
         # A flush frame's thicknesses, against its files' steps (mqucifer/print-shop#293).
         if any(one.flush for one in found):
             steps = glass_checks.steps(self.box, found, self.work)
