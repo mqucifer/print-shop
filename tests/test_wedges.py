@@ -387,14 +387,14 @@ def _slab(low: float, high: float,
 
 def test_an_elements_share_is_held_to_its_bands_as_its_core_and_cover_lie_in_them() -> None:
     """mqucifer/print-shop#363, a real leg's thin foot refused: elements 1.25 mm tall across a
-    band's edge, their skin all round covered by wedges in three of their layers below it, as a
+    band's edge, their skin all round covered by wedges in four of their layers below it, as a
     bowed plate's shells. Spread by its volume, an element's share read the band below short
     of Orca's and the one above over, by as much as the wedges cover, past `SHORT`, though
     every share is right; spread as its own core and cover lie, it reads Orca's core exactly,
     and a share 4% short is still caught."""
     corners = _grid(8)
     ring = [(0, 0, 1, 10), (9, 0, 10, 10), (1, 0, 9, 1), (1, 9, 9, 10)]
-    prisms = _slab(1.3, 1.9, ring)
+    prisms = _slab(1.25, 2.0, ring)
     true = Cubed()
     found = classify.exact(true, corners, prisms)  # type: ignore[arg-type]
     assert found.wedges_core.sum() == pytest.approx(0.0, abs=1e-4)

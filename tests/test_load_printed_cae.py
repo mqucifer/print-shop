@@ -225,7 +225,12 @@ def test_a_printed_bar_reads_stiffer_and_stronger_as_its_walls_and_infill_rise(c
             assert core["floor_stopped"]["floor_mm"] == load.HELD_FINEST, core
             assert "unresolved: its cell" in answer.text, answer.text
         agree = SECOND_AGREE if stopped else 0.05
-        assert core["coarse_stretch_pct"] == pytest.approx(core["stretch_pct"], rel=agree), core
+        said = {k: core.get(k) for k in ("cell_mm", "stretch_pct", "coarse_stretch_pct",
+                                         "stretch_at", "stretch_cell_mesh_mm",
+                                         "across_layers_pct", "coarse_across_layers_pct",
+                                         "across_at", "across_cell_mesh_mm", "floor_stopped")}
+        said["refined"] = len(answer.numbers.get("refined") or [])
+        assert core["coarse_stretch_pct"] == pytest.approx(core["stretch_pct"], rel=agree), said
     cell = high.numbers["printed"]["beam"][0]
     assert cell["held_mesh_mm"] == pytest.approx(2 * cell["cell_mm"], rel=1e-3)
     assert low.numbers["printed"]["beam"][0]["held_mesh_mm"] is None
@@ -534,7 +539,10 @@ def test_lines_along_the_bar_hold_it_stiffer_than_lines_across_it(cae: Any) -> N
 def test_a_part_printed_turned_over_has_its_top_shells_on_its_other_face(cae: Any) -> None:
     """Own -z up, its 5 top layers are on its z 0 face and its 3 bottom on its z 10, the face
     the tip's weight pulls: its core runs from 1.0 to 9.4, 0.6 mm from that face, not 1.0, so
-    it's stretched more there than printed own +z up, from 0.6 to 9.0."""
+    its worst is a pull at its core's top, past where the core printed own +z up ends (0.6 to
+    9.0), whose worst is a push at its bottom. Read at its elements' own points (the middle
+    path), each core's far edge is 4.4 mm from its neutral axis either way, so the two read
+    alike in size, within 0.1%; it's where the core reaches that tells them apart."""
     over = cae("load", "load/printed-over.json", *TIP)
     up = cae("load", "load/printed-2-20.json", *TIP)
     read_or_cornered(over)
@@ -546,8 +554,9 @@ def test_a_part_printed_turned_over_has_its_top_shells_on_its_other_face(cae: An
     low, high = up.numbers["printed"]["beam"][0]["core_box_mm"]
     assert (low, high) == (pytest.approx(0.6, abs=1e-3), pytest.approx(9.0, abs=1e-3))
     held_to_its_layers(over.numbers["printed"]["beam"][0])
-    stretched = [a.numbers["parts"]["beam"]["cores"][0]["stretch_pct"] for a in (over, up)]
-    assert stretched[0] > stretched[1]
+    turned, upright = (a.numbers["parts"]["beam"]["cores"][0] for a in (over, up))
+    assert turned["stretch_is"] == "pull" and turned["stretch_at"][2] > 9.0, turned
+    assert upright["stretch_is"] == "push" and upright["stretch_at"][2] < 1.0, upright
 
 
 def test_a_core_pulled_across_its_layers_is_read_at_its_own_elements(cae: Any) -> None:
