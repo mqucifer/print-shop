@@ -308,9 +308,14 @@ def test_the_second_check_reads_the_wedges_meshed_again_with_the_solid(cae: Any)
             if one is core and core[f"{cell}_cell_mesh_mm"] > aim:
                 continue  # unresolved, its mesh's figure: said, not held
             assert one[f"coarse_{key}"] == pytest.approx(one[key], rel=SECOND_AGREE), (key, one)
+    # Read at its elements' own points, each averaged in the layers' plane (the Sponsor's
+    # middle path): its root's stretch over the whole cell, said beside it and never judged,
+    # is lower, the point read the safer.
     core = beam["cores"][0]
-    assert core["at_elements_stretch_pct"] > core["stretch_pct"]
+    assert core["at_elements_stretch_pct"] == core["stretch_pct"]
+    assert core["cell_stretch_pct"] < core["stretch_pct"], core
     assert "averaged over its own cell, 4.07 mm each way" in fine.text
+    assert "averaged over the core within its cell in the layers' plane, 4.07 mm" in fine.text
     assert "its skin laid on its faces as" in fine.text
     assert "its skin's strain read at its wedges' and its elements' own points" in fine.text
 

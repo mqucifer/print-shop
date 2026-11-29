@@ -5173,11 +5173,11 @@ def _as_printed(assembly: Assembly, report: Report, printed: dict[str, list[dict
                    f"; its layers' rings not held to OCCT's B-rep, as {cell['rings_unchecked']}")
                 + "; "
                 + "its skin's strain read at its wedges' and "
-                "its elements' own points, and its core's averaged over its own cell, "
-                + (f"{cell['cell_mm']:.2f} mm each way" if cell.get("cell_mm") else "its lines'")
-                + ", over what of it is core: its stiffness is its cell's mean, so a peak "
-                "finer than that, as a held face's corner makes on a fine mesh, isn't one "
-                "it has"
+                "its elements' own points, and its core's at its elements' own points, each "
+                "averaged over the core within its cell in the layers' plane, "
+                + (f"{cell['cell_mm']:.2f} mm" if cell.get("cell_mm") else "its lines'")
+                + " across, at its own height (the Sponsor's decision on "
+                "mqucifer/print-shop#363)"
             )
         found[part.name] = cells
         joined = [j.name for j in assembly.joints
