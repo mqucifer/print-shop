@@ -804,9 +804,12 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
     that, or, where the worst once refined lies in coarser ones, it's unresolved and the reply
     says so (the cold review's rule: on CI's mesh the slotted bar's worst stretch, read
     refined, lay in elements of 1.566 mm, past 1.5). A sharp inside corner has no one figure
-    in any mesh, so its two meshes read it either side of its limit, and the reply says
-    DISAGREE and to round it: the honest answer there (mqucifer/print-shop#363's review, the
-    operator's ruling)."""
+    in any mesh: where its two meshes read it either side of its limit, the reply says
+    DISAGREE and to round it (mqucifer/print-shop#363's review, the operator's ruling); where
+    both read its skin over its limit, as refined round it both now do (1.97% and 1.62%
+    across its layers on CI, against 1%), it's FAIL, the honest answer under the rules as they
+    stand and the safe side (the operator's ruling (a)). Never OK. Whether a sharp concave
+    edge's skin is singular, so in doubt, is its own issue."""
     answer = cae("load", "load/printed-slotted.json", "--weight", "4", "--at", "115,10,20",
                  "--mesh", "10")  # fmt: skip
     assert "meshed again, both meshes" in answer.text, answer.text
@@ -826,7 +829,15 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
         assert said[key]["mesh_mm"] == mesh and said[key]["aim_mm"] == pytest.approx(
             load.REFINE_OVER * near), core
         assert f"unresolved: its worst {key} read in elements of {mesh:g} mm" in answer.text
-    assert answer.verdict == "DISAGREE" and "round it" in answer.text, answer.text
+    assert answer.verdict in ("FAIL", "DISAGREE"), answer.text
+    if answer.verdict == "DISAGREE":
+        assert "round it" in answer.text, answer.text
+    else:
+        skin = answer.numbers["parts"]["bar"]
+        pairs = (("across_layers_pct", "across_limit_pct"), ("stretch_pct", "stretch_limit_pct"))
+        over = [key for key, limit in pairs
+                if min(skin[key], skin[f"coarse_{key}"]) > skin[limit]]
+        assert over, skin
 
 
 def test_occt_s_inward_offset_is_the_planted_outlines_skin(cae: Any) -> None:
