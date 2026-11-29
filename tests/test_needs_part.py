@@ -13,7 +13,7 @@ from print_shop.bench import overlap as overlap_module
 from print_shop.rounds.box import Ran
 from print_shop.rounds.needs import Need
 from print_shop.rounds.run import Run
-from tests.rounds_fakes import flat, tool
+from tests.rounds_fakes import Scripted, flat, tool
 from tests.test_holding import replies, settled, started
 
 DONE = {"script": "make.py", "fix_shape": "first", "closing": "Here."}
@@ -242,44 +242,89 @@ def test_a_stained_glass_done_names_its_frames_and_panes(tmp_path: Path) -> None
     assert not (run.folder / "rounds" / "001" / "judged").exists(), "nothing was checked"
 
 
-RIMS = {"full_rim": 1.2, "least_rim": 0.55, "min_visible": 60}
+LIPS = {"full_rim": 1.2, "least_rim": 0.55, "min_visible": 60.0}
 
 
-def test_a_lip_rule_the_request_doesnt_give_is_refused_and_one_it_gives_is_read(
+def test_a_models_glass_giving_a_lip_rule_is_refused_as_the_persons(tmp_path: Path) -> None:
+    """The lip rule is set by whoever starts or resumes the run, never by the model: a looser
+    figure in `glass` would loosen the hold check (mqucifer/print-shop#400)."""
+    for key in LIPS:
+        run = started(
+            tmp_path / key,
+            tool(
+                "done",
+                part=["pane.step"],
+                on_bed=flat("pane.step"),
+                glass=[{**GLASS[0], key: LIPS[key]}],
+                **DONE,
+            ),
+        )
+        in_rounds(run, THICK)
+        run.drive()
+        (told,) = replies(run)[:1]
+        assert told["why"] == "not_glass", told
+        assert "`glass` gives no lip rule" in told["reply"]
+        assert "set by the person who starts or resumes the run" in told["reply"]
+        assert run.state.glass_lips is None
+
+
+def test_a_lip_rule_set_by_a_person_is_kept_at_a_resume_and_read_by_capture(
     tmp_path: Path,
 ) -> None:
-    """A declared lip rule replaces `capture`'s own only where the request gives it
-    (mqucifer/print-shop#400): the request here gives no rim, so it's refused; given it, the
-    harness's `capture` reads the frame at it."""
-    glass = [{**GLASS[0], **RIMS}]
+    """Set at a resume, the rule is kept in the run's state and events with who set it, read
+    back as it was, and the harness's own `capture` reads the frame at it; the reply says so."""
     run = started(
-        tmp_path, tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=glass, **DONE)
-    )
-    in_rounds(run, THICK)
-    run.drive()
-    (told,) = replies(run)[:1]
-    assert told["why"] == "not_glass"
-    assert "lip rule has `full_rim` 1.2 mm, `least_rim` 0.55 mm, `min_visible` 60 %" in (
-        told["reply"]
-    )
-    assert "which the request doesn't give" in told["reply"]
-    given = started(
-        tmp_path / "given",
-        tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=glass, **DONE),
+        tmp_path,
+        tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=GLASS, **DONE),
         answers=("OK", "OK", ("OK", {"least_open_pct": 61.5, "least_open_file": "pane.step"})),
     )
-    request = given.folder / "request.md"
-    request.write_text(
-        request.read_text().replace(
-            "- The pane sits in the frame.",
-            "- The pane sits in the frame, its rim 1.2 mm and never under 0.55 mm, so 60% of "
-            "it shows.",
-        )
-    )
-    in_rounds(given, THICK)
-    given.drive()
-    asked = [" ".join(a[2:]) for a in given.box.asked]  # type: ignore[attr-defined]
+    run.set_glass_lips(dict(LIPS), "sponsor")
+    again = Run.load(run.folder, Scripted([tool("blocked", reason="Out of turns.")]))
+    assert again.state.glass_lips == {**LIPS, "by": "sponsor"}, "a resume keeps the rule"
+    events = [json.loads(line) for line in run.session.events.read_text().splitlines()]
+    assert {"kind": "glass_lips", "by": "sponsor", **LIPS}.items() <= next(
+        e for e in events if e["kind"] == "glass_lips"
+    ).items()
+    in_rounds(run, THICK)
+    run.drive()
+    asked = [" ".join(a[2:]) for a in run.box.asked]  # type: ignore[attr-defined]
     assert f"{HOLD} --full-rim 1.2 --least-rim 0.55 --min-visible 60" in asked, asked
+    done = replies(run)[0]
+    assert (
+        "- The harness's own `capture` reads at the request's lip rule, set by sponsor: a full "
+        "rim of 1.2 mm and never under 0.55 mm, both before play, with 60% of each pane visible."
+    ) in done["reply"]
+
+
+def test_an_asks_question_says_the_lip_rule_capture_read_at(tmp_path: Path) -> None:
+    """Each stop says which rule the harness's own `capture` read at: here an ask's question,
+    before and after a person sets one."""
+    asked = tool(
+        "ask",
+        question="Does it read right?",
+        variants=[{"name": "A", "files": ["pane.step"]}],
+        glass=GLASS,
+    )
+    for lips in (None, dict(LIPS)):
+        run = started(tmp_path / str(bool(lips)), asked, tool("send_ask", says="The pane."))
+        if lips:
+            run.set_glass_lips(lips, "sponsor")
+        settled(run, THICK)
+        assert run.drive().name == "ask"
+        question = (run.folder / "asks" / "1" / "question.md").read_text()
+        rule = question.split("## The lip rule for the harness's own `capture`\n\n", 1)[1]
+        said = "its own lip rule, 0.4 mm after play" if not lips else "set by sponsor: a full"
+        assert said in rule.split("\n", 1)[0], rule
+
+
+def test_a_run_started_with_a_lip_rule_keeps_it_as_the_starts(tmp_path: Path) -> None:
+    from tests.test_holding import REQUEST
+
+    model = Scripted([tool("blocked", reason="Out of turns.")])
+    run = Run.start(tmp_path, "r", REQUEST, [], model, glass_lips=dict(LIPS), sleep=lambda _: None)
+    assert Run.load(run.folder, model).state.glass_lips == {**LIPS, "by": "start"}
+    plain = started(tmp_path / "plain")
+    assert plain.state.glass_lips is None, "none unless given"
 
 
 def test_done_runs_light_and_capture_on_every_pane_and_isnt_met_while_one_fails(

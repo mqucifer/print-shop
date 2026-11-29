@@ -2092,19 +2092,21 @@ def test_the_rim_a_reply_names_passes_when_its_set(bench: Any) -> None:
     assert answer.record["why"].count("set this pane's rim") == 1
 
 
-def _hold(bench: Any, entry: dict[str, Any]) -> Any:
-    """The harness's own `capture` on a frame `glass` declares, as `done` reads it."""
+def _hold(bench: Any, entry: dict[str, Any], lips: dict[str, Any] | None = None) -> Any:
+    """The harness's own `capture` on a frame `glass` declares, as `done` reads it, at the
+    person's lip rule where one is set."""
     part = [entry["frame"], *entry["panes"]]
     glass = standing.read([entry], part, bench.work)
     assert isinstance(glass, list), glass
-    read = standing.check(Box(bench.work), glass, bench.work, bench.work / "standing-400")
+    kept = bench.work / "standing-400"
+    read = standing.check(Box(bench.work), glass, bench.work, kept, lips=lips)
     return next(one for one in read if one.check == standing.HOLD)
 
 
-def test_a_declared_lip_rule_passes_a_lip_capture_s_own_refuses(bench: Any) -> None:
-    """A 0.56 mm rim before play is short at `capture`'s own least lip, 0.4 mm after play, and
-    the stop says that rule was used; declared as the request gives it, a least rim of 0.55 mm,
-    the same pane passes at the rim its share needs (mqucifer/print-shop#400)."""
+def test_a_lip_rule_set_by_glass_lips_passes_a_lip_capture_s_own_refuses(bench: Any) -> None:
+    """A 0.56 mm rim before play is short at `capture`'s own least lip, 0.4 mm after play; at
+    the rule set with `--glass-lips 1.2,0.55,88`, a least rim of 0.55 mm, the same pane passes at
+    the rim its share needs (mqucifer/print-shop#400)."""
     entry = {"frame": "rims/lip-0p56.step", "panes": ["rims/pane-10.step"], "pocket_z": 2,
              "clearance": 0.25, "pane_thickness": 1}  # fmt: skip
     own = _hold(bench, entry)
@@ -2113,17 +2115,15 @@ def test_a_declared_lip_rule_passes_a_lip_capture_s_own_refuses(bench: Any) -> N
         "capture rims/lip-0p56.step --pocket-z 2 --clearance 0.25 --pane-thickness 1 --panes 1"
     ), "read as before"
     assert "under 0.4 mm after 0.25 mm of play" in own.why, own.why
-    assert standing.said([own])[-1] == (
-        "- `capture` read `rims/lip-0p56.step` at its own lip rule, 0.4 mm after play, as "
-        "`glass` gives no `full_rim`, `least_rim` and `min_visible` from the request."
-    )
-    declared = _hold(bench, {**entry, "full_rim": 1.2, "least_rim": 0.55, "min_visible": 88})
-    assert declared.command.endswith("--full-rim 1.2 --least-rim 0.55 --min-visible 88")
-    assert declared.passed, declared.why
-    (pane,) = declared.numbers["panes"]
+    assert "at its own lip rule, 0.4 mm after play" in standing.said([own])[-1]
+    lips = {**standing.lips_from("1.2,0.55,88"), "by": "sponsor"}
+    held = _hold(bench, entry, lips)
+    assert held.command.endswith("--full-rim 1.2 --least-rim 0.55 --min-visible 88")
+    assert held.passed, held.why
+    (pane,) = held.numbers["panes"]
     assert pane["rim"]["needs_mm"] == pytest.approx(0.5596, abs=0.001)
     assert pane["rim"]["has_mm"] == pytest.approx(0.56, abs=0.005)
-    assert len(standing.said([declared])) == 1, "no line for a rule the request gave"
+    assert "the request's lip rule, set by sponsor" in standing.said([held], lips)[-1]
 
 
 # The enclosure (mqucifer/print-shop#60)

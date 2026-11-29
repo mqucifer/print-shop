@@ -269,6 +269,11 @@ class State:
     # person at a resume, never by the model. Only such a run's `done` takes an assembly file in
     # `part` (mqucifer/print-shop#310).
     assembly_run: bool = False
+    # The request's lip rule for stained glass's own `capture`, its full rim and least in mm
+    # before play and the share left visible, with who gave it: set by whoever starts the run or
+    # a person at a resume, never by the model (mqucifer/print-shop#400). None reads at
+    # `capture`'s own.
+    glass_lips: dict[str, Any] | None = None
 
 
 def repository_version() -> tuple[str, bool]:
@@ -456,6 +461,7 @@ class Run:
         alias: str = ALIAS,
         sleep: Callable[[float], None] | None = None,
         assembly_run: bool = False,
+        glass_lips: dict[str, float] | None = None,
     ) -> Run:
         """A new run's folder, made once, before any call. `assembly_run` marks a run given
         approved parts to put together, which finishes with its assembly file
@@ -496,6 +502,7 @@ class Run:
             toolsets=True,
             given=assembled.at_start(folder / "work"),
             assembly_run=assembly_run,
+            glass_lips={**glass_lips, "by": "start"} if glass_lips else None,
         )
         if run.limits.trim_reasoning_at:
             run.state.trim_reasoning = {
@@ -531,6 +538,8 @@ class Run:
         run.ledger.given_at_start(name, run.state.given or {})
         if assembly_run:
             run.session._record("assembly_run", by="start", at_call=0)
+        if glass_lips:
+            run.session._record("glass_lips", by="start", at_call=0, **glass_lips)
         run._give_lessons()
         run.save()
         run._listen()
@@ -947,6 +956,14 @@ class Run:
             return
         self.state.assembly_run = True
         self.session._record("assembly_run", by=who, at_call=self.session.requests)
+        self.save()
+
+    def set_glass_lips(self, lips: dict[str, float], who: str) -> None:
+        """A person's lip rule for stained glass's own `capture`, from the request, at a resume
+        (mqucifer/print-shop#400): from here on every frame is read at it. Kept in its state and
+        its events, never the model's to set."""
+        self.state.glass_lips = {**lips, "by": who}
+        self.session._record("glass_lips", by=who, at_call=self.session.requests, **lips)
         self.save()
 
     def approve(self, by: str, note: str = "") -> Ending:
@@ -3425,7 +3442,9 @@ class Run:
                 self._stood(one, "done", judged)
             # The kind's own: `light`, `capture` and `pause` on every pane (`standing.py`).
             ran = list(zip(wanted, judgement.readings, strict=True))
-            panes_read = glass_checks.check(self.box, glass, judged, folder / "standing", ran)
+            panes_read = glass_checks.check(
+                self.box, glass, judged, folder / "standing", ran, self.state.glass_lips
+            )
             for one in panes_read:
                 self._stood(one, "done", judged)
             # Curves stored as flat strips, beside `thin` (mqucifer/print-shop#59).
@@ -3567,7 +3586,9 @@ class Run:
         if unplaced:
             reply += "\n" + "\n".join([placing.AT_STOP, *unplaced])
         if panes_read:
-            reply += "\n" + "\n".join([glass_checks.HEADING, *glass_checks.said(panes_read)])
+            reply += "\n" + "\n".join(
+                [glass_checks.HEADING, *glass_checks.said(panes_read, self.state.glass_lips)]
+            )
         if any(not one.passed for one in strips):
             reply += "\n" + "\n".join([glass_checks.CURVES_HEADING, *glass_checks.said(strips)])
         if faces:
@@ -4203,7 +4224,8 @@ class Run:
             lines.append(f"- `{one.file}`, {mark}: {one.why}")
         lines.append("")
         if delivered.get("glass"):
-            lines += [f"## {glass_checks.HEADING}", "", *glass_checks.said(delivered["glass"]), ""]
+            panes = glass_checks.said(delivered["glass"], self.state.glass_lips)
+            lines += [f"## {glass_checks.HEADING}", "", *panes, ""]
         if delivered.get("curves"):
             lines += [
                 f"## {glass_checks.CURVES_HEADING}",
@@ -4924,14 +4946,6 @@ class Run:
         found = glass_checks.read(given, part, self.work, whole=tool == "done")
         if isinstance(found, str):
             return Judged(tool, "failed", found, "not_glass")
-        # A declared lip rule is the request's own, or `capture` reads at its own
-        # (mqucifer/print-shop#400).
-        if any(one.rims is not None for one in found):
-            request = (self.folder / "request.md").read_text(encoding="utf-8")
-            text = "\n".join([request, *self.state.said, *self.state.notes])
-            unsaid = glass_checks.rims_unsaid(found, text)
-            if unsaid:
-                return Judged(tool, "failed", unsaid, "not_glass")
         # A flush frame's thicknesses, against its files' steps (mqucifer/print-shop#293).
         if any(one.flush for one in found):
             steps = glass_checks.steps(self.box, found, self.work)
@@ -4977,7 +4991,9 @@ class Run:
                 if all(f in shown or f.startswith("references/") for f in one.files())
                 and any(f in shown for f in one.files())
             ]
-            found += glass_checks.check(self.box, on_sheet, scratch, scratch / ".kept", ran)
+            found += glass_checks.check(
+                self.box, on_sheet, scratch, scratch / ".kept", ran, self.state.glass_lips
+            )
             found += self._curves(files, scratch, scratch / ".kept")
             found += self._downward(files, scratch, scratch / ".kept")
         finally:
@@ -5115,6 +5131,13 @@ class Run:
                 f"## {downward.HEADING}",
                 "",
                 *downward.said([judge.Standing(**one) for one in faces]),
+                "",
+            ]
+        if any(one["check"] == glass_checks.HOLD for one in draft["standing"]):
+            lines += [
+                "## The lip rule for the harness's own `capture`",
+                "",
+                glass_checks.lips_said(self.state.glass_lips),
                 "",
             ]
         failing = [one for one in draft["standing"] if not one["passed"]]

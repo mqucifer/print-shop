@@ -1,24 +1,28 @@
-"""The request's lip rule in `glass` (mqucifer/print-shop#400), with no image: declared, the
-harness's own `capture` reads at it, beside `--raised-faces` on a flush frame; undeclared, it
-reads as before and the stop says `capture`'s own rule was used; a rule the request doesn't give
-is refused. `test_bench.py` and `test_flush_glass_bench.py` read planted frames at it."""
+"""The person's lip rule for stained glass's own `capture` (mqucifer/print-shop#400), with no
+image: set with `--glass-lips`, the harness reads every frame at it, beside `--raised-faces` on a
+flush frame; unset, it reads as before; a `glass` giving one is refused, as the model's figure
+would loosen the check. `test_bench.py` and `test_flush_glass_bench.py` read planted frames."""
 
 from __future__ import annotations
 
+import argparse
+import importlib.util
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from print_shop.rounds import judge, standing, tools, toolsets
+from print_shop.rounds import judge, standing
+from print_shop.rounds.needs import Need, Reading
 from tests.test_flush_glass import ENTRY as FLUSH
 from tests.test_flush_glass import PART as FLUSH_PART
 
 FLAT = {"frame": "frame.step", "panes": ["pane.step"], "pocket_z": 2, "clearance": 0.25,
         "pane_thickness": 1}  # fmt: skip
-RULE = {"full_rim": 1.2, "least_rim": 0.55, "min_visible": 60}
+LIPS = {"full_rim": 1.2, "least_rim": 0.55, "min_visible": 60.0}
 TODAY = "capture frame.step --pocket-z 2 --clearance 0.25 --pane-thickness 1 --panes 1"
-REQUEST = "Each rim is 1.2 mm, never under 0.55 mm, so that 60% of every pane shows."
+AT_LIPS = f"{TODAY} --full-rim 1.2 --least-rim 0.55 --min-visible 60"
+ROUNDS = Path(__file__).parents[1] / "scripts" / "rounds.py"
 
 
 def _read(tmp_path: Path, entry: dict[str, Any], part: list[str]) -> list[standing.Glass] | str:
@@ -35,86 +39,89 @@ def _one(tmp_path: Path, entry: dict[str, Any], part: list[str] | None = None) -
     return found[0]
 
 
-def _hold(command: str, passed: bool = True) -> judge.Standing:
-    return judge.Standing(standing.HOLD, "frame.step", command, passed, False, "OK", "held")
+def _hold(command: str) -> judge.Standing:
+    return judge.Standing(standing.HOLD, "frame.step", command, True, False, "OK", "held")
 
 
-def test_an_undeclared_rule_reads_as_today_and_the_stop_says_capture_s_own_was_used(
-    tmp_path: Path,
-) -> None:
+def test_with_no_rule_set_capture_reads_as_today_and_says_its_own_rule(tmp_path: Path) -> None:
     one = _one(tmp_path, FLAT)
-    assert one.rims is None
-    assert one.commands()[standing.HOLD] == TODAY
-    assert not set(standing.RIM_KEYS) & set(one.plain()), "kept as before"
-    assert standing.load([one.plain()]) == [one]
-    said = standing.said([_hold(TODAY)])
-    assert said == [
+    assert one.commands()[standing.HOLD] == one.commands(None)[standing.HOLD] == TODAY
+    assert standing.said([_hold(TODAY)]) == [
         f"- `{TODAY}`, ok: held",
-        "- `capture` read `frame.step` at its own lip rule, 0.4 mm after play, as `glass` gives "
-        "no `full_rim`, `least_rim` and `min_visible` from the request.",
+        "- The harness's own `capture` reads at its own lip rule, 0.4 mm after play: no lip rule "
+        "was set for this run (`--glass-lips`).",
     ]
     light = judge.Standing(standing.LIGHT, "frame.step", "light frame.step", True, False, "", "")
-    assert len(standing.said([light])) == 1, "only `capture` is said so"
-    assert len(standing.said([_hold(f"{TODAY} --min-lip 0.3")])) == 1, "a need's own lip"
+    assert len(standing.said([light])) == 1, "said only where `capture` read a frame"
 
 
-def test_a_declared_rule_is_passed_to_capture_and_kept(tmp_path: Path) -> None:
-    one = _one(tmp_path, {**FLAT, **RULE})
-    assert one.rims == (1.2, 0.55, 60.0)
-    command = one.commands()[standing.HOLD]
-    assert command == f"{TODAY} --full-rim 1.2 --least-rim 0.55 --min-visible 60"
-    assert standing.load([one.plain()]) == [one], "kept and read back the same"
-    assert standing.said([_hold(command)]) == [f"- `{command}`, ok: held"]
-    pause = one.commands()[standing.INSERT]
-    assert pause == _one(tmp_path, FLAT).commands()[standing.INSERT], "pause reads no rim"
+def test_a_rule_set_is_passed_to_capture_and_said_with_who_set_it(tmp_path: Path) -> None:
+    one = _one(tmp_path, FLAT)
+    lips = {**LIPS, "by": "sponsor"}
+    assert one.commands(lips)[standing.HOLD] == AT_LIPS
+    assert one.commands(lips)[standing.INSERT] == one.commands()[standing.INSERT], "pause: none"
+    assert standing.said([_hold(AT_LIPS)], lips)[-1] == (
+        "- The harness's own `capture` reads at the request's lip rule, set by sponsor: a full "
+        "rim of 1.2 mm and never under 0.55 mm, both before play, with 60% of each pane visible."
+    )
 
 
-def test_a_flush_frame_carries_the_rule_beside_its_raised_faces(tmp_path: Path) -> None:
-    one = _one(tmp_path, {**FLUSH, **RULE}, FLUSH_PART)
-    assert one.flush and one.rims == (1.2, 0.55, 60.0)
-    assert one.commands()[standing.HOLD].endswith(
+def test_a_flush_frame_reads_its_raised_faces_at_the_rule_too(tmp_path: Path) -> None:
+    one = _one(tmp_path, FLUSH, FLUSH_PART)
+    assert one.commands(LIPS)[standing.HOLD].endswith(
         "--panes 1 --full-rim 1.2 --least-rim 0.55 --min-visible 60 --raised-faces "
         "pane_blue.step --face-play 0.25"
     )
-    assert standing.load([one.plain()]) == [one]
+
+
+@pytest.mark.parametrize("key", standing.LIPS)
+def test_a_glass_giving_any_lip_figure_is_refused_as_the_persons(
+    tmp_path: Path, key: str
+) -> None:
+    found = _read(tmp_path, {**FLAT, key: LIPS[key]}, ["frame.step", "pane.step"])
+    assert isinstance(found, str) and found.startswith("`glass` gives no lip rule"), found
+    assert "(`--glass-lips FULL,LEAST,MINVIS`)" in found
+
+
+def test_a_need_stands_for_capture_only_where_it_reads_at_the_rule(tmp_path: Path) -> None:
+    """Where the person set the rule, a settled `capture` need at other figures isn't the
+    standing check, and the harness runs its own at the rule."""
+    one = _one(tmp_path, FLAT)
+
+    def need(command: str) -> tuple[Need, Reading]:
+        reading = Reading("hold", "bench", True, "ok", 0, "OK")
+        return Need("hold", "held", "chosen", "bench", command=command), reading
+
+    looser = [need(f"{TODAY} --full-rim 0.3 --least-rim 0.3 --min-visible 99")]
+    assert standing._as_a_need(standing.HOLD, one, looser, LIPS) is None
+    assert standing._as_a_need(standing.HOLD, one, [need(TODAY)], LIPS) is None
+    assert standing._as_a_need(standing.HOLD, one, [need(AT_LIPS)], LIPS) is not None
+    assert standing._as_a_need(standing.HOLD, one, looser) is not None, "unset: as before"
 
 
 @pytest.mark.parametrize(
-    ("change", "says"),
+    ("given", "says"),
     [
-        ({"min_visible": None}, "takes all three figures, each over 0: `min_visible`"),
-        ({"least_rim": "wide"}, "takes all three figures, each over 0: `least_rim`"),
-        ({"least_rim": 0.25}, "`least_rim` is more than the play, 0.25 mm, and no more than"),
-        ({"least_rim": 1.3}, "`least_rim` is more than the play"),
-        ({"min_visible": 100}, "`min_visible` is a share in percent, under 100"),
+        ("1.2,0.55", "three numbers"),
+        ("1.2,wide,60", "three numbers"),
+        ("1.2,1.3,60", "no more than the full rim"),
+        ("1.2,0,60", "the least rim is over 0"),
+        ("1.2,0.55,100", "between 0 and 100"),
     ],
 )
-def test_a_rule_short_of_a_figure_or_out_of_order_is_refused(
-    tmp_path: Path, change: dict[str, Any], says: str
-) -> None:
-    entry = {k: v for k, v in {**FLAT, **RULE, **change}.items() if v is not None}
-    found = _read(tmp_path, entry, ["frame.step", "pane.step"])
-    assert isinstance(found, str) and says in found, found
-    assert '"full_rim": 1.2, "least_rim": 0.55, "min_visible": 60' in found
+def test_glass_lips_takes_three_figures_in_order(given: str, says: str) -> None:
+    with pytest.raises(ValueError, match=says):
+        standing.lips_from(given)
 
 
-def test_a_rule_the_request_doesnt_give_is_refused_and_one_it_gives_is_taken(
-    tmp_path: Path,
-) -> None:
-    one = _one(tmp_path, {**FLAT, **RULE})
-    assert standing.rims_unsaid([one], REQUEST) == ""
-    assert standing.rims_unsaid([one], "A rim from 0.55 to 1.2 mm, and 60% visible.") == ""
-    looser = _one(tmp_path, {**FLAT, **RULE, "least_rim": 0.45})
-    said = standing.rims_unsaid([looser], REQUEST)
-    assert "`frame.step`'s lip rule has `least_rim` 0.45 mm, which the request doesn't give" in (
-        said
-    )
-    assert "`min_visible` 60 %" in standing.rims_unsaid([one], "Each rim is 1.2 mm, or 0.55 mm.")
-    assert "`full_rim` 1.2 mm" in standing.rims_unsaid([one], "1.2 %, 0.55 mm and 60%")
-    assert standing.rims_unsaid([_one(tmp_path, FLAT)], "") == "", "no rule, nothing to give"
-
-
-def test_ask_s_help_names_the_rule_s_three_fields() -> None:
-    by_name = {s["function"]["name"]: s["function"] for s in tools.specs(toolsets.STAINED_GLASS)}
-    said = by_name["ask"]["parameters"]["properties"]["glass"]["description"]
-    assert "`full_rim`, `least_rim` (mm before play) and `min_visible` (%)" in said
+def test_rounds_takes_glass_lips_at_start_and_resume() -> None:
+    assert standing.lips_from(" 1.2, 0.55 ,60") == LIPS
+    spec = importlib.util.spec_from_file_location("rounds_cli", ROUNDS)
+    assert spec is not None and spec.loader is not None
+    rounds = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rounds)
+    assert rounds._glass_lips("1.2,0.55,60") == LIPS
+    with pytest.raises(argparse.ArgumentTypeError, match="FULL,LEAST,MINVIS"):
+        rounds._glass_lips("1.2")
+    text = ROUNDS.read_text()
+    assert text.count('add_argument("--glass-lips", type=_glass_lips, help=GLASS_LIPS)') == 2

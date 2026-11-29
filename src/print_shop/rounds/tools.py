@@ -272,14 +272,7 @@ def _either(names: tuple[str, ...]) -> str:
     return f"{', '.join(shown[:-1])} or {shown[-1]}"
 
 
-#: `ask`'s `glass` names the request's lip rule (mqucifer/print-shop#400); its refusal gives
-#: the whole form (`standing.RIM_SHAPE`).
-RIMS_SAID = (
-    " Rims sized by share add `full_rim`, `least_rim` (mm before play) and `min_visible` (%)."
-)
-
-
-def _glass(toolset: Toolset, rims: str = "") -> dict[str, Any]:
+def _glass(toolset: Toolset) -> dict[str, Any]:
     """`done`'s and `ask`'s `glass`, for a kind whose standing checks need it (`standing.py`)."""
     if not toolset.standing:
         return {}
@@ -287,11 +280,12 @@ def _glass(toolset: Toolset, rims: str = "") -> dict[str, Any]:
         "glass": {
             "type": "array",
             "description": "Each frame and its panes, for the harness's own "
-            f"{', '.join(f'`{c}`' for c in toolset.standing)} on every pane, whatever the needs "
-            'say: [{"frame": "frame.step", "panes": ["pane_1.step"], "with": [], "pocket_z": 2, '
-            '"clearance": 0.25, "pane_thickness": 1.6}]: a height in the pockets, the play round '
-            "a pane and its thickness, in mm, and `with` other parts of the frame. All of `part` "
-            f"at `done`; at `ask` optional, else the latest.{rims}",
+            f"{' and '.join(f'`{c}`' for c in toolset.standing)}, which run on every pane "
+            'whatever the needs say: [{"frame": "frame.step", "panes": ["pane_1.step"], "with": '
+            '[], "pocket_z": 2.0, "clearance": 0.25, "pane_thickness": 1.6}]: a height inside the '
+            "pockets, the play round a pane and its thickness, in mm, and `with` any other part "
+            "of the frame. At `done`, every file of `part` is in it. At `ask`, optional: the "
+            "latest one is used.",
             "items": {"type": "object"},
         }
     }
@@ -507,7 +501,7 @@ def specs(toolset: Toolset = toolsets.EVERY) -> list[dict[str, Any]]:
                     "items": {"type": "string"},
                 },
                 **LOOKS,
-                **_glass(toolset, RIMS_SAID),
+                **_glass(toolset),
                 "cuts": {
                     "type": "string",
                     "description": "Cut-throughs added to each variant's row, by spaces: `z=3` "
