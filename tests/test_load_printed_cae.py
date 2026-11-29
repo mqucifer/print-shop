@@ -204,7 +204,11 @@ def bar(answer: Answer, walls: int, density: int) -> None:
 
 def test_a_printed_bar_reads_stiffer_and_stronger_as_its_walls_and_infill_rise(cae: Any) -> None:
     """At 2 walls and 20%, and 4 walls and 60%, the beam bends as the sandwich formula says
-    within `AGREE`, less than all core and more than solid; the stiffer stronger."""
+    within `AGREE`, less than all core and more than solid; the stiffer stronger. Its two
+    meshes read its core alike: within 5% where it's resolved, as at 20%, its 4.07 mm cell's
+    aim 2.04 mm; within `SECOND_AGREE` where `load.HELD_FINEST` stops the aim short of half its
+    cell, as at 60%, its 1.36 mm cell's 0.68 mm, about one element to a cell, and the record
+    and the reply say so (the operator's ruling on mqucifer/print-shop#363)."""
     solid = cae("load", "load/one.json", *TIP)
     low = cae("load", "load/printed-2-20.json", *TIP)
     high = cae("load", "load/printed-4-60.json", *TIP)
@@ -214,9 +218,14 @@ def test_a_printed_bar_reads_stiffer_and_stronger_as_its_walls_and_infill_rise(c
     assert worst(high) < worst(low)
     # Each core read at its own cell's scale at the clamped root, the same on both meshes: the
     # 60% core's cell, 1.36 mm, finer than the mesh, its held face meshed at twice it.
-    for answer in (low, high):
+    for answer, stopped in ((low, False), (high, True)):
         core = answer.numbers["parts"]["beam"]["cores"][0]
-        assert core["coarse_stretch_pct"] == pytest.approx(core["stretch_pct"], rel=0.05), core
+        assert bool(core.get("floor_stopped")) == stopped, core
+        if stopped:
+            assert core["floor_stopped"]["floor_mm"] == load.HELD_FINEST, core
+            assert "unresolved: its cell" in answer.text, answer.text
+        agree = SECOND_AGREE if stopped else 0.05
+        assert core["coarse_stretch_pct"] == pytest.approx(core["stretch_pct"], rel=agree), core
     cell = high.numbers["printed"]["beam"][0]
     assert cell["held_mesh_mm"] == pytest.approx(2 * cell["cell_mm"], rel=1e-3)
     assert low.numbers["printed"]["beam"][0]["held_mesh_mm"] is None

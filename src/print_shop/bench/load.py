@@ -3015,6 +3015,9 @@ class _Model:
         for key, row in rows.items():
             read[key] = _list(places_at[row], 3)
         read["cell_mm"] = round(size, 3)
+        stopped = floor_stopped(size)
+        if stopped is not None:
+            read["floor_stopped"] = stopped
         # The cell's average beside it, said for the beam test bed, never judged.
         cell_in = (self._in_held_zone(averaged.at) if len(averaged.at)
                    else np.zeros(0, dtype=bool))  # fmt: skip
@@ -4268,6 +4271,20 @@ def coarser_refine(places: list[Refine]) -> list[Refine]:
     return [(at, REFINE_COARSER * near, half, why) for at, near, half, why in places]
 
 
+def floor_stopped(cell: float) -> dict[str, float] | None:
+    """Where `HELD_FINEST` stops a core's aim, `REFINE_SIZE_CELLS` of its `cell`, short: its
+    cell, its aim and the floor, in mm; None where the aim is above the floor. Such a core is
+    unresolved however fine its elements, its cell about one element across, so its two
+    meshes may read it apart: a 60% grid's 1.36 mm cell, meshed at 1 and 1.5 mm, read its
+    stretch 8.5% apart wherever its held zone ended (the operator's ruling on
+    mqucifer/print-shop#363). The floor is the Mac's, not the method's: refined to 0.75 mm, a
+    read held 3 GiB and didn't end in its hour; a host with more memory might take it finer."""
+    aim = REFINE_SIZE_CELLS * cell
+    if cell <= 0 or aim >= HELD_FINEST:
+        return None
+    return {"cell_mm": round(cell, 3), "aim_mm": round(aim, 3), "floor_mm": HELD_FINEST}
+
+
 def _fails_beyond_doubt(fine: dict[str, Any], coarse: dict[str, Any]) -> bool:
     """Whether a read fails beyond doubt already, so no finer mesh would turn it (`refined`):
     a core's worst reading, across its layers or its stretch, over its limit by more than
@@ -4300,7 +4317,10 @@ def _fails_beyond_doubt(fine: dict[str, Any], coarse: dict[str, Any]) -> bool:
                 cell = float(mine.get("cell_mm") or 0)
                 aim = REFINE_OVER * max(REFINE_SIZE_CELLS * cell, HELD_FINEST)
                 sizes = [one.get(f"{key}_cell_mesh_mm") for one in (mine, other)]
-                if cell > 0 and all(size is not None and size <= aim for size in sizes):
+                # A core the floor stops short of half its cell is never resolved, so never
+                # beyond doubt, however fine its elements (the operator's ruling).
+                if cell > 0 and floor_stopped(cell) is None and all(
+                        size is not None and size <= aim for size in sizes):
                     return True
     return False
 
@@ -5365,6 +5385,11 @@ def _core(
         f"{core['stretch_limit_pct']:.3g}%" + zone_said
         + ("; read at its elements' own points, as each blend recovers its core's strain, at the "
            "mesh's own scale (the Sponsor's decision on mqucifer/print-shop#363)"
+           + (f"; unresolved: its cell {core['floor_stopped']['cell_mm']:g} mm across wants "
+              f"elements of {core['floor_stopped']['aim_mm']:g} mm, and none is meshed finer "
+              f"than {core['floor_stopped']['floor_mm']:g} mm here, this machine's limit, so "
+              "its two meshes may read it apart and it's never taken beyond doubt"
+              if core.get("floor_stopped") else "")
            + (f"; said beside it for the beam test bed, never judged: averaged over its own "
               f"cell, {core['cell_mm']:.2f} mm each way, {core['cell_across_layers_pct']:.3f}% "
               f"across its layers and {core['cell_stretch_pct']:.3f}% its stretch"

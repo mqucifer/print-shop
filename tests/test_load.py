@@ -1682,9 +1682,10 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
         reading = share * 0.481
         assert load.refined(_read_with({"across_layers_pct": reading}),
                             _read_with({"across_layers_pct": reading}), 20.0)  # fmt: skip
-    # The same, its worst cells already in elements at its aim on both meshes: a finer mesh
-    # wouldn't move them, so it fails beyond doubt.
-    sized = {"across_layers_pct": 1.3 * 0.481, "across_cell_mesh_mm": near}
+    # The same, its worst cells already in elements at its aim on both meshes, an aim above
+    # the floor (a 4.07 mm cell): a finer mesh wouldn't move them, so it fails beyond doubt.
+    at_aim = max(load.REFINE_SIZE_CELLS * 4.07, load.HELD_FINEST)
+    sized = {"cell_mm": 4.07, "across_layers_pct": 1.3 * 0.481, "across_cell_mesh_mm": at_aim}
     assert load.refined(_read_with(sized), _read_with(sized), 20.0) == []
     # Over by 3.2 times on both meshes, in coarse elements: refined, not a FAIL, as a coarse
     # read over-reads a core by that much (the planted 4-60 beam's 1.285% read 0.399% refined;
@@ -1693,9 +1694,16 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     coarse_over = _read_with({"across_layers_pct": 3.2 * 0.481, "stretch_pct": 1.45,
                               "across_cell_mesh_mm": 20.0, "stretch_cell_mesh_mm": 20.0})
     assert load.refined(coarse_over, coarse_over, 20.0)
-    sure = _read_with({"across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
-                       "across_cell_mesh_mm": near, "stretch_cell_mesh_mm": near})
+    # Resolved, a cell whose aim is above the floor (4.07 mm, grid at 20%): beyond doubt.
+    wide = max(load.REFINE_SIZE_CELLS * 4.07, load.HELD_FINEST)
+    sure = _read_with({"cell_mm": 4.07, "across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
+                       "across_cell_mesh_mm": wide, "stretch_cell_mesh_mm": wide})
     assert load.refined(sure, sure, 20.0) == []
+    # The same at a 1.2 mm cell, its aim 0.6 mm under the 1 mm floor: unresolved however fine
+    # its elements, so never beyond doubt, and refined (the operator's ruling).
+    floored = _read_with({"across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
+                          "across_cell_mesh_mm": near, "stretch_cell_mesh_mm": near})
+    assert load.refined(floored, floored, 20.0)
     # And a skin's: no cell of its own to refine, so only past `REFINE_SURE`.
     skin = {"across_layers_pct": 1.6, "across_limit_pct": 1.0}
     failing = {"parts": {"leg": {**over["parts"]["leg"], **skin}}}
@@ -1906,3 +1914,16 @@ def test_a_refined_read_too_big_for_the_direct_solver_in_the_time_left_is_solved
     assert load.too_slow(100.0, 7_000, 71_736, left=3600 - 2180)
     assert not load.too_slow(100.0, 7_000, 8_000, left=3000)
     assert not load.too_slow(None, 7_000, 71_736, left=3000)
+
+
+def test_a_core_the_floor_stops_short_of_half_its_cell_is_unresolved() -> None:
+    """mqucifer/print-shop#363, the operator's ruling: where `HELD_FINEST` stops a core's aim,
+    half its cell, short, it's unresolved whatever its elements, and the record says so with
+    its cell, aim and floor: a 60% grid's 1.36 mm cell, aim 0.68 mm under the 1 mm floor; a 20%
+    grid's 4.07 mm cell, aim 2.04 mm, isn't."""
+    stopped = load.floor_stopped(1.357)
+    assert stopped is not None and stopped["floor_mm"] == load.HELD_FINEST
+    assert stopped["cell_mm"] == pytest.approx(1.357) and stopped["aim_mm"] == pytest.approx(
+        0.6785, abs=1e-3)
+    assert load.floor_stopped(4.071) is None
+    assert load.floor_stopped(0.0) is None
