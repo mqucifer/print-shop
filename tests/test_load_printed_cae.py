@@ -800,10 +800,13 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
     far from its held face, in elements of a 10 mm mesh many times its 1.36 mm cell, so its
     cells were read at the mesh's scale. Near its limit, it's meshed again round every such
     place at half its cell, no finer than 1 mm, its coarser mesh at 1.5 times that, and the
-    reply says so and what each read first; then its worst cells are in elements at that. A
-    sharp inside corner has no one figure in any mesh, so its two meshes read it either side
-    of its limit, and the reply says DISAGREE and to round it: the honest answer there
-    (mqucifer/print-shop#363's review, the operator's ruling)."""
+    reply says so and what each read first; then each of its worst cells is in elements at
+    that, or, where the worst once refined lies in coarser ones, it's unresolved and the reply
+    says so (the cold review's rule: on CI's mesh the slotted bar's worst stretch, read
+    refined, lay in elements of 1.566 mm, past 1.5). A sharp inside corner has no one figure
+    in any mesh, so its two meshes read it either side of its limit, and the reply says
+    DISAGREE and to round it: the honest answer there (mqucifer/print-shop#363's review, the
+    operator's ruling)."""
     answer = cae("load", "load/printed-slotted.json", "--weight", "4", "--at", "115,10,20",
                  "--mesh", "10")  # fmt: skip
     assert "meshed again, both meshes" in answer.text, answer.text
@@ -814,8 +817,15 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
     for place in places:
         assert place["mesh_mm"] == pytest.approx(near)
         assert place["first_cell_mesh_mm"] > load.REFINE_OVER * near
+    said = {one["reading"]: one for one in core.get("unresolved") or []}
     for key in ("across", "stretch"):
-        assert core[f"{key}_cell_mesh_mm"] <= load.REFINE_OVER * near, core
+        mesh = core[f"{key}_cell_mesh_mm"]
+        if mesh <= load.REFINE_OVER * near:
+            assert key not in said, core
+            continue
+        assert said[key]["mesh_mm"] == mesh and said[key]["aim_mm"] == pytest.approx(
+            load.REFINE_OVER * near), core
+        assert f"unresolved: its worst {key} read in elements of {mesh:g} mm" in answer.text
     assert answer.verdict == "DISAGREE" and "round it" in answer.text, answer.text
 
 
