@@ -3467,9 +3467,12 @@ def _arrays(result: Any) -> tuple[dict[int, int], np.ndarray, np.ndarray, np.nda
 #: CalculiX's iterative solver, for a mesh its direct one can't hold (mqucifer/print-shop#301).
 ITERATIVE = "*STATIC, SOLVER=ITERATIVE CHOLESKY"
 #: It's corrected at most this many times, until what's left unbalanced, summed over the nodes,
-#: is under this share of the load summed the same way.
+#: is under this share of the load summed the same way: 1e-6, the Sponsor's choice on
+#: mqucifer/print-shop#363, as the planted 2-20 beam and joined halves, solved iteratively,
+#: read every figure, their joint's too, the same at 1e-6 as at 1e-7 and as the direct solver
+#: does (`docs/bench.md`), each correction cutting what's left about a thousandfold.
 CORRECTIONS = 4
-RESIDUAL = 1e-7
+RESIDUAL = 1e-6
 
 
 def _cload(text: str, left: np.ndarray, row: dict[int, int]) -> str:

@@ -310,22 +310,46 @@ def test_a_read_whose_layer_rings_are_wrong_is_refused(cae: Any) -> None:
     assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
 
 
+#: How near the iterative solver, balanced to `load.RESIDUAL`, reads a planted part to the
+#: direct one: a part in a hundred thousand, as at 1e-6 the 2-20 beam and the joined halves
+#: read every figure the same as direct to all six it prints (the Sponsor's choice on
+#: mqucifer/print-shop#363, `docs/bench.md`).
+ITERATED_AGREE = 1e-5
+#: A joint's force and moment are saved to 4 places (`load._list`): one of their last.
+SAVED_PLACE = 1e-4
+
+
 @pytest.mark.printed_slow
-def test_the_iterative_solver_reads_a_printed_part_as_the_direct_one_does(cae: Any) -> None:
-    """The beam at 2 walls and 20%, its skin a layer of wedges on its faces, by CalculiX's
-    direct solver and by its iterative one from the start, balanced by `load`'s corrections
-    (`cae_cases/load_forced.py`, `iterative`): the same movement, verdict, skin and core, to
-    the balance's own tolerance, a part in a thousand."""
-    direct = cae("load", "load/printed-2-20.json", *TIP)
-    iterated = forced(cae, "iterative", "load", "load/printed-2-20.json", *TIP)
+@pytest.mark.parametrize("name", ["2-20", "two"])
+def test_the_iterative_solver_reads_a_printed_part_as_the_direct_one_does(
+    cae: Any, name: str,
+) -> None:
+    """The beam at 2 walls and 20%, and its two halves bolted, each skin a layer of wedges on
+    its faces, by CalculiX's direct solver and by its iterative one from the start, balanced by
+    `load`'s corrections to `load.RESIDUAL`, 1e-6 (`cae_cases/load_forced.py`, `iterative`):
+    the same movement, verdict, each part's skin and core and the joint's force, moment and
+    bolt's pull, to `ITERATED_AGREE`, so as each figure reads."""
+    direct = cae("load", f"load/printed-{name}.json", *TIP)
+    iterated = forced(cae, "iterative", "load", f"load/printed-{name}.json", *TIP)
     assert direct.verdict == iterated.verdict != "NO ANSWER", direct.text + iterated.text
     assert "iterative" not in direct.text and "iterative" in iterated.text
-    assert iterated.numbers["moves_mm"] == pytest.approx(direct.numbers["moves_mm"], rel=1e-3)
-    for key in ("across_layers_pct", "stretch_pct"):
-        assert iterated.numbers["parts"]["beam"][key] == pytest.approx(
-            direct.numbers["parts"]["beam"][key], rel=1e-3)
-        assert iterated.numbers["parts"]["beam"]["cores"][0][key] == pytest.approx(
-            direct.numbers["parts"]["beam"]["cores"][0][key], rel=1e-3)
+    assert f"more than the {load.RESIDUAL:g}" not in iterated.text
+    assert iterated.numbers["moves_mm"] == pytest.approx(direct.numbers["moves_mm"],
+                                                          rel=ITERATED_AGREE)  # fmt: skip
+    for part, theirs in direct.numbers["parts"].items():
+        mine = iterated.numbers["parts"][part]
+        for key in ("across_layers_pct", "stretch_pct"):
+            assert mine[key] == pytest.approx(theirs[key], rel=ITERATED_AGREE), (part, key)
+            for one, other in zip(mine.get("cores", []), theirs.get("cores", []), strict=True):
+                assert one[key] == pytest.approx(other[key], rel=ITERATED_AGREE), (part, key)
+    for joint, theirs in (direct.numbers.get("joints") or {}).items():
+        mine = iterated.numbers["joints"][joint]
+        # Each component as the record keeps it, to 4 places (`load._list`), so within one of
+        # its last: the halves' joint carries 9.80665 N, 1 kg's weight, on a rounding's edge.
+        for key in ("force_n", "moment_nmm"):
+            assert mine[key] == pytest.approx(theirs[key], rel=ITERATED_AGREE,
+                                              abs=SAVED_PLACE), (joint, key)  # fmt: skip
+        assert mine["bolt_pull_n"] == pytest.approx(theirs["bolt_pull_n"], rel=ITERATED_AGREE)
 
 
 def test_the_second_check_reads_the_wedges_meshed_again_with_the_solid(cae: Any) -> None:

@@ -4,8 +4,8 @@
 # the iterative solver's, the beam's formula at any mesh and the bar's walls and infill, which
 # ran past or within a twentieth of CI's 25 minutes once every coarse place that might reach
 # its limit was refined. Each alone on a runner's worker ran past CI's 25 minutes, or nearly.
-# Run nightly on main, and by hand on any branch (`workflow_dispatch`), in five parts of two,
-# two at once on a 16 GiB runner, each job 90 minutes at most and each test 85
+# Run nightly on main, and by hand on any branch (`workflow_dispatch`), in five parts of two
+# or three, two at once on a 16 GiB runner, each job 90 minutes at most and each test 85
 # (pytest-timeout), every test's time printed.
 # `scripts/check_shards.py` holds the parts to the whole; `ci.yml`'s cae-printed runs the rest
 # of `-m printed`, so each printed test runs in exactly one of the two.
