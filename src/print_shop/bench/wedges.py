@@ -258,6 +258,19 @@ GROUP_DEGREES = 30.0
 Key = tuple[int, int]
 
 
+#: How near opposite two groups' normals at a node may be, as 1 + their dot, and still be an
+#: edge (`inner_nodes`): nearer, they're two parts' faces back to back, as at a joint.
+BACK_TO_BACK = 1e-6
+#: How far behind this face's plane, as a share of its skin's depth, the other face's middle
+#: must lie for their edge to be convex (`inner_nodes`).
+BEHIND_SHARE = 1e-3
+
+
+def _unit(vector: np.ndarray) -> np.ndarray:
+    """`vector` of length one."""
+    return np.asarray(vector / max(float(np.linalg.norm(vector)), 1e-12))
+
+
 def _root(group: dict[int, int], t: int) -> int:
     """`t`'s group's root, its path halved on the way."""
     while group[t] != t:
@@ -312,8 +325,13 @@ def inner_nodes(points: np.ndarray, rows: np.ndarray, normals: np.ndarray, depth
             key = (n, min(of))
             # At a convex acute edge, straight in would leave the part through the other
             # face: its planes join this group's at no depth, so its inner node stops on them.
+            # Not two parts' faces back to back, as a joint's: their normals opposite, each
+            # half's skin its own, on its own side; and only an edge the other face clearly
+            # lies behind this one's plane at, not one its middle's on by rounding.
+            reach = float(depth[of].max())
             acute = [t for h, other in enumerate(groups) if h != g
-                     and way[g] @ way[h] < -1e-9 and way[g] @ (middle[h] - middle[g]) < 0
+                     and -1 + BACK_TO_BACK < _unit(way[g]) @ _unit(way[h]) < -1e-9
+                     and _unit(way[g]) @ (middle[h] - middle[g]) < -BEHIND_SHARE * reach
                      for t in other]
             planes_of = of + held + acute
             offset, *_ = np.linalg.lstsq(
