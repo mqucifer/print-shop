@@ -59,8 +59,20 @@ def browser() -> Iterator[tuple[Any, dict[str, Any]]]:
     write_index(_out(), _WALKED)
 
 
+#: The checkout: nothing the walk keeps is written inside it.
+CHECKOUT = Path(__file__).resolve().parents[2]
+
+
 def _out() -> Path:
-    out = Path(OUT).expanduser()
+    """`PRINT_SHOP_WALKTHROUGH`, as an absolute folder outside the checkout, made if need be."""
+    given = Path(OUT).expanduser()
+    if not given.is_absolute():
+        pytest.fail(f"PRINT_SHOP_WALKTHROUGH={OUT!r}: give an absolute folder, outside the "
+                    "checkout (for example ~/print-shop/proofs/walkthrough)")
+    out = given.resolve()
+    if out == CHECKOUT or CHECKOUT in out.parents:
+        pytest.fail(f"PRINT_SHOP_WALKTHROUGH={OUT!r} is inside the checkout: give a folder "
+                    "outside it")
     out.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -88,6 +100,11 @@ def _first_of_each(walk: Walk) -> None:
     sets = walk.page.locator("fieldset")
     for n in range(sets.count()):
         sets.nth(n).locator("input[type=radio]").first.check()
+
+
+def _done(walk: Walk) -> str:
+    """The questions page's main button, whichever words it has on this path: its words."""
+    return walk.press_one_of("Done", "Done, go on without waiting", "That's right")
 
 
 def _to_ready(walk: Walk, job: str) -> None:
@@ -125,9 +142,8 @@ def test_answering_the_first_two_while_the_model_reads(walk_of: Any) -> None:
         walk.goto(f"/job/{job}/questions")
         walk.step("Its questions, the model still reading")
         _first_of_each(walk)
-        walk.press("Done, go on without waiting")
-        walk.step("After Done, go on without waiting",
-                  "the first option of each, then Done, go on without waiting")
+        pressed = walk.press("Done, go on without waiting")
+        walk.step(f"After {pressed}", f"the first option of each, then {pressed}")
         walk.press("Back to the job")
         walk.step("The job's page, the model still reading", "Back to the job")
         walk.goto("/")
@@ -139,8 +155,8 @@ def test_answering_the_first_two_while_the_model_reads(walk_of: Any) -> None:
         walk.goto(f"/job/{job}/questions")
         walk.step("The model's question")
         _first_of_each(walk)
-        walk.press("Done")
-        walk.step("After Done", "the first option, then Done")
+        pressed = _done(walk)
+        walk.step(f"After {pressed}", f"the first option, then {pressed}")
         _to_ready(walk, job)
 
 
@@ -161,8 +177,8 @@ def test_skipping_the_models_questions(walk_of: Any) -> None:
         walk.goto(f"/job/{job}/questions")
         walk.step("Its questions again")
         _first_of_each(walk)
-        walk.press("Done")
-        walk.step("After Done", "the first option of each, then Done")
+        pressed = _done(walk)
+        walk.step(f"After {pressed}", f"the first option of each, then {pressed}")
         _to_ready(walk, job)
 
 
@@ -184,8 +200,8 @@ def test_the_model_fails(walk_of: Any) -> None:
         walk.goto(f"/job/{job}/questions")
         walk.step("Its questions, after the call failed")
         _first_of_each(walk)
-        walk.press("Done")
-        walk.step("After Done", "the first option of each, then Done")
+        pressed = _done(walk)
+        walk.step(f"After {pressed}", f"the first option of each, then {pressed}")
         _to_ready(walk, job)
 
 
@@ -209,17 +225,18 @@ def test_start_and_the_outcome(walk_of: Any) -> None:
                 break
             walk.goto(f"/job/{job}/questions")
             _first_of_each(walk)
-            walk.press("Done")
+            _done(walk)
             wait_until(lambda a=asked: walk.queue.asked(job) is not a,  # type: ignore[misc]
                        what="its answers to be taken")
         _to_ready(walk, job)
         walk.goto("/start")
         walk.step("Start")
-        bed = walk.page.get_by_label("bed is clear", exact=False)
-        if bed.count():
-            bed.first.check()
-        walk.press("Start")
-        walk.step("After Start", "I can see the bed is clear, then Start")
+        bed = walk.page.get_by_label("I can see the bed is clear", exact=True)
+        ticked = "I can see the bed is clear, then " if bed.count() == 1 else ""
+        if ticked:
+            bed.check()
+        pressed = walk.press("Start")
+        walk.step(f"After {pressed}", f"{ticked}{pressed}")
         if walk.made.ledger.get(job) is not None:
             walk.made.end_print(job)
         walk.goto("/runs")

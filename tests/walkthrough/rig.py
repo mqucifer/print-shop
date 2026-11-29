@@ -120,28 +120,37 @@ class Walk:
         self.made = QueueShop(tmp)
         self.phones = Phones(tmp / "phones.sqlite")
         self._stack = ExitStack()
-        self.daemon: Daemon = self._stack.enter_context(self.made.daemon())
-        self.queue: PrintQueue = self._stack.enter_context(PrintQueue(
-            daemon=self.daemon, workdir=self.made.work, ledger=self.made.ledger,
-            profiles_for=lambda material, into: job_profiles(
-                material, into, bed=BedType.TEXTURED_PEI, store_root=self.made.store),
-            preparing=Preparing(
-                slicer=self.made.slicer,
-                proposer=Proposer(ask=_model, ask_questions=model),
-                store=Store(self.made.store)),
-            at_once=2,
-        ))
-        self.shop = PhoneShop(self.made.ledger_path, queue=self.queue, daemon=self.daemon)
-        self.handler: type = handler_for(home=home(), phones=self.phones, starts=self.daemon,
-                                   confirms=Confirms(), shop=self.shop)
-        self.origin = home().origin
-        self._cookie = ""
-        self._said_at = 0
-        self.landed = "/"
-        self.context = browser.new_context(**device)
-        self.page = self.context.new_page()
-        self.page.route("**/*", self._serve)
-        self.page.set_default_timeout(WAIT_S * 1000)
+        self._stack.callback(self.made.ledger.close)
+        try:
+            self.daemon: Daemon = self._stack.enter_context(self.made.daemon())
+            self.queue: PrintQueue = self._stack.enter_context(PrintQueue(
+                daemon=self.daemon, workdir=self.made.work, ledger=self.made.ledger,
+                profiles_for=lambda material, into: job_profiles(
+                    material, into, bed=BedType.TEXTURED_PEI, store_root=self.made.store),
+                preparing=Preparing(
+                    slicer=self.made.slicer,
+                    proposer=Proposer(ask=_model, ask_questions=model),
+                    store=Store(self.made.store)),
+                at_once=2,
+            ))
+            # A held model call is let go of before the queue is put by.
+            self._stack.callback(model.release)
+            self.shop = PhoneShop(self.made.ledger_path, queue=self.queue, daemon=self.daemon)
+            self.handler: type = handler_for(home=home(), phones=self.phones,
+                                             starts=self.daemon, confirms=Confirms(),
+                                             shop=self.shop)
+            self.origin = home().origin
+            self._cookie = ""
+            self._said_at = 0
+            self.landed = "/"
+            self.context = browser.new_context(**device)
+            self._stack.callback(self.context.close)
+            self.page = self.context.new_page()
+            self.page.route("**/*", self._serve)
+            self.page.set_default_timeout(WAIT_S * 1000)
+        except BaseException:
+            self._stack.close()
+            raise
 
     # -- the browser's requests, served in this process -------------------------
 
@@ -161,7 +170,8 @@ class Walk:
         for _ in range(5):
             if reply.status not in (301, 302, 303, 307) or not reply.header("Location"):
                 break
-            path = urlsplit(reply.header("Location")).path or "/"
+            went = urlsplit(reply.header("Location"))
+            path = (went.path or "/") + (f"?{went.query}" if went.query else "")
             reply = self._send("GET", path, b"", {"User-Agent": headers.get("User-Agent", "")})
         if request.is_navigation_request():
             self.landed = path
@@ -196,20 +206,30 @@ class Walk:
     def goto(self, where: str) -> None:
         self.page.goto(f"{self.origin}{where}")
 
-    def press(self, words: str) -> None:
-        """The button or link a person would press, by the words on it."""
-        found = self.page.get_by_role("button", name=words, exact=False)
-        if found.count() == 0:
-            found = self.page.get_by_role("link", name=words, exact=False)
-        found.first.click()
-        self.page.wait_for_load_state()
+    def press(self, words: str) -> str:
+        """The one button, or else the one link, whose words are exactly these, pressed as a
+        person would. Returns its words, as the step records them. Fails where none or more
+        than one has them, so a step never records a button other than the one pressed."""
+        for role in ("button", "link"):
+            found = self.page.get_by_role(role, name=words, exact=True)
+            count = found.count()
+            if count > 1:
+                raise LookupError(f"{count} {role}s say {words!r}: say which")
+            if count == 1:
+                found.click()
+                self.page.wait_for_load_state()
+                return words
+        shown = self.page.get_by_role("button").all_inner_texts()
+        raise LookupError(f"no button or link says {words!r}; the buttons say {shown}")
 
-    def pick(self, words: str) -> None:
-        """A choice on the page, by the words of its label."""
-        self.page.get_by_label(words, exact=False).first.check()
-
-    def type_in(self, label: str, words: str) -> None:
-        self.page.get_by_label(label, exact=False).first.fill(words)
+    def press_one_of(self, *choices: str) -> str:
+        """The one of these the page shows, pressed: for a button whose words differ by path.
+        Returns the words of the one pressed."""
+        there = [w for w in choices
+                 if self.page.get_by_role("button", name=w, exact=True).count()]
+        if len(there) != 1:
+            raise LookupError(f"expected one of {choices}, the page shows {there}")
+        return self.press(there[0])
 
     def step(self, title: str, pressed: str = "") -> None:
         """This page, kept as the path's next step."""
@@ -245,12 +265,7 @@ class Walk:
                    what=f"the model to be reading {job_id[:8]}")
 
     def close(self) -> None:
-        self.model.release()
-        try:
-            self.context.close()
-        finally:
-            self._stack.close()
-            self.made.ledger.close()
+        self._stack.close()
 
 
 def _slug(words: str) -> str:
