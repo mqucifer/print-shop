@@ -3037,6 +3037,23 @@ class _Model:
         points = classify.Averaged(strains, places_at, np.ones(len(strains)),
                                    np.arange(len(strains)))  # fmt: skip
         read["near_limit"] = self._near_limit(points, whose_point, way, read, size)
+        # Its worst readings within a cell of a held face's edge, where a rigid hold is
+        # singular: unresolved, said, never beyond doubt (the operator's ruling, (B)).
+        edged = []
+        for key in ("across", "stretch"):
+            off = self._held_edge_mm(np.asarray(read[f"{key}_at"], dtype=float))
+            if off is not None and off <= self.held_corner_mm():
+                edged.append({"reading": key, "off_mm": round(off, 3),
+                              "cell_mm": round(self.held_corner_mm(), 3)})
+        if edged:
+            read["held_edge"] = edged
+        # Its worst readings still in elements coarser than their aim, once read, refined or
+        # not: unresolved, said (the cold review of mqucifer/print-shop#363).
+        aim = REFINE_OVER * max(REFINE_SIZE_CELLS * size, HELD_FINEST)
+        still = [{"reading": key, "mesh_mm": read[f"{key}_cell_mesh_mm"], "aim_mm": round(aim, 3)}
+                 for key in ("across", "stretch") if read[f"{key}_cell_mesh_mm"] > aim]
+        if still:
+            read["unresolved"] = still
         read["at_elements_across_layers_pct"] = read["across_layers_pct"]
         read["at_elements_stretch_pct"] = read["stretch_pct"]
         return read
@@ -3163,6 +3180,18 @@ class _Model:
         `HELD_ZONE` where none (the Sponsor's decision on mqucifer/print-shop#363, (a))."""
         return float(self.finest_cell() or HELD_ZONE)
 
+    def _held_edge_mm(self, place: np.ndarray) -> float | None:
+        """How far `place` is from the nearest of the held faces' edges, where a held face
+        meets another, in mm; None where nothing's held."""
+        held = [*self.fixed, *sum(self.standing.values(), [])]
+        if not held:
+            return None
+        if getattr(self, "_edge_lines", None) is None:
+            self._edge_lines = [np.array([[q.x, q.y, q.z] for q in edge.discretize(
+                Distance=0.25)]) for face in held for edge in face.Edges]  # fmt: skip
+        return min((_polyline_distance(place[None], line)[0] for line in self._edge_lines),
+                   default=None)
+
     def _in_held_zone(self, places: np.ndarray) -> np.ndarray:
         """Which of `places` lie within a held face's zone: within `held_zone_mm` of it, each
         held face's box grown by that; or within `held_corner_mm` of one of its corners, where
@@ -3177,8 +3206,7 @@ class _Model:
             low = np.array([box.XMin, box.YMin, box.ZMin]) - zone
             high = np.array([box.XMax, box.YMax, box.ZMax]) + zone
             found |= np.all((places >= low) & (places <= high), axis=1)
-            for vertex in face.Vertexes:
-                point = np.array([vertex.X, vertex.Y, vertex.Z])
+            for point in _corners_of(face):
                 found |= np.linalg.norm(places - point, axis=1) <= corner
         return found
 
@@ -3628,10 +3656,9 @@ HELD_DEPTH = 2.0
 HELD_ZONE = 3.0
 #: The most a held face's zone, not judged, reaches from it, in mm (`_Model.held_zone_mm`).
 HELD_CORNER_MM = 2.0
-#: Where a printed core's verdict is in doubt, either mesh within `REFINE_DOUBT` under its
-#: limit or over it, not failing beyond doubt (`REFINE_SURE`), each place its cells read within
-#: `REFINE_MARGIN` of its limit in elements more than `REFINE_OVER` times what it'd be meshed
-#: at is meshed again finer round it (`refined`, mqucifer/print-shop#363): at
+#: Each place a printed core reads at its limit over `REFINE_COARSE_FACTOR` or more in
+#: elements more than `REFINE_OVER` times what it'd be meshed at, not failing beyond doubt
+#: (`_fails_beyond_doubt`), is meshed again finer round it (`refined`, mqucifer/print-shop#363): at
 #: `REFINE_SIZE_CELLS` of its cell, no finer than `HELD_FINEST`, out `REFINE_CELLS` cells or
 #: `HELD_ZONE` each way, whichever is more, `REFINE_MOST` places at the most, the highest
 #: first. Half its cell, as at a corner where three faces meet inside it, a slotted bar's, two
@@ -3650,9 +3677,13 @@ REFINE_COARSER = 1.5
 #: doubt (`_fails_beyond_doubt`), until it has a scale of its own (mqucifer/print-shop#378); a
 #: core's never does in coarse elements, as they over-read it by up to 3.2 times.
 REFINE_SURE = 1.5
-REFINE_MARGIN = 0.25
 REFINE_OVER = 1.5
 REFINE_SIZE_CELLS = 0.5
+#: The most a core's reading in coarse elements was measured under its refined one, as a
+#: factor: the planted 2-20 beam's 0.052% read 0.162% refined, 3.1 times, the 4-60's over by
+#: 3.2 (`refined`): a place listed in coarse elements at more than its limit over this is in
+#: doubt, and refined, however fine its worst's elements (mqucifer/print-shop#363's review).
+REFINE_COARSE_FACTOR = 3.2
 REFINE_CELLS = 4.0
 REFINE_MOST = 24
 #: How many of those the reply names, with what each read first; the rest are in its numbers.
@@ -4122,12 +4153,12 @@ Refine = tuple[list[float], float, float, dict[str, Any]]
 
 def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[Refine]:
     """Where a read's printed cores are meshed finer and read again (mqucifer/print-shop#363):
-    where a core's verdict is in doubt, either mesh's worst reading, across its layers or its
-    stretch, within `REFINE_DOUBT` under its limit or over it, the read not failing beyond
-    doubt (`_fails_beyond_doubt`), every place either
-    mesh's cell reads within `REFINE_MARGIN` of its limit in elements more than `REFINE_OVER`
-    times what it would be meshed at, so read at the mesh's scale and not its cell's
-    (`_Model._near_limit`): all of them, so the worst isn't only moved to the next, one to a
+    every place either mesh lists in a core's elements more than `REFINE_OVER` times what it
+    would be meshed at (`_Model._near_limit`), its reading at least its limit over
+    `REFINE_COARSE_FACTOR`, so a coarse read's under-reading could take it there, however fine
+    the elements the core's worst lies in; and where that worst is itself in such elements,
+    unresolved, in doubt whatever its share, its highest places: all of them, so the worst isn't
+    only moved to the next, one to a
     box `REFINE_CELLS` cells or `HELD_ZONE` across, the highest first, `REFINE_MOST` at the
     most. Each is meshed at `REFINE_SIZE_CELLS` of its cell, no finer than `HELD_FINEST`, out
     that box each way; none where that's no finer than the mesh. A verdict not in doubt, or a
@@ -4155,18 +4186,15 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
                 readings = [float(r) for r in (core.get(value), other.get(value)) if r]
                 if not most or not readings:
                     continue
-                share = max(r / float(most) for r in readings)
                 sizes = [one.get(f"{key}_cell_mesh_mm") for one in (core, other)]
                 unresolved = any(size is not None and size > aim for size in sizes)
-                # Either side of its limit, within `REFINE_DOUBT` under it, or over it but
-                # not beyond doubt (`_fails_beyond_doubt`, already ruled out): its places
-                # within `REFINE_MARGIN`. Or its worst read in elements coarser than its aim,
-                # in doubt by the same rule whatever its share (the Sponsor's decision on
-                # mqucifer/print-shop#363): its highest places.
-                if share >= 1 - REFINE_DOUBT:
-                    least = min(least if least is not None else 1.0, 1 - REFINE_MARGIN)
-                elif unresolved:
-                    least = 0.0
+                # Its worst read in elements coarser than its aim: in doubt whatever its
+                # share (the Sponsor's decision on mqucifer/print-shop#363), its highest
+                # places refined. Else every place it lists in coarse elements whose reading
+                # a coarse read's under-reading could take to its limit, `REFINE_COARSE_FACTOR`
+                # as measured, however fine the elements its worst lies in (the cold review).
+                least = 0.0 if unresolved else min(
+                    least if least is not None else 1.0, 1 / REFINE_COARSE_FACTOR)
             if least is None:
                 continue
             for one in [*(core.get("near_limit") or []), *(other.get("near_limit") or [])]:
@@ -4271,6 +4299,51 @@ def coarser_refine(places: list[Refine]) -> list[Refine]:
     return [(at, REFINE_COARSER * near, half, why) for at, near, half, why in places]
 
 
+def _polyline_distance(places: np.ndarray, line: np.ndarray) -> np.ndarray:
+    """Each of `places`' distance from the polyline `line`, by its segments, in mm."""
+    if len(line) == 1:
+        return np.asarray(np.linalg.norm(places - line[0], axis=1))
+    least = np.full(len(places), np.inf)
+    for a, b in zip(line[:-1], line[1:], strict=True):
+        way = b - a
+        length = float(way @ way)
+        t = np.clip((places - a) @ way / length, 0, 1) if length > 0 else np.zeros(len(places))
+        least = np.minimum(least, np.linalg.norm(places - (a + t[:, None] * way), axis=1))
+    return least
+
+
+#: How straight two of a held face's edges may run on through a vertex and it not be a corner,
+#: as the angle between them, in degrees (`_corners_of`): a circle's seam, or a straight side
+#: split, runs on at 180°.
+CORNER_DEGREES = 150.0
+
+
+def _corners_of(face: Any) -> list[np.ndarray]:
+    """A held face's corners, where it meets two other faces: each of its vertices where two of
+    its edges meet at under `CORNER_DEGREES`, not one a smooth outline runs on through, as a
+    cylinder's seam (the cold review of mqucifer/print-shop#363: a sphere round every vertex
+    took in more than the ruling's three-face corners)."""
+    found = []
+    for vertex in face.Vertexes:
+        point = np.array([vertex.X, vertex.Y, vertex.Z])
+        ways = []
+        for edge in face.Edges:
+            ends = [np.array([v.X, v.Y, v.Z]) for v in edge.Vertexes]
+            if not any(np.linalg.norm(end - point) < 1e-6 for end in ends):
+                continue
+            line = np.array([[q.x, q.y, q.z] for q in edge.discretize(Number=16)])
+            near = line[1] if np.linalg.norm(line[0] - point) < np.linalg.norm(
+                line[-1] - point) else line[-2]
+            way = near - point
+            if np.linalg.norm(way) > 1e-9:
+                ways.append(way / np.linalg.norm(way))
+        if len(ways) >= 2 and any(
+                math.degrees(math.acos(np.clip(a @ b, -1, 1))) < CORNER_DEGREES
+                for i, a in enumerate(ways) for b in ways[i + 1:]):
+            found.append(point)
+    return found
+
+
 def floor_stopped(cell: float) -> dict[str, float] | None:
     """Where `HELD_FINEST` stops a core's aim, `REFINE_SIZE_CELLS` of its `cell`, short: its
     cell, its aim and the floor, in mm; None where the aim is above the floor. Such a core is
@@ -4317,9 +4390,11 @@ def _fails_beyond_doubt(fine: dict[str, Any], coarse: dict[str, Any]) -> bool:
                 cell = float(mine.get("cell_mm") or 0)
                 aim = REFINE_OVER * max(REFINE_SIZE_CELLS * cell, HELD_FINEST)
                 sizes = [one.get(f"{key}_cell_mesh_mm") for one in (mine, other)]
-                # A core the floor stops short of half its cell is never resolved, so never
-                # beyond doubt, however fine its elements (the operator's ruling).
-                if cell > 0 and floor_stopped(cell) is None and all(
+                # A core the floor stops short of half its cell, or whose reading lies within a
+                # cell of a held face's edge, is never resolved, so never beyond doubt, however
+                # fine its elements (the operator's rulings).
+                edged = {one["reading"] for one in mine.get("held_edge") or ()}
+                if cell > 0 and floor_stopped(cell) is None and key not in edged and all(
                         size is not None and size <= aim for size in sizes):
                     return True
     return False
@@ -4344,10 +4419,10 @@ def refined_said(places: list[Refine] | None) -> str:
     counted = (f"{len(places)} place(s)" if many <= len(places)
                else f"the {len(places)} highest of {many} places")
     return (f"; meshed again, both meshes, at {', '.join(f'{n:g}' for n in sizes)} mm within "
-            f"{reach:g} mm of {counted}: a printed core's verdict was in doubt, a mesh within "
-            f"{100 * REFINE_DOUBT:g}% under its limit or over it, and its cells "
-            f"read within {100 * REFINE_MARGIN:g}% of it there in elements more than "
-            f"{REFINE_OVER:g} times that, so at the mesh's scale and not their own ({first})")
+            f"{reach:g} mm of {counted}: each read in a printed core's elements more than "
+            f"{REFINE_OVER:g} times that, at its limit over {REFINE_COARSE_FACTOR:g} or more, "
+            "so a coarse read's under-reading could take it there, or its worst in such "
+            f"elements, unresolved ({first})")
 
 
 def coarser(model: _Model, of: tuple[list[Any], int] | None) -> None:
@@ -5383,13 +5458,21 @@ def _core(
         f"{core['stretch_from_layers_deg']:.0f}° out of its layers' plane and "
         f"{core['stretch_from_lines_deg']:.0f}° off its lines, against "
         f"{core['stretch_limit_pct']:.3g}%" + zone_said
-        + ("; read at its elements' own points, as each blend recovers its core's strain, at the "
-           "mesh's own scale (the Sponsor's decision on mqucifer/print-shop#363)"
+        + ("; read at its elements' own points, as each blend recovers its core's strain, each "
+           f"averaged over the core within its cell, {core['cell_mm']:.2f} mm, in the layers' "
+           "plane at its own height (the Sponsor's decision on mqucifer/print-shop#363)"
            + (f"; unresolved: its cell {core['floor_stopped']['cell_mm']:g} mm across wants "
               f"elements of {core['floor_stopped']['aim_mm']:g} mm, and none is meshed finer "
               f"than {core['floor_stopped']['floor_mm']:g} mm here, this machine's limit, so "
               "its two meshes may read it apart and it's never taken beyond doubt"
               if core.get("floor_stopped") else "")
+           + "".join(f"; unresolved: its worst {one['reading']} lies {one['off_mm']:g} mm from a "
+                     f"held face's edge, within its {one['cell_mm']:g} mm cell, where the "
+                     "rigid hold is singular, so its two meshes may read it apart and it's "
+                     "never taken beyond doubt" for one in core.get("held_edge") or ())
+           + "".join(f"; unresolved: its worst {one['reading']} read in elements of "
+                     f"{one['mesh_mm']:g} mm, past its aim of {one['aim_mm']:g} mm, so at the "
+                     "mesh's scale, not its own" for one in core.get("unresolved") or ())
            + (f"; said beside it for the beam test bed, never judged: averaged over its own "
               f"cell, {core['cell_mm']:.2f} mm each way, {core['cell_across_layers_pct']:.3f}% "
               f"across its layers and {core['cell_stretch_pct']:.3f}% its stretch"

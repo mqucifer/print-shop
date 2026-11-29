@@ -1284,6 +1284,34 @@ def edged() -> None:
         assembly(out / f"printed-{name}.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
 
 
+#: The bar printed on its side (mqucifer/print-shop#363, the beam test bed): the beam with its
+#: layers stacked along its own y, with and without a hole 4 mm across along y at x 110, and
+#: each turned so its layers stack along z (y to z, z to -y), its twin.
+SIDE_HOLE_AT, SIDE_HOLE_R = 110.0, 2.0
+
+
+def sideways() -> None:
+    """The bars printed on their side, layers along y, and their twins turned so they're along
+    z, each held on its face at x 0."""
+    out = Path("load")
+    bar = box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T))
+    hole = Part.makeCylinder(SIDE_HOLE_R, BEAM_W + 2, App.Vector(SIDE_HOLE_AT, -1, BEAM_T / 2),
+                             App.Vector(0, 1, 0))
+    turn = App.Matrix(1, 0, 0, 0, 0, 0, -1, BEAM_T, 0, 1, 0, 0, 0, 0, 0, 1)
+    for name, shape in (("side", bar), ("side-hole", bar.cut(hole))):
+        turned = shape.copy()
+        turned.transformShape(turn)
+        for file, solid, extra in ((name, shape, {"layers": "y", "up": "+y"}),
+                                   (f"{name}-turned", turned, {"layers": "z"})):
+            save(solid, out / f"{file}.step")
+            settings = {**PRINT, "walls": 2, "infill": 20}
+            if "up" in extra:
+                settings["up"] = extra["up"]
+            row = {"name": "bar", "file": f"{file}.step", "layers": extra["layers"],
+                   "print": settings}
+            assembly(out / f"printed-{file}.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
+
+
 #: The webbed bosses (mqucifer/print-shop#363): two round bosses 12 across and 20 tall, their
 #: axes 40 apart, joined by a web between them, 1.75 thick, its core 0.12 mm across between its
 #: 2 walls, under what Orca's opening leaves infill in, and 2.0 thick, 0.37 mm, over it.
@@ -1391,6 +1419,7 @@ def main() -> None:
     bowed()
     slotted()
     edged()
+    sideways()
     webbed()
     tile()
     throughs()

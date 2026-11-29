@@ -205,10 +205,11 @@ def bar(answer: Answer, walls: int, density: int) -> None:
 def test_a_printed_bar_reads_stiffer_and_stronger_as_its_walls_and_infill_rise(cae: Any) -> None:
     """At 2 walls and 20%, and 4 walls and 60%, the beam bends as the sandwich formula says
     within `AGREE`, less than all core and more than solid; the stiffer stronger. Its two
-    meshes read its core alike: within 5% where it's resolved, as at 20%, its 4.07 mm cell's
-    aim 2.04 mm; within `SECOND_AGREE` where `load.HELD_FINEST` stops the aim short of half its
-    cell, as at 60%, its 1.36 mm cell's 0.68 mm, about one element to a cell, and the record
-    and the reply say so (the operator's ruling on mqucifer/print-shop#363)."""
+    meshes read its core alike: within 5% where it's resolved; within `SECOND_AGREE` where
+    `load.HELD_FINEST` stops the aim short of half its cell, as at 60%, its 1.36 mm cell's
+    0.68 mm, about one element to a cell, or where its worst lies within a cell of a held
+    face's edge, and the record and the reply say so (the operator's rulings on
+    mqucifer/print-shop#363)."""
     solid = cae("load", "load/one.json", *TIP)
     low = cae("load", "load/printed-2-20.json", *TIP)
     high = cae("load", "load/printed-4-60.json", *TIP)
@@ -224,7 +225,14 @@ def test_a_printed_bar_reads_stiffer_and_stronger_as_its_walls_and_infill_rise(c
         if stopped:
             assert core["floor_stopped"]["floor_mm"] == load.HELD_FINEST, core
             assert "unresolved: its cell" in answer.text, answer.text
-        agree = SECOND_AGREE if stopped else 0.05
+        # Within a cell of a held face's edge, where the rigid hold is singular, a reading is
+        # unresolved too, said, its meshes to `SECOND_AGREE` (the operator's ruling, (B)): the
+        # 2-20's worst lay 2.2 mm from its clamp's bottom edge, its meshes 0.8% apart on one
+        # platform's mesh and 8.2% on another's.
+        edged = any(one["reading"] == "stretch" for one in core.get("held_edge") or ())
+        if edged:
+            assert "from a held face's edge" in answer.text, answer.text
+        agree = SECOND_AGREE if stopped or edged else 0.05
         said = {k: core.get(k) for k in ("cell_mm", "stretch_pct", "coarse_stretch_pct",
                                          "stretch_at", "stretch_cell_mesh_mm",
                                          "across_layers_pct", "coarse_across_layers_pct",
@@ -406,6 +414,7 @@ def test_the_reply_says_what_it_assumed_and_that_no_print_has_checked_it(cae: An
     assert "on the coarser mesh" in answer.text and "core in the part" in answer.text
 
 
+@pytest.mark.printed_slow
 def test_a_box_round_the_root_stiffens_it_and_its_own_walls_more(cae: Any) -> None:
     """60% in the first 30 mm, where the beam is bent most, reads stiffer than 20% throughout;
     with 4 walls of its own besides, an island walled at its face where it cuts the beam,
@@ -450,6 +459,7 @@ def test_a_band_of_layers_is_read_in_the_part_s_own_axes_and_a_box_wins_over_it(
         (120 - side - 30) * (20 - 2 * side) * (5 - 0.6), rel=0.01)
 
 
+@pytest.mark.printed_slow
 def test_a_printed_part_s_joint_carries_what_statics_says(cae: Any) -> None:
     """The beam as two halves bolted at its middle, each printed: the joint's force and moment,
     read from the nodes' own balance with each element's own stiffness, skin, core or blend,
@@ -522,6 +532,7 @@ def test_a_step_or_notch_across_a_bent_bar_reads_no_stiffer_than_its_sections(
             mesh, read.numbers["moves_mm"], formula)
 
 
+@pytest.mark.printed_slow
 def test_lines_along_the_bar_hold_it_stiffer_than_lines_across_it(cae: Any) -> None:
     """Rectilinear lays its lines at its angle and square to it, turned each layer: at 0° half
     run along the beam, and at 45° none do."""
@@ -693,6 +704,7 @@ def test_a_web_too_thin_for_infill_reads_solid_and_its_bosses_skin_and_core(cae:
     assert read["web-wide"]["core_mm3"] > 2 * boss + 0.9 * strip
 
 
+@pytest.mark.printed_slow
 def test_a_tile_of_planes_and_cylinders_reads_as_printed(cae: Any) -> None:
     """mqucifer/print-shop#363: a tile of counterbored holes and a boss in a pocket, every face
     upright to its layers or flat in their plane, where the cut's ways each failed: read
@@ -707,6 +719,7 @@ def test_a_tile_of_planes_and_cylinders_reads_as_printed(cae: Any) -> None:
     assert printed.numbers["moves_mm"] > solid.numbers["moves_mm"]
 
 
+@pytest.mark.printed_slow
 def test_a_chamfered_tile_s_sloped_faces_read_as_printed(cae: Any) -> None:
     """The tile with its top's outer edges chamfered 1 mm at 45°, its skin's depth there its
     walls' or its shells' along their own way, whichever is deeper (`wedges.depths`): none of
@@ -723,6 +736,7 @@ def test_a_chamfered_tile_s_sloped_faces_read_as_printed(cae: Any) -> None:
     assert sloped.numbers["moves_mm"] > plain.numbers["moves_mm"]
 
 
+@pytest.mark.printed_slow
 def test_parts_beside_a_printed_one_keep_elements_of_their_own(cae: Any) -> None:
     """The printed tile with a solid pin bonded in each hole: each pin keeps elements of its own
     and is read, as a real tile's neighbours weren't when its faces were meshed at its
@@ -777,6 +791,7 @@ def test_each_layer_read_from_the_mesh_orca_slices_is_the_b_rep_s_within_its_cho
     assert truth < 18267 and cell["core_mm3"] == pytest.approx(truth, rel=0.01), (cell, truth)
 
 
+@pytest.mark.printed_slow
 def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(cae: Any) -> None:
     """mqucifer/print-shop#363: the slotted bar's core is worst at the slot's inside corners,
     far from its held face, in elements of a 10 mm mesh many times its 1.36 mm cell, so its
@@ -820,3 +835,29 @@ def test_occt_s_inward_offset_is_the_planted_outlines_skin(cae: Any) -> None:
         inner = flat.buffer(-1.0, join_style="mitre", mitre_limit=50)
         skin = flat.area * 10.0 - inner.area * 8.0
         assert found[name]["skin_mm3"] == pytest.approx(skin, rel=1e-6), (name, found[name])
+
+
+@pytest.mark.parametrize("name", ["side", "side-hole"])
+def test_a_bar_printed_on_its_side_reads_as_it_does_turned(cae: Any, name: str) -> None:
+    """The beam test bed, on mqucifer/print-shop#363: a bar whose layers stack along its own y,
+    as printed on its side, with and without a hole along y, reads as its twin turned so its
+    layers stack along z: its rings held to OCCT's (OCCT read in planes across z, the part
+    turned, as its booleans of holed faces across y gave nothing and the read was refused), its
+    verdict and its movement the same, to a part in a thousand. Its core the same to 1%
+    without the hole; with it, gmsh's two meshes differ a little and the core's worst, at its
+    clamp's edge in coarse elements, is unresolved and said so, the two to `SECOND_AGREE`."""
+    side = forced(cae, "unrefined", "load", f"load/printed-{name}.json", "--weight", "1",
+                  "--at", "100,10,10")  # fmt: skip
+    turned = forced(cae, "unrefined", "load", f"load/printed-{name}-turned.json", "--weight", "1",
+                    "--at", "100,0,10", "--toward", "+y")  # fmt: skip
+    for answer in (side, turned):
+        assert answer.verdict == "OK", answer.text
+        cell = answer.numbers["printed"]["bar"][0]
+        assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
+    assert side.numbers["moves_mm"] == pytest.approx(turned.numbers["moves_mm"], rel=1e-3)
+    one, two = (a.numbers["parts"]["bar"]["cores"][0] for a in (side, turned))
+    if name == "side":
+        assert one["stretch_pct"] == pytest.approx(two["stretch_pct"], rel=0.01), (one, two)
+    else:
+        assert one.get("unresolved") and two.get("unresolved")
+        assert one["stretch_pct"] == pytest.approx(two["stretch_pct"], rel=SECOND_AGREE)

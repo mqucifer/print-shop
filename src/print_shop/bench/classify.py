@@ -347,41 +347,71 @@ class Layered:
         its B-rep (`as_printed.layer_core`), at `samples` layers spread over its height, each
         its own rings, not a layer standing for it (mqucifer/print-shop#363's review): the
         band check's "Orca's" side is the same rings the elements are clipped by, so a wrong
-        reading of them it can't see; this, from another library on another shape, can. For
-        a part with no regions, as OCCT's reading takes one cell's settings and no islands;
-        else not checked so, and said."""
+        reading of them it can't see; this, from another library on another shape, can. Each
+        of its cells' settings, a region's as the part's, each over the whole layer as `sparse`
+        reads it, an island region's ring of walls taken off OCCT's too (`_less_islands`), so a
+        part with regions is checked, not passed unchecked (the cold review)."""
         import shapely
 
         samples = samples or RINGS_SAMPLES
-        if self.regions:
-            return RingsCheck(0, 0.0, 0.0, "it has regions of its own settings")
-        cell = self.cells[0]
-        walls, top, bottom = self._key(cell)
         opening = as_printed.open_radius(self.line, self.height)
         margin = as_printed.MARGIN * as_printed.wall_thickness(1, self.line, self.height)
+        cells = list({self._key(cell): cell for cell in self.cells}.values())
+        # OCCT read in planes across z: its 2D booleans of holed faces across another axis gave
+        # nothing or a hole's area less (the beam test bed, on mqucifer/print-shop#363: a part
+        # whose layers run along y, a hole through its shells, refused). So the part is turned
+        # so its layers run along z, its layer's two axes along x and y in order, a rotation.
+        part, solids, sign = self._turned_to_z()
         farthest = area = apart = bound = 0.0
         read = 0
         for k in sorted({int(k) for k in np.linspace(0, self.count - 1, samples)}):
             at = self.low + (k + 0.5) * self.height
-            ours = _shape_of(self.sparse(k, cell) or [])
-            got = as_printed.layer_core(self.part, self.layers, at, walls, top, bottom, self.up,
-                                        opening, margin)  # fmt: skip
-            theirs = shapely.Polygon() if got is None or got[0] is None else _brep_shape(got[0])
-            if ours.is_empty and theirs.is_empty:
-                read += 1
-                continue
-            if ours.is_empty or theirs.is_empty:
-                return RingsCheck(read + 1, float("inf"), 100.0, None, float("inf"),
-                                  float("inf"))
-            farthest = max(farthest, float(shapely.hausdorff_distance(ours.boundary,
-                                                                      theirs.boundary)))
-            area = max(area, abs(ours.area - theirs.area) / max(theirs.area, 1e-12) * 100)
-            length = max(ours.length, theirs.length, 1e-9)
-            apart = max(apart, float(ours.symmetric_difference(theirs).area) / length)
-            bound = max(bound, abs(ours.area - theirs.area) / (float(theirs.length)
-                                                               * RINGS_FARTHEST_MM))
+            for cell in cells:
+                walls, top, bottom = self._key(cell)
+                ours = _shape_of(self.sparse(k, cell) or [])
+                got = as_printed.layer_core(part, 2, sign * at, walls, top, bottom,
+                                            sign * self.up, opening, margin)  # fmt: skip
+                faces = [] if got is None or got[0] is None else list(got[0].Faces)
+                if faces and self.regions:
+                    faces = self._less_islands(faces, sign * at, solids, 2)
+                theirs = shapely.Polygon()
+                for face in faces:
+                    theirs = theirs.symmetric_difference(_brep_shape(face, 2))
+                if ours.is_empty and theirs.is_empty:
+                    continue
+                if ours.is_empty or theirs.is_empty:
+                    return RingsCheck(read + 1, float("inf"), 100.0, None, float("inf"),
+                                      float("inf"))
+                farthest = max(farthest, float(shapely.hausdorff_distance(ours.boundary,
+                                                                          theirs.boundary)))
+                area = max(area, abs(ours.area - theirs.area) / max(theirs.area, 1e-12) * 100)
+                length = max(ours.length, theirs.length, 1e-9)
+                apart = max(apart, float(ours.symmetric_difference(theirs).area) / length)
+                bound = max(bound, abs(ours.area - theirs.area) / (float(theirs.length)
+                                                                   * RINGS_FARTHEST_MM))
             read += 1
         return RingsCheck(read, farthest, area, None, apart, bound)
+
+    def _turned_to_z(self) -> tuple[Any, list[Any], float]:
+        """The part and its regions' solids turned so its layers run along z, for OCCT's reads
+        (`against_brep`): its layer's two axes, in order, along x and y, and its layers along z
+        or against it, whichever makes it a rotation; and which, +1 or -1. As they are along z."""
+        import FreeCAD as App
+
+        solids = [solid for _, solid in self.regions]
+        if self.layers == 2:
+            return self.part, solids, 1.0
+        first, second = (a for a in range(3) if a != self.layers)
+        axes = np.eye(3)
+        sign = float(np.linalg.det(np.array([axes[first], axes[second], axes[self.layers]])))
+        rows = [axes[first], axes[second], sign * axes[self.layers]]
+        turn = App.Matrix(*rows[0], 0, *rows[1], 0, *rows[2], 0, 0, 0, 0, 1)
+        moved = []
+        for shape in [self.part, *solids]:
+            copy = shape.copy()
+            copy.transformShape(turn)
+            moved.append(copy)
+        return moved[0], moved[1:], sign
 
     def islands(self) -> tuple[tuple[slices.Mesh, float], ...]:
         """Each island region's mesh, a region with walls of its own but a band of layers, and
@@ -397,21 +427,25 @@ class Layered:
         rings themselves (`slices.profile`)."""
         return slices.profile(self.mesh(), at)
 
-    def _less_islands(self, faces: list[Any], at: float) -> list[Any]:
+    def _less_islands(self, faces: list[Any], at: float, solids: list[Any] | None = None,
+                      layers: int | None = None) -> list[Any]:
         """A layer's sparse area less an island's ring of walls each side of its region's faces
-        where they cut the part, for each region with walls of its own but a height range's."""
+        where they cut the part, for each region with walls of its own but a height range's:
+        its regions' `solids` and `layers` axis, where they're turned (`against_brep`)."""
         import Part
 
+        layers = self.layers if layers is None else layers
+        solids = [solid for _, solid in self.regions] if solids is None else solids
         left = Part.makeCompound(faces)
-        for region, solid in self.regions:
+        for (region, _), solid in zip(self.regions, solids, strict=True):
             if region.settings.walls is None or isinstance(region.shape, Layers):
                 continue
-            section = as_printed._section(solid, self.layers, at)
+            section = as_printed._section(solid, layers, at)
             if section is None:
                 continue
             for face in section.Faces:
-                out = as_printed._offset_2d(face, self.ring, self.layers)
-                inner = as_printed._offset_2d(face, -self.ring, self.layers)
+                out = as_printed._offset_2d(face, self.ring, layers)
+                inner = as_printed._offset_2d(face, -self.ring, layers)
                 band = Part.makeCompound(out)
                 if inner:
                     band = band.cut(Part.makeCompound(inner))
@@ -1123,64 +1157,55 @@ def _covered(layered: Layered, prisms: np.ndarray, live_w: np.ndarray, w_low: np
 
 def _overlaps(prisms: np.ndarray, pw_a: np.ndarray, pw_b: np.ndarray, w_low: np.ndarray,
               w_high: np.ndarray, bottom: float, top: float, axis: int,
-              own: np.ndarray) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray,
-                                            np.ndarray, float]]:
-    """What the wedges that overlap in one layer, `bottom` to `top`, share, taken off `own`:
-    half each pair's common section for each, a third of each three's added back, so what's
-    in two counts once and what's in three once (`exact`). Each common section at the middle
-    of the span both or all three are in, exactly as each one's own is read. Gives those
-    common sections, each set's first wedges, their heights and spans, and how each counts in
-    an element's cover: a pair's off, a three's back on."""
+              own: np.ndarray) -> None:
+    """What the wedges that overlap in one layer, `bottom` to `top`, share, taken off `own`,
+    exactly whatever their count: their sections at the layer's middle cut into the pieces
+    their outlines make (Shapely's polygonize), each piece's area split evenly among the
+    wedges over it, so each wedge owns the integral of one over how many cover it (`exact`).
+    Pairs and triples alone summed the shares past one where four or more wedges met, 2.0 for
+    four identical prisms, and a coarse cylinder's rim read stiffer than printed
+    (mqucifer/print-shop#363's cold review)."""
+    import shapely
+
     from . import areas
 
-    found: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = []
     if not len(pw_a):
-        return found
+        return
     under = np.maximum.reduce([w_low[pw_a], w_low[pw_b], np.full(len(pw_a), bottom)])
     over = np.minimum.reduce([w_high[pw_a], w_high[pw_b], np.full(len(pw_a), top)])
     live = np.flatnonzero(over > under)
     if not len(live):
-        return found
+        return
     a, b = pw_a[live], pw_b[live]
-    under, over = under[live], over[live]
-    at = (under + over) / 2
+    at = (under[live] + over[live]) / 2
     sa, ca = areas.sections(prisms[a], areas.PRISM_EDGES, axis, at)
     sb, cb = areas.sections(prisms[b], areas.PRISM_EDGES, axis, at)
     both, cboth = areas.clip(sa, ca, sb, cb)
-    shared = areas.area(both, cboth) * (over - under)
-    hit = shared > 1e-12
-    np.add.at(own, a[hit], -shared[hit] / 2)
-    np.add.at(own, b[hit], -shared[hit] / 2)
-    found.append((both[hit], cboth[hit], a[hit], at[hit], (over - under)[hit], -1.0))
-    if hit.sum() < 3:
-        return found
-    # Three that overlap, each pair of them: a third of what all three share back to each.
-    pairs = {(int(i), int(j)) for i, j in zip(a[hit], b[hit], strict=True)}
-    by: dict[int, set[int]] = {}
-    for i, j in pairs:
-        by.setdefault(i, set()).add(j)
-    triples = [(i, j, m) for i, js in by.items() for j in js for m in js
-               if j < m and (j, m) in pairs]
-    if not triples:
-        return found
-    t = np.array(triples, dtype=int)
-    t_under = np.maximum.reduce([w_low[t[:, 0]], w_low[t[:, 1]], w_low[t[:, 2]],
-                                 np.full(len(t), bottom)])
-    t_over = np.minimum.reduce([w_high[t[:, 0]], w_high[t[:, 1]], w_high[t[:, 2]],
-                                np.full(len(t), top)])
-    t_at = (t_under + t_over) / 2
-    s0, c0 = areas.sections(prisms[t[:, 0]], areas.PRISM_EDGES, axis, t_at)
-    s1, c1 = areas.sections(prisms[t[:, 1]], areas.PRISM_EDGES, axis, t_at)
-    s2, c2 = areas.sections(prisms[t[:, 2]], areas.PRISM_EDGES, axis, t_at)
-    p01, c01 = areas.clip(s0, c0, s1, c1)
-    all3, c3 = areas.clip(p01, c01, s2, c2)
-    span = np.maximum(t_over - t_under, 0.0)
-    third = areas.area(all3, c3) * span / 3
-    for column in range(3):
-        np.add.at(own, t[:, column], third)
-    keep = third > 1e-12
-    found.append((all3[keep], c3[keep], t[keep, 0], t_at[keep], span[keep], 1.0))
-    return found
+    hit = areas.area(both, cboth) > 1e-12
+    if not hit.any():
+        return
+    involved = np.unique(np.concatenate([a[hit], b[hit]]))
+    middle = (bottom + top) / 2
+    span = np.minimum(w_high[involved], top) - np.maximum(w_low[involved], bottom)
+    sections, count = areas.sections(prisms[involved], areas.PRISM_EDGES, axis, middle)
+    shapes = [shapely.Polygon(q[:c]) if c >= 3 else shapely.Polygon()
+              for q, c in zip(sections, count, strict=True)]
+    whole = np.array([g.area for g in shapes])
+    pieces = shapely.get_parts(shapely.polygonize(shapely.get_parts(shapely.union_all(
+        [g.boundary for g in shapes if not g.is_empty]))))
+    tree = shapely.STRtree(shapes)
+    owned = np.zeros(len(involved))
+    for piece in pieces:
+        if piece.area <= 1e-12:
+            continue
+        # Over it: each wedge holding most of it, by area, as a thin piece's one point can lie
+        # on a wedge's own side by rounding and be read in none.
+        over_it = [int(n) for n in tree.query(piece)
+                   if shapes[int(n)].intersection(piece).area > piece.area / 2]
+        for n in over_it:
+            owned[n] += piece.area / len(over_it)
+    # Each involved wedge's own, in place of the whole of its section `exact` counted.
+    np.add.at(own, involved, (owned - whole) * np.maximum(span, 0.0))
 
 
 def exact_checked(layered: Layered, found: Exact, share: np.ndarray, band: float = BAND,
@@ -1340,16 +1365,21 @@ def _shape_of(rings: list[np.ndarray]) -> Any:
     return found
 
 
-def _brep_shape(face: Any) -> Any:
-    """An OCCT face's wires as one Shapely geometry, by the even-odd rule, finely discretised."""
+def _brep_shape(face: Any, layers: int = 2) -> Any:
+    """An OCCT face's wires as one Shapely geometry, by the even-odd rule, finely discretised,
+    in the two axes across its `layers`, in order, as a layer's rings are (`Layered.sparse`):
+    read in x and y alone, a part whose layers run along y read as nothing, and the rings
+    check refused it (mqucifer/print-shop#363's beam test bed)."""
     import shapely
 
+    first, second = (a for a in range(3) if a != layers)
     found: Any = shapely.Polygon()
     for f in face.Faces:
         for wire in f.Wires:
             points = wire.discretize(Deflection=1e-4)
             found = found.symmetric_difference(
-                shapely.Polygon([(p.x, p.y) for p in points]).buffer(0))
+                shapely.Polygon([((p.x, p.y, p.z)[first], (p.x, p.y, p.z)[second])
+                                 for p in points]).buffer(0))
     return found
 
 

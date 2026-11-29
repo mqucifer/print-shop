@@ -1644,12 +1644,14 @@ def _read_with(core: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -> None:
-    """mqucifer/print-shop#363: where a printed core's verdict is in doubt, either mesh's worst
-    reading within `REFINE_DOUBT` under its limit or over it, not failing beyond doubt, every place
-    either reads near its limit in coarse elements (`_Model._near_limit`) is meshed again
-    finer, at `REFINE_SIZE_CELLS` of its cell, no finer than `HELD_FINEST`, out `REFINE_CELLS`
-    cells or `HELD_ZONE`, whichever is more, each with what it read first, one to a box. A
-    verdict not in doubt, or a mesh no coarser than that, is read as it was."""
+    """mqucifer/print-shop#363 and its cold review: every place either mesh lists in a core's
+    coarse elements (`_Model._near_limit`) at its limit over `REFINE_COARSE_FACTOR` or more, as
+    a coarse read's under-reading could take it there, however fine the elements its worst lies
+    in, is meshed again finer, at `REFINE_SIZE_CELLS` of its cell, no finer than
+    `HELD_FINEST`, out `REFINE_CELLS` cells or `HELD_ZONE`, whichever is more, each with what
+    it read first, one to a box; and where its worst lies in coarse elements, its highest
+    places whatever their share. A read failing beyond doubt, or whose coarse places can't
+    reach its limit, or a mesh no coarser than that, is read as it was."""
     near = max(load.REFINE_SIZE_CELLS * 1.2, load.HELD_FINEST)
     reach = max(load.REFINE_CELLS * 1.2, load.HELD_ZONE)
     # Either side of its limit, as a real leg's core across its layers read: both places.
@@ -1670,9 +1672,20 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     # Both under it, one within `REFINE_DOUBT`: in doubt.
     close = _read_with({"stretch_pct": 1.45})
     assert len(load.refined(close, _read_with({"stretch_pct": 1.2}), 20.0)) == 2
-    # Both well under it, though within the margin, the meshes apart: not in doubt.
-    assert load.refined(_read_with({"stretch_pct": 1.23}), _read_with({"stretch_pct": 0.94}),
-                        20.0) == []  # fmt: skip
+    # Both well under it, and its coarse places too far under for a coarse read's
+    # under-reading to take them there (0.21 and 0.26 of their limits, under 1/3.2): not in
+    # doubt.
+    far = {"near_limit": [{"at": [0.0, 0.0, 0.0], "reading": "across", "pct": 0.1,
+                           "mesh_mm": 20.0},
+                          {"at": [5.0, 5.0, 5.0], "reading": "stretch", "pct": 0.4,
+                           "mesh_mm": 20.0}]}  # fmt: skip
+    assert load.refined(_read_with({"stretch_pct": 1.23, **far}),
+                        _read_with({"stretch_pct": 0.94, **far}), 20.0) == []  # fmt: skip
+    # The same places at a third of their limits: refined, a coarse read 3.2 times under.
+    third = {"near_limit": [{"at": [0.0, 0.0, 0.0], "reading": "across", "pct": 0.16,
+                             "mesh_mm": 20.0}]}  # fmt: skip
+    assert len(load.refined(_read_with({"stretch_pct": 0.5, **third}),
+                            _read_with({"stretch_pct": 0.5, **third}), 20.0)) == 1
     # Both over it, its elements' size not known: in doubt, refined.
     high = _read_with({"across_layers_pct": 1.5})
     assert load.refined(high, high, 20.0)
@@ -1699,6 +1712,12 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     sure = _read_with({"cell_mm": 4.07, "across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
                        "across_cell_mesh_mm": wide, "stretch_cell_mesh_mm": wide})
     assert load.refined(sure, sure, 20.0) == []
+    # The same, its worst across its layers within a cell of a held face's edge: unresolved,
+    # never beyond doubt, refined (the operator's ruling, (B)).
+    edged = _read_with({"cell_mm": 4.07, "across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
+                        "across_cell_mesh_mm": wide, "stretch_cell_mesh_mm": wide,
+                        "held_edge": [{"reading": "across", "off_mm": 2.2, "cell_mm": 4.07}]})
+    assert load.refined(edged, edged, 20.0)
     # The same at a 1.2 mm cell, its aim 0.6 mm under the 1 mm floor: unresolved however fine
     # its elements, so never beyond doubt, and refined (the operator's ruling).
     floored = _read_with({"across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
@@ -1718,8 +1737,12 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -
     coarse = {"stretch_pct": 0.7 * 1.51, "stretch_cell_mesh_mm": 20.0,
               "across_cell_mesh_mm": 20.0}
     assert load.refined(_read_with(coarse), _read_with(coarse), 20.0)
+    # Its worst resolved, but places listed in coarse elements that could reach its limit:
+    # refined, as the worst's own elements don't speak for them (the cold review).
     resolved = {**coarse, "stretch_cell_mesh_mm": near, "across_cell_mesh_mm": near}
-    assert load.refined(_read_with(resolved), _read_with(resolved), 20.0) == []
+    assert load.refined(_read_with(resolved), _read_with(resolved), 20.0)
+    assert load.refined(_read_with({**resolved, **far}), _read_with({**resolved, **far}),
+                        20.0) == []  # fmt: skip
     low = {**coarse, "stretch_pct": 0.3 * 1.51}
     assert load.refined(_read_with(low), _read_with(low), 20.0)
     # The coarser mesh refined at `REFINE_COARSER` times the finer's size, so the second check
@@ -1927,3 +1950,35 @@ def test_a_core_the_floor_stops_short_of_half_its_cell_is_unresolved() -> None:
         0.6785, abs=1e-3)
     assert load.floor_stopped(4.071) is None
     assert load.floor_stopped(0.0) is None
+
+
+class _Point:
+    def __init__(self, x: float, y: float, z: float) -> None:
+        self.X, self.Y, self.Z = x, y, z
+        self.x, self.y, self.z = x, y, z
+
+
+class _Edge:
+    def __init__(self, a: tuple[float, float, float], b: tuple[float, float, float]) -> None:
+        self.a, self.b = np.array(a), np.array(b)
+        self.Vertexes = [_Point(*a), _Point(*b)]
+
+    def discretize(self, Number: int = 2, Distance: float | None = None) -> list[_Point]:  # noqa: N803
+        return [_Point(*(self.a + (self.b - self.a) * t)) for t in np.linspace(0, 1, Number)]
+
+
+class _Face:
+    def __init__(self, outline: list[tuple[float, float, float]]) -> None:
+        self.Edges = [_Edge(a, b) for a, b in zip(outline, [*outline[1:], outline[0]],
+                                                  strict=True)]
+        self.Vertexes = [_Point(*p) for p in outline]
+
+
+def test_a_held_face_s_corners_are_where_two_of_its_edges_meet_at_an_angle() -> None:
+    """mqucifer/print-shop#363's cold review: a held face's zone reaches a cell from its corners,
+    where it meets two other faces, not from every vertex: a square face's bottom side split at
+    its middle by a vertex, as a mesher or a seam splits a side, has its four corners, not five."""
+    square = _Face([(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0),
+                    (0.0, 10.0, 0.0)])
+    corners = sorted(tuple(np.round(p, 6).tolist()) for p in load._corners_of(square))
+    assert corners == [(0.0, 0.0, 0.0), (0.0, 10.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]

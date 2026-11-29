@@ -34,6 +34,8 @@ dev = [
     "pytest-xdist>=3.6",
     "cryptography>=43",
     "shapely==2.2.0",
+    # Each test's own limit, for CI's printed parts and the nightly run (mqucifer/print-shop#363).
+    "pytest-timeout==2.3.1",
 ]
 # The walkthrough's browser (tests/walkthrough, mqucifer/print-shop#387): never in CI or the install.
 walkthrough = [
@@ -62,6 +64,7 @@ markers = [
     "bands: an assembly test of a glass frame's band under --parts or a lift, run by CI in a job of its own beside assembly (mqucifer/print-shop#375)",
     "proof: a cae proof too long for CI's job, run by hand on the Mac with -m proof (mqucifer/print-shop#325)",
     "printed: a cae test reading a part as printed, minutes a read, in CI's cae-printed job (mqucifer/print-shop#363)",
+    "printed_slow: a printed test that can't end in CI's 30-minute job, run nightly with 90 (mqucifer/print-shop#363)",
     "walkthrough: walks the phone pages in a real browser, kept under PRINT_SHOP_WALKTHROUGH; skipped without it (mqucifer/print-shop#387)",
     "remote: runs bench jobs on a real remote host over SSH; runs only with PRINT_SHOP_TEST_REMOTE=SSH-TARGET (mqucifer/print-shop#373)",
 ]

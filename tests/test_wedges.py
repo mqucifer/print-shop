@@ -574,3 +574,18 @@ def test_no_wedge_turns_over_at_a_concave_edge_on_a_fine_mesh() -> None:
                   for node, key in zip(row, key_row, strict=True) if node == n
                   and abs(normals[rows.tolist().index(row)][2]) < 0.5}
         assert len(groups) == 1, (n, groups)
+
+
+@pytest.mark.parametrize("many", [2, 3, 4, 5, 6])
+def test_wedges_over_one_place_share_it_whatever_their_count(many: int) -> None:
+    """mqucifer/print-shop#363's cold review: where four or more wedges cover a place, pairs and
+    triples alone summed their shares past one, 2.0 for four identical prisms, 5.0 for five, so
+    a coarse cylinder's rim read stiffer than printed. Each wedge's own share is its part of the
+    places it covers, each split evenly among the wedges over it, exactly by its layers: `many`
+    identical prisms each own one `many`th, their shares summing to one."""
+    one = _slab(4.0, 6.0, [(2.0, 2.0, 8.0, 8.0)])
+    prisms = np.concatenate([one] * many)
+    corners = _grid(2)
+    found = classify.exact(Cubed(), corners, prisms)  # type: ignore[arg-type]
+    assert found.wedge_share.sum() == pytest.approx(2.0, rel=1e-6)
+    assert found.wedge_share == pytest.approx(np.full(len(prisms), 1.0 / many), rel=1e-6)
