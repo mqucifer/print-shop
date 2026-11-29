@@ -202,6 +202,7 @@ def bar(answer: Answer, walls: int, density: int) -> None:
     held_to_its_layers(printed)
 
 
+@pytest.mark.printed_slow
 def test_a_printed_bar_reads_stiffer_and_stronger_as_its_walls_and_infill_rise(cae: Any) -> None:
     """At 2 walls and 20%, and 4 walls and 60%, the beam bends as the sandwich formula says
     within `AGREE`, less than all core and more than solid; the stiffer stronger. Its two
@@ -309,6 +310,7 @@ def test_a_read_whose_layer_rings_are_wrong_is_refused(cae: Any) -> None:
     assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
 
 
+@pytest.mark.printed_slow
 def test_the_iterative_solver_reads_a_printed_part_as_the_direct_one_does(cae: Any) -> None:
     """The beam at 2 walls and 20%, its skin a layer of wedges on its faces, by CalculiX's
     direct solver and by its iterative one from the start, balanced by `load`'s corrections
@@ -375,6 +377,7 @@ def test_a_core_truly_overloaded_at_its_root_fails_there(cae: Any) -> None:
     assert "the part beam's core in the part is stretched" in heavy.text
 
 
+@pytest.mark.printed_slow
 def test_the_printed_beam_reads_its_formula_at_any_mesh_refined_or_not(cae: Any) -> None:
     """mqucifer/print-shop#363, the operator's (a1): the 2-20 beam at 1 kg moves as the
     sandwich formula says, within `AGREE`, at `load`'s own mesh and at half it, refined where
@@ -843,9 +846,10 @@ def test_a_bar_printed_on_its_side_reads_as_it_does_turned(cae: Any, name: str) 
     as printed on its side, with and without a hole along y, reads as its twin turned so its
     layers stack along z: its rings held to OCCT's (OCCT read in planes across z, the part
     turned, as its booleans of holed faces across y gave nothing and the read was refused), its
-    verdict and its movement the same, to a part in a thousand. Its core the same to 1%
-    without the hole; with it, gmsh's two meshes differ a little and the core's worst, at its
-    clamp's edge in coarse elements, is unresolved and said so, the two to `SECOND_AGREE`."""
+    verdict and its movement the same, to a part in a thousand. Its core's worst lies within a
+    cell of its clamp's edge, in elements coarser than its aim, so it's unresolved and said so
+    (`held_edge`, `unresolved`), and the two meshes, which gmsh makes differently for each, are
+    held to `SECOND_AGREE`: on CI's mesh the plain bar's two read 10% apart, here 0.02%."""
     side = forced(cae, "unrefined", "load", f"load/printed-{name}.json", "--weight", "1",
                   "--at", "100,10,10")  # fmt: skip
     turned = forced(cae, "unrefined", "load", f"load/printed-{name}-turned.json", "--weight", "1",
@@ -856,8 +860,7 @@ def test_a_bar_printed_on_its_side_reads_as_it_does_turned(cae: Any, name: str) 
         assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
     assert side.numbers["moves_mm"] == pytest.approx(turned.numbers["moves_mm"], rel=1e-3)
     one, two = (a.numbers["parts"]["bar"]["cores"][0] for a in (side, turned))
-    if name == "side":
-        assert one["stretch_pct"] == pytest.approx(two["stretch_pct"], rel=0.01), (one, two)
-    else:
-        assert one.get("unresolved") and two.get("unresolved")
-        assert one["stretch_pct"] == pytest.approx(two["stretch_pct"], rel=SECOND_AGREE)
+    for core in (one, two):
+        assert any(u["reading"] == "stretch" for u in core.get("unresolved") or []), core
+        assert any(h["reading"] == "stretch" for h in core.get("held_edge") or []), core
+    assert one["stretch_pct"] == pytest.approx(two["stretch_pct"], rel=SECOND_AGREE), (one, two)

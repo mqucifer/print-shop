@@ -1,8 +1,11 @@
 # The printed reads too long for a pull request's 30-minute job (mqucifer/print-shop#363, the
 # Sponsor's choice): the `printed_slow` tests, each a read as printed refined where in doubt,
-# of a tile, a boxed root, joined halves, lines along and across a bar and a slotted bar. Each
-# alone on a runner's worker passed CI's 25 minutes. Run nightly on main, and by hand on any
-# branch (`workflow_dispatch`), in four parts of about two, two at once on a 16 GiB runner,
+# of a tile, a boxed root, joined halves, lines along and across a bar and a slotted bar; and
+# the iterative solver's, the beam's formula at any mesh and the bar's walls and infill, which
+# ran past or within a twentieth of CI's 25 minutes once every coarse place that might reach
+# its limit was refined. Each alone on a runner's worker ran past CI's 25 minutes, or nearly.
+# Run nightly on main, and by hand on any branch (`workflow_dispatch`), in five parts of
+# two, two at once on a 16 GiB runner,
 # each job 90 minutes at most and each test 85 (pytest-timeout), every test's time printed.
 # `scripts/check_shards.py` holds the parts to the whole; `ci.yml`'s cae-printed runs the rest
 # of `-m printed`, so each printed test runs in exactly one of the two.
@@ -79,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -95,5 +98,5 @@ jobs:
           name: cae-image
       - run: zstd -d --stdout cae-image.tar.zst | docker load && rm cae-image.tar.zst
       - run: uv run python scripts/bench.py check
-      - run: uv run python scripts/check_shards.py 4 -m "cae and printed_slow and not proof"
-      - run: uv run pytest -q -m "cae and printed_slow and not proof" --shard ${{ matrix.shard }}/4 -n 2 --timeout 5100 -rps --durations=0
+      - run: uv run python scripts/check_shards.py 5 -m "cae and printed_slow and not proof"
+      - run: uv run pytest -q -m "cae and printed_slow and not proof" --shard ${{ matrix.shard }}/5 -n 2 --timeout 5100 -rps --durations=0
