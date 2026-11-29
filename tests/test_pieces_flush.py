@@ -145,8 +145,9 @@ def test_a_flush_panel_is_level_with_its_lead_and_each_face_clear_by_the_play(
 
 def test_the_existing_checks_read_a_flush_build(bench: Any, flush: Answer) -> None:
     """`pause` pauses at the body's top, as the reply says; `capture` holds each pane by its
-    body; `thin` passes every file; and `light` counts each raised face as the glass that
-    shows, by both its methods, not the ring of play round it."""
+    body; `thin` passes every file; and `light` names each pane stepped and reads it as the same
+    pane built flat, its opening the glass that shows, by both its methods
+    (mqucifer/print-shop#396): its body lies under the ring of play round its raised face."""
     frame, panes = flush.numbers["glass"]["frame"], flush.numbers["glass"]["panes"]
     pause = bench("pause", frame, "--pocket-z", 1.3, "--pane-thickness", 1)
     said = "pause after layer 10, at z=2, before layer 11, at z=2.2:"
@@ -162,7 +163,6 @@ def test_the_existing_checks_read_a_flush_build(bench: Any, flush: Answer) -> No
     assert light.verdict == "OK", light.text
     assert light.numbers["stepped"] == panes
     for row in light.numbers["panes"]:
-        # The face is the opening less the play all round: under what the opening shows.
         assert row["open_pct"] == pytest.approx(row["open_pct_rays"], abs=row["band_pct"])
     blue = next(r for r in light.numbers["panes"] if r["file"].endswith("blue.step"))
     flat = bench("pieces", "build", "flush.json", *BUILD, "--build-out", "flat-light")
@@ -171,8 +171,108 @@ def test_the_existing_checks_read_a_flush_build(bench: Any, flush: Answer) -> No
     assert "stepped" not in plain.numbers
     opening = plain.numbers["panes"][0]
     assert blue["footprint_mm2"] == pytest.approx(opening["footprint_mm2"], abs=0.01)
-    # The ring round the face, 0.25 mm wide round an opening about 100 mm round, isn't counted.
-    assert 15.0 < opening["open_mm2"] - blue["open_mm2"] < 35.0
+    # The ring round the face, 0.25 mm wide round an opening about 100 mm round, is counted:
+    # the body shows through it, as the flat pane does through the same opening.
+    assert blue["open_mm2"] == pytest.approx(opening["open_mm2"], abs=0.01)
+
+
+#: Each frame's section just inside its top face and its bottom face, read in the bench's image:
+#: its openings there, and the area the two frames' openings differ by at each face.
+FACES = """
+import json, sys
+sys.path.insert(0, "/opt/bench")
+import numpy as np
+import shapely
+from bench.shapes import load, slice_at
+read = []
+for name in sys.argv[1:3]:
+    part = load(name)
+    low, high = (float(v) for v in np.asarray(part.fine().bounds)[:, 2])
+    faces = {}
+    for face, z in (("top", high - 0.01), ("bottom", low + 0.01)):
+        cut = slice_at(part.manifold(), z)
+        holes = [shapely.Polygon(r) for g in getattr(cut, "geoms", [cut]) for r in g.interiors]
+        faces[face] = (len(holes), shapely.union_all(holes), float(high - low))
+    read.append(faces)
+flat, flush = read
+print("FACES " + json.dumps({
+    face: {"openings": [flat[face][0], flush[face][0]], "mm2": float(flat[face][1].area),
+           "differ_mm2": float(flat[face][1].symmetric_difference(flush[face][1]).area),
+           "thickness": [flat[face][2], flush[face][2]]}
+    for face in ("top", "bottom")
+}))
+"""
+
+
+def test_a_flush_build_has_the_flat_builds_leads_and_light(bench: Any) -> None:
+    """A flush pane is the flat pane with a raised face filling its opening to the bed, so with
+    the same map, `--lip`, `--play` and `--min-visible`, a build with `--flush` and one without
+    have the same leads and let the same light through (mqucifer/print-shop#396). At 85% the
+    triangle's lip is narrowed under the full 1.2 mm, so the visible share sizes it. Each lip
+    is the same, each frame's openings sliced at its top face and its bottom face are the same,
+    `light` reads every pane and the narrowest band the same, and `capture --min-visible` asks
+    the same rim of every pane. The raised faces are still read, each its play from the lead."""
+    given = ["--thickness", 3, "--pane", 1, "--play", 0.25, "--lip", "1.2,0.6", "--min-visible", 85]
+    flat = bench("pieces", "build", "flush.json", *given, "--build-out", "share-flat")
+    flush = bench(
+        "pieces", "build", "flush.json", *given, "--flush", "--build-out", "share-flush"
+    )
+    assert flat.verdict == "OK", flat.text
+    assert flush.verdict == "OK", flush.text
+    lips = flat.numbers["lips"]
+    assert flush.numbers["lips"] == lips
+    assert any(one["lip_mm"] < 1.2 for one in lips), lips
+    (bench.work / "faces.py").write_text(FACES)
+    sliced = host.run(["faces.py", "share-flat/frame.step", "share-flush/frame.step"], bench.work,
+                      python=True)  # fmt: skip
+    assert sliced.returncode == 0, sliced.stdout + sliced.stderr
+    faces = json.loads(sliced.stdout.split("FACES ", 1)[1])
+    for face, read in faces.items():
+        assert read["thickness"] == [3.0, 3.0], (face, read)
+        assert read["openings"] == [3, 3], (face, read)
+        assert read["mm2"] > 1800.0 and read["differ_mm2"] < 1e-6, (face, read)
+    flat_light = bench("light", "share-flat/frame.step", *flat.numbers["glass"]["panes"])
+    flush_light = bench("light", "share-flush/frame.step", *flush.numbers["glass"]["panes"])
+    assert flat_light.verdict == flush_light.verdict == "OK", flush_light.text
+    assert flush_light.numbers["stepped"] == flush.numbers["glass"]["panes"]
+
+    def by_colour(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        return {Path(r["file"]).name: r for r in rows}
+
+    # Every figure the same: those it rounds exactly, and the share itself to a millionth of
+    # a point, as the two frames' sections differ in their floats' last digits. Read on the
+    # raised face, a flush pane was points under the flat one.
+    flat_rows, flush_rows = (by_colour(a.numbers["panes"]) for a in (flat_light, flush_light))
+    assert sorted(flush_rows) == sorted(flat_rows) and len(flat_rows) == 3
+    for name, mine in flush_rows.items():
+        theirs = flat_rows[name]
+        for key in ("centre", "footprint_mm2", "open_mm2", "open_pct_rays", "rays", "band_pct"):
+            assert mine[key] == theirs[key], (name, key, mine, theirs)
+        assert mine["open_pct"] == pytest.approx(theirs["open_pct"], abs=1e-6), name
+    assert flush_light.numbers["least_open_pct"] == pytest.approx(
+        flat_light.numbers["least_open_pct"], abs=1e-6
+    )
+    assert flush_light.numbers["narrowest_band_mm"] == flat_light.numbers["narrowest_band_mm"]
+    held = ["--clearance", 0.25, "--pane-thickness", 1, "--panes", 3, "--full-rim", 1.2,
+            "--least-rim", 0.6, "--min-visible", 85]  # fmt: skip
+    flat_held = bench(
+        "capture", "share-flat/frame.step", "--pocket-z", flat.numbers["pocket_z"], *held
+    )
+    flush_held = bench(
+        "capture", "share-flush/frame.step", "--pocket-z", flush.numbers["pocket_z"], *held,
+        "--raised-faces", *flush.numbers["glass"]["panes"], "--face-play", 0.25,
+    )  # fmt: skip
+    assert flat_held.verdict == flush_held.verdict == "OK", flush_held.text
+
+    def rims(answer: Answer) -> list[Any]:
+        return [
+            (p["pane"], p["pane_mm2"], p["rim"]["visible_pct"], p["rim"]["set_mm"])
+            for p in answer.numbers["panes"]
+        ]
+
+    assert rims(flush_held) == rims(flat_held)
+    assert flush_held.numbers["faces"] == 3
+    assert flush_held.numbers["face_play_least_mm"] >= 0.25 - 0.004
 
 
 def test_a_face_that_would_touch_the_lead_at_a_corner_is_refused_naming_the_place(

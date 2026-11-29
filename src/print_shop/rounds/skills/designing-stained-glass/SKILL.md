@@ -405,7 +405,8 @@ that leaves no flag the request doesn't keep will do:
   file that prints. Put both in `part`, and give `done` the build's own `glass` number whole:
   `panes` where they sit, `laid` each pane's laid file, `pane_thickness` the body's and
   `face_thickness` the raised face's. The checks of the pane in its frame read `panes`; the
-  print readings read `laid`. Name a side in `on_bed` for each laid file, not the panes.
+  print readings read `laid`. A flush pane is the flat pane plus its raised face: the same lips,
+  openings and light as the flat build, so going flush changes no lip and no `--min-visible`. Name a side in `on_bed` for each laid file, not the panes.
 - **Your script is the list of fixes,** so `done`'s clean run makes the part again from the
   picture. It calls the bench's own commands, with the steps file you ran. Each command it
   runs is recorded as a bench call of yours, and a `FAIL` inside it is held as any failing

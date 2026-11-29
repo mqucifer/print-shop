@@ -201,6 +201,7 @@ from print_shop.orchestrator.daemon import CARD_STARTS_UNDER_FLAG, Daemon
 from print_shop.orchestrator.kept import WaitingJob, WaitingJobs
 from print_shop.orchestrator.live import AlreadyLive, Live, only_live
 from print_shop.orchestrator.outcome import no_frames
+from print_shop.orchestrator.print_queue import Adding
 from print_shop.orchestrator.spools import ask_on_now
 from print_shop.phone.home import Home, HomeRefused
 from print_shop.phone.notices import Notices
@@ -210,6 +211,7 @@ from print_shop.phone.server import PageServer, PhoneOff, attach, make_server
 from print_shop.phone.shop import Shop
 from print_shop.printer.centauri import FrameRecorder, PrinterClient, live_printer
 from print_shop.queue_terminal import Runs, parse_adding, serve, stock_listing
+from print_shop.runlog import THREADED, crashes_kept, ended, queue_log
 from print_shop.runtime import (
     WORK_DIR,
     Run,
@@ -281,6 +283,9 @@ def start_words(*, phone: bool, here: bool) -> tuple[str, str]:
 
 #: Ctrl-C at the question before preparing.
 STOPPED_BEFORE = "\nStopped, before anything was prepared or sent."
+
+#: The checkout this runs from, whose commit the queue's log names (mqucifer/print-shop#386).
+CHECKOUT = Path(__file__).resolve().parents[1]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,9 +405,11 @@ def main(argv: list[str] | None = None) -> int:
                 files = args.stl or ([args.sliced] if args.sliced is not None else [])
                 job_log.write(_header(files, given))
                 try:
-                    if args.resume is not None:
-                        return _resume(args, job_log, live)
-                    return _main(parser, args, job_log, live)
+                    # A crash leaves its traceback in the job's log (mqucifer/print-shop#386).
+                    with crashes_kept(job_log, what="The job"):
+                        if args.resume is not None:
+                            return _resume(args, job_log, live)
+                        return _main(parser, args, job_log, live)
                 finally:
                     job_log.close()
     except AlreadyLive as refused:
@@ -1029,15 +1036,32 @@ def _follow(
 
 
 def _queue(args: argparse.Namespace, live: Live) -> int:
-    """The print queue, at this terminal (mqucifer/print-shop#210)."""
+    """The print queue, at this terminal (mqucifer/print-shop#210), with a log of its own: what
+    the terminal shows, every thread's records at INFO and up, and a crash's traceback
+    (mqucifer/print-shop#386)."""
     adding = parse_adding([str(token) for token in args.stl])
     if isinstance(adding, str):
         print(adding, file=sys.stderr)
         return 2
     for handler in logging.getLogger().handlers:
         # The jobs prepare beside the prompt: what they log would land on it. The queue says
-        # what happens to each, before each prompt.
+        # what happens to each, before each prompt, and its log keeps the rest.
         handler.setLevel(logging.WARNING)
+    found = secrets(args.settings)
+    log = queue_log(WORK_DIR, found, checkout=CHECKOUT)
+    # Each job keeps its own job.log, as a lone job does (mqucifer/print-shop#139).
+    logs = JobLogs(found, WORK_DIR)
+    try:
+        with log.capturing(THREADED), crashes_kept(log, what="The queue", jobs=logs):
+            print(f"The queue's log: {log.path}")
+            return _queued(args, live, adding, log.reader(input), logs)
+    finally:
+        log.close()
+
+
+def _queued(args: argparse.Namespace, live: Live, adding: list[Adding],
+            read: Callable[[str], str], logs: JobLogs) -> int:
+    """The queue, once its log is open: `read` reads the terminal, and keeps what's typed."""
     with Inventory(ledger_path(args.settings)) as inventory:
         if not inventory.printers():
             print(f"The inventory isn't set up ({SETUP}); every job slices with --nozzle and "
@@ -1048,7 +1072,7 @@ def _queue(args: argparse.Namespace, live: Live) -> int:
                 return 2
         else:
             try:
-                _said_what_is_on(inventory, args, input)
+                _said_what_is_on(inventory, args, read)
                 print(f"From the inventory: {inventory.material(args.printer).line()}.")
             except InventoryError as exc:
                 print(exc, file=sys.stderr)
@@ -1069,8 +1093,6 @@ def _queue(args: argparse.Namespace, live: Live) -> int:
     run = build_run(printer=_armed(recorder, phone=phone.on), profiles=None, recorder=recorder,
                     settings=args.settings, on_step=live.at, one_start=phone.one_start,
                     start_page=phone.address, phone_page=phone.main)
-    # Each job keeps its own job.log, as a lone job does (mqucifer/print-shop#139).
-    logs = JobLogs(secrets(args.settings), WORK_DIR)
     try:
         with run.daemon, phone.serving(run.daemon), logs.routing(), build_queue(
                 run, settings=args.settings, profiles_for=profiles, sliced_for=_sliced_for(args),
@@ -1086,7 +1108,7 @@ def _queue(args: argparse.Namespace, live: Live) -> int:
                 print(f"Added {len(added)} to the queue." if added else "Nothing was added.")
                 for why in refused:
                     print(f"Not added: {why}")
-            return serve(queue, run.daemon, read=input,
+            return serve(queue, run.daemon, read=read,
                          stock=stock_listing(ledger_path(args.settings)), runs=runs,
                          phone=phone.on, phone_trouble=phone.trouble)
     except KeyboardInterrupt:
@@ -1242,4 +1264,6 @@ def _gate_lines(gate: dict[str, object], *, turned: bool, ready: str = READY) ->
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # A crash its log keeps is said there in one line, and isn't shown again
+    # (mqucifer/print-shop#386).
+    sys.exit(ended(main))
