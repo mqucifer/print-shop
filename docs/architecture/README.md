@@ -10,10 +10,10 @@ Each step in print-shop is decided by one of four kinds of decider. The diagrams
 
 | Decider | What it is | Can it move the printer? |
 |---|---|---|
-| **Code** | Plain Python in this repository: measuring, checking, slicing through Orca, bookkeeping | Only after a person has approved and armed the start |
+| **Code** | Plain Python in this repository: measuring, checking, slicing through Orca, bookkeeping Only after a person has armed it: one start from the phone, or a whole run with the flag ([safety](safety.md)) |
 | **The local model** | An open-weights model on a GPU machine at home. It's reached only through the LiteLLM proxy on the main computer, which is OpenAI-compatible (`src/print_shop/expert/client.py`, `src/print_shop/rounds/send.py`) | Never. It has no tool that touches the printer, and everything it says is checked by code or a person |
 | **A Claude session** | Claude Code, running in this or another repository. It is outside print-shop's code: it runs the scripts, and print-shop never calls it | Never by design. It may *send* files to the queue (`skills/send-to-queue/SKILL.md`) |
-| **The person** | The Sponsor, at the main computer's terminal, on their phone, or in Home Assistant | Yes. A person arms every start (`src/print_shop/arming.py`) |
+| **The person** | The Sponsor, at the main computer's terminal, on their phone, or in Home Assistant Yes. A person arms one start, on the phone, or a whole run, with `PRINT_AGENT_ALLOW_HARDWARE=1` on the command line (`src/print_shop/arming.py`) |
 
 The rule behind all of it is in [`CONTRACTS.md`](../../CONTRACTS.md): **a model proposes, a validator disposes, and nothing reaches the printer without a human.**
 
@@ -66,7 +66,7 @@ Across the stages:
 
 ## Where the AI sits
 
-There are eight places where print-shop calls the local model, and none where it calls Claude. Each call is checked before anything uses its answer.
+There are nine places where print-shop calls the local model, and none where it calls Claude. Eight do work, and each is checked before anything uses its answer. The ninth, a replay, is a tool for testing prompts that changes nothing.
 
 ```mermaid
 flowchart LR
@@ -84,6 +84,7 @@ flowchart LR
   subgraph DES["A design run (crew-code-think)"]
     M6["Design session<br/>rounds/session.py"]:::model --> C6["judge, needs, standing<br/>and end checks"]:::code
     M7["After-action review<br/>rounds/after_action.py"]:::model --> C7["lessons kept as candidates"]:::code
+    M9["Replay of a recorded call<br/>rounds/replays.py"]:::model --> C9["no tools run; writes only<br/>under replays/"]:::code
   end
   subgraph ST["A settings study (crew-code-think)"]
     M8["Study loop with tools<br/>study/loop.py"]:::model --> C8["candidate bounds, limits,<br/>strategy; Orca and load decide"]:::code
@@ -96,6 +97,7 @@ flowchart LR
   C6 --> H6["approve, send back, close"]:::person
   C7 --> H7["lesson reviewer"]:::person
   C8 --> H8["reads study.md"]:::person
+  C9 --> H9["a person compares replies"]:::person
 ```
 
 | # | Call site | What it's asked | What it can touch | What checks it | When the call fails |
@@ -108,6 +110,7 @@ flowchart LR
 | 6 | `rounds/session.py` `Session._call`, sending through `rounds/send.py` | Design the part: write CadQuery scripts and run them, ask the bench, state needs, call `done` | Files in the run's `work/` folder. Scripts and the bench run in fresh containers with no network (`bench/host.py`) | At `done` the harness runs the script again from a clean copy and runs every need's check itself (`rounds/judge.py`, `rounds/needs.py`, `rounds/standing.py`, `rounds/end_checks.py`). The model's word never passes a need | Retried on server errors; a full window is compacted, then a fresh conversation from the record. Each kind of stall has a named ending |
 | 7 | `rounds/after_action.py`, on the same session | What worked and what didn't, as lessons, and scores for the lessons it was given | `read` and `after_action` only | Each lesson is checked against the ledger and kept as a `candidate` | A named row in `after_actions`. The decision stands |
 | 8 | `study/loop.py` (`chat_with_tools`) | Find settings that pass every load case with less filament or time than the defaults | `read` queues a candidate: Orca slices it and the bench's `load` runs per case. `published`, `past_studies` and `wait` only read or wait. `recommend` ends the study | `study/candidate.py` bounds, `study/limits.py`, `study/strategy.py`. Pass or fail comes from `load`'s figures, not from the model | Cut off: nudged and continued. Timeout: the study ends without a recommendation |
+| 9 | `rounds/replays.py` `_one_try`, sending through `rounds/send.py` (`scripts/rounds.py replay`) | A recorded design call, sent again with one change, to see whether the change helps | Nothing. It runs no tool the reply asks for, except answering a skill read with the skill's text. It writes only under `~/print-shop/replays/`, never in the run | Nothing needs to: a person reads the replies. Nothing is decided by them | Recorded in the replay's folder |
 
 Two aliases on the proxy are used. `crew-code` has thinking off, and serves only the orientation call (`expert/client.py` `DEFAULT_MODEL`). `crew-code-think` serves everything else (`setup/model.py` `DEFAULT_MODEL`, `rounds/send.py` `ALIAS`). The model's answers are streamed where a person might be waiting, so each call can be ended (`expert/client.py`).
 
@@ -116,7 +119,7 @@ Two aliases on the proxy are used. `crew-code` has thinking off, and serves only
 - **It sends files to the queue.** `scripts/send.py` takes `--by "Claude, in the … session"`. It has no option to answer, approve, arm or start, and it ignores `PRINT_AGENT_ALLOW_HARDWARE` (`orchestrator/sending.py`).
 - **It can run a design run's commands** (`scripts/rounds.py start`, `resume`) and relay its questions.
 - **It can sign a design decision or a lesson review** as `stand-in: <who>` or `reviewer: <who>` (`rounds/run.py` `_who_decides`, `rounds/lessons.py` `signed`). Code checks the signature's form, not who typed it. The record keeps who signed, so a stand-in's pick never passes for the Sponsor's.
-- **It is told never to run `scripts/print_job.py`** (`skills/send-to-queue/SKILL.md`). That is an instruction, not a lock. What a session can't imitate is the phone's Start: a signed-in phone, on the home Wi-Fi, judged by the network connection itself ([safety](safety.md)).
+- **It is told never to run `scripts/print_job.py`** (`skills/send-to-queue/SKILL.md`). That is an instruction, not a lock. The code can't tell a session typing `PRINT_AGENT_ALLOW_HARDWARE=1` from a person. And in a run armed that way, anything that can publish to the broker can start a print through the card's Approve ([safety](safety.md)). What a session can't imitate is the phone's Start: a signed-in phone, on the home Wi-Fi, judged by the network connection itself.
 
 ## Who decides, stage by stage
 
@@ -139,7 +142,7 @@ Code never moves work across these. Each waits until a person, or a session acti
 4. **The queue prepares only while it's open.** A file sent while no `print_job.py --queue` runs waits as `SENT` (`orchestrator/sending.py`).
 5. **Questions and the review need the person.** In the queue, the print loop never asks anyone (`orchestrator/print_queue.py`, `person=_never_asked`). Its questions become words on its proposals, for the person at the review.
 6. **The review's `ok` only makes a job ready.** It isn't an approval (`orchestrator/kept.py`). The start is a separate act.
-7. **Each start is armed by a person** ([page 5](5-start-print-outcome.md)).
+7. **A person arms:** one start from the phone, or a whole run with the flag ([page 5](5-start-print-outcome.md)). Under the flag, the card's Approve, which is an MQTT message, starts a print.
 8. **Spools are the person's to say.** After a swap the stock says it doesn't know what's loaded. Start holds until the person says which spool is on (`orchestrator/spools.py`).
 9. **The outcome is the person's.** The printer's "completed" is never taken as success (`orchestrator/outcome.py`).
 10. **Lessons wait for a reviewer.** Every new lesson is a candidate until someone accepts it ([page 6](6-lessons.md)).
@@ -182,7 +185,7 @@ flowchart LR
 - **Job:** one print's worth of work, from a file to an outcome. Several parts on one plate are one job (`orchestrator/plate_job.py`).
 - **The job graph:** the LangGraph state machine that runs a job (`orchestrator/graph.py`). It has seven nodes, and can be stopped and resumed from a checkpoint.
 - **Gate:** a point where the job graph stops and waits for a person. There are two: the approval gate before printing, and a gate for a mesh or pose that failed its check.
-- **Arm:** make one start able to move the printer. Approving isn't arming.
+- **Arm:** make a start able to move the printer: one start, from the phone, or every start in a run, with the flag. Approving isn't arming.
 - **The review:** the person's look at the sliced job, where they take or correct settings. It decides the settings. The gate decides the print.
 - **Design run:** one part designed by the local model in rounds, kept in a folder of its own (`rounds/run.py`).
 - **The harness:** the code around a design run, which checks what the model did.

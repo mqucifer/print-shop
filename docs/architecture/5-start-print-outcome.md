@@ -2,7 +2,7 @@
 
 [← The map](README.md)
 
-This is the only stage that moves the machine, so it holds the most checks. **No model takes part in it.** Code checks, a person decides, and the printer is only read until a person has armed the start.
+This is the only stage that moves the machine, so it holds the most checks. **No model takes part in it.** Code checks, a person decides, and the printer is only read until a person has armed a start, or a whole run.
 
 ## The approval gate
 
@@ -18,14 +18,16 @@ In the queue, only the first ready job's gate is opened, and only when no print 
 
 ## Arming: who can start a print
 
-**Approving isn't arming.** A start moves the printer only if a person armed it, in one of two ways, and no others (`arming.py`):
+**Approving isn't arming.** A start moves the printer only if a person armed it, in one of two ways, and no others (`arming.py`). The two ways are not alike: one arms a single start, the other a whole run.
 
 | Way | What arms | For how long |
 |---|---|---|
 | **The phone's Start** | A paired, signed-in phone on the home Wi-Fi, which confirms the Start with the bed ticked clear | One job's one start. Held in memory (`OneStart`), taken once by the print node, and disarmed straight after however the start went. A restart has nothing armed |
-| **`PRINT_AGENT_ALLOW_HARDWARE=1` on the command's own line** | That run of `print_job.py`. It's read only from the process's environment, never from `.env` | That run. Under it, `start` or `y` at the terminal and the card's "Yes, print it" can start |
+| **`PRINT_AGENT_ALLOW_HARDWARE=1` on the command's own line** | That run of `print_job.py`. It's read only from the process's environment, never from `.env` | **The whole run**, every start in it. `_arming` builds the armed printer connection once for the run (`scripts/print_job.py`). Under it, `start` or `y` at the terminal and the card's "Yes, print it" each start a print |
 
 Nothing else arms: no setting, no Home Assistant entity or automation, no MQTT message, no test (`arming.py`, `tests/conftest.py`). In a run the flag didn't arm, the card's Start is held before anything is read, because any client of the broker could send it (`daemon.py` `CARD_STARTS_UNDER_FLAG`).
+
+**But in a run the flag armed, an MQTT message can start a print.** Under the flag, the person arms **the run**, not each start. For that run's life, the card's Approve starts a print. That Approve is an MQTT message, and the job id and press word it must carry are in the button's retained discovery config. So any client of the broker, or any Home Assistant automation, can send it (`core/mqtt.py` `approval_buttons`, `orchestrator/daemon.py` `CARD_STARTS_UNDER_FLAG`). Its bed answer is stamped "on the card's dialog" and isn't checked (`daemon.py` `BED_ON_CARD`). The Start checks below still run: the spool, the files, the nozzle and the printer. The bed is the one check the card doesn't make.
 
 ```mermaid
 sequenceDiagram
@@ -62,7 +64,7 @@ Before the gate is resumed, the daemon checks in this order. A check that can't 
 2. **The files.** The G-code, the part and the profiles must have the same hashes as when the job was prepared.
 3. **The nozzle** fitted.
 4. **The printer.** A snapshot, read only.
-5. **The bed.** The person said it's clear: the phone's tick box, the card's dialog, or `y` at the terminal.
+5. **The bed.** The person said it's clear: the phone's tick box, or `y` at the terminal. **The card's dialog isn't checked.** Every card Approve is stamped as if the dialog was answered, so an Approve sent any other way passes this check too (`daemon.py` `BED_ON_CARD`).
 
 The MQTT inbox throws a command away if it's retained, doesn't parse, comes while no gate is open, names another job, or carries a press word that's spent (`daemon.py`).
 

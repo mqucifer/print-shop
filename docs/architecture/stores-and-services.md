@@ -50,9 +50,9 @@ All topics sit under the settings' prefix (`core/mqtt.py`):
 | Out, not retained | `notice` | A notice. `ha-configs/print_shop_notices.yaml` turns it into a phone notification |
 | Out, retained | Home Assistant discovery configs | The entities: sensors, buttons, selects, a text box, an image |
 | In | `command` | Approve and Reject from the card. Retained ones are ignored. Only the open gate's job and press word count |
-| In | `outcome/set/…`, `outcome/submit` | The outcome card's draft and its Record |
+| In | `outcome/set/…`, `outcome/submit` | The outcome card's draft and its Record. Any client of the broker can send them: they record an outcome, or say which spool is on after a swap, and can't start a print |
 
-An inbound message can cause a print only as the card's Approve, at the open gate, with the current press word, in a run armed by the flag, and after every Start check passes ([page 5](5-start-print-outcome.md)).
+An inbound message can cause a print only as the card's Approve, at the open gate, with the current press word, in a run armed by the flag, and after the Start checks pass. The press word is in the retained discovery config, so in such a run any broker client can send that Approve. Its bed answer isn't checked ([safety](safety.md)).
 
 ## The stores
 
@@ -61,12 +61,12 @@ Paths are the defaults. Every one can be moved by a setting.
 | Store | Path | Written by | Read by |
 |---|---|---|---|
 | **Settings** | `~/.config/print-shop/.env`, mode 600 | The person | Everything, through `env.py` `load_env`, which parses the file and exports nothing. It's never sourced and never committed |
-| **The shop ledger** | `~/print-shop/ledger.sqlite` (`ledger.py`) | The print node (the start request, before the start), the watcher, the outcome desk, abandoned jobs, `stock.py`, lessons, studies | Start checks, `--list`, `--runs`, lessons, reprints, the desk (read-only) |
+| **The shop ledger** | `~/print-shop/ledger.sqlite` (`ledger.py`) | The print node (the start request, before the start), the watcher, the outcome desk, abandoned jobs, `stock.py`, the phone page (a spool's Load, `phone/shop.py` `load`; an outcome), lessons, studies | Start checks, `--list`, `--runs`, lessons, reprints, the desk (read-only) |
 | — prints | `prints`, `slice_readings`, `print_frames`, `unprinted_jobs`, `sliced_prints`, `plate_objects`, `armed_starts` | | |
 | — the stock | The inventory's tables, in the same file (`inventory.py`) | | |
 | — print lessons | `print_lessons` and their steps, evidence, scores, `job_lessons` (`setup/lessons.py`) | | |
 | — studies | `settings_studies`, `study_reads`, `study_lessons`, `study_lesson_steps` (`study/schema.py`) | | |
-| **The queue and checkpoints** | `~/print-shop/jobs/jobs.sqlite`: LangGraph's checkpoints and `waiting_jobs` (`orchestrator/daemon.py`, `orchestrator/kept.py`) | The daemon, the queue, `send.py` | `--resume`, the queue, the phone |
+| **The queue and checkpoints** | `~/print-shop/jobs/jobs.sqlite`: LangGraph's checkpoints and `waiting_jobs` (`orchestrator/daemon.py`, `orchestrator/kept.py`) | The daemon, the queue, `send.py`, the phone page (hold, first, remove, move spool, print again: `phone/shop.py`) | `--resume`, the queue, the phone |
 | **A job's folder** | `~/print-shop/jobs/<job>/`: `sent/` (the queue's own copy), `kept.json` (answers, proposals, review), `job.log`, the G-code, turned STLs, `loop/`, `options/`, reprint copies (`orchestrator/kept.py`, `joblog.py`, `reprint.py`) | The job graph, sending | Resume, reprints, the desk |
 | **Composed profiles** | `~/print-shop/jobs/composed/`, `jobs/profiles/` | The runtime | Orca |
 | **Queue logs** | `~/print-shop/jobs/logs/queue-*.log` (`runlog.py`) | `print_job.py --queue` | The person |
