@@ -335,6 +335,28 @@ def test_a_core_truly_overloaded_at_its_root_fails_there(cae: Any) -> None:
     assert "the part beam's core in the part is stretched" in heavy.text
 
 
+def test_the_printed_beam_reads_its_formula_at_any_mesh_refined_or_not(cae: Any) -> None:
+    """mqucifer/print-shop#363, the operator's (a1): the 2-20 beam at 1 kg moves as the
+    sandwich formula says, within `AGREE`, at `load`'s own mesh and at half it, refined where
+    in doubt and not, and none of its wedges turned or thinned at either. Mitred, a wedge on a
+    triangle not twice its skin's depth across turned over, its skin went to the blends, spread
+    toward the beam's middle, and at 2.5 mm it read 11% soft."""
+    reads = {
+        ("5", "refined"): cae("load", "load/printed-2-20.json", *TIP),
+        ("5", "unrefined"): forced(cae, "unrefined", "load", "load/printed-2-20.json", *TIP),
+        ("2.5", "refined"): cae("load", "load/printed-2-20.json", *TIP, "--mesh", "2.5"),
+        ("2.5", "unrefined"): forced(cae, "unrefined", "load", "load/printed-2-20.json", *TIP,
+                                     "--mesh", "2.5"),
+    }
+    for (mesh, how), answer in reads.items():
+        assert answer.verdict == "OK", (mesh, how, answer.text)
+        assert answer.numbers["moves_mm"] == pytest.approx(sandwich(2, 20), rel=AGREE), (
+            mesh, how, answer.numbers["moves_mm"])
+        assert bool(answer.numbers.get("refined")) == (how == "refined"), (mesh, how)
+        cell = answer.numbers["printed"]["beam"][0]
+        assert cell["faces_inverted"] == 0 and cell["wedges_thinned"] == 0, (mesh, how, cell)
+
+
 def test_the_reply_says_what_it_assumed_and_that_no_print_has_checked_it(cae: Any) -> None:
     answer = cae("load", "load/printed-2-20.json", *TIP)
     assert "the part beam as printed, the part: 2 walls" in answer.text
@@ -689,3 +711,24 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
     for key in ("across", "stretch"):
         assert core[f"{key}_cell_mesh_mm"] <= load.REFINE_OVER * near, core
     assert answer.verdict == "DISAGREE" and "round it" in answer.text, answer.text
+
+
+def test_occt_s_inward_offset_is_the_planted_outlines_skin(cae: Any) -> None:
+    """mqucifer/print-shop#363, the operator's (a1): the skin `tests/test_wedges.py` holds the
+    straight wedges to, each outline less its depth mitred, is OCCT's own inward offset of the
+    extruded outline, its faces' planes intersected (`cae_cases/skin_offset.py`), to a part in
+    a million."""
+    import shapely
+
+    from tests.test_wedges import OUTLINES
+
+    work: Path = cae.work
+    shutil.copy(CASES / "skin_offset.py", work / "skin_offset.py")
+    done = host.run(["skin_offset.py"], work, python=True, image=host.CAE_IMAGE)
+    assert done.returncode == 0, done.stdout + done.stderr
+    found = json.loads(done.stdout.strip().splitlines()[-1])
+    for name, outline in OUTLINES.items():
+        flat = shapely.Polygon(outline)
+        inner = flat.buffer(-1.0, join_style="mitre", mitre_limit=50)
+        skin = flat.area * 10.0 - inner.area * 8.0
+        assert found[name]["skin_mm3"] == pytest.approx(skin, rel=1e-6), (name, found[name])

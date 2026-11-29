@@ -977,6 +977,11 @@ class Exact:
     #: What of each element a wedge covers that isn't core, in each layer, as (element, layer,
     #: mm³) rows: with its core there, where its share of core lies (`exact_checked`).
     covered_spans: np.ndarray
+    #: Each wedge's own share of its volume: what it covers that no other wedge does, and half
+    #: what it shares with one, a third with two (mqucifer/print-shop#363, the operator's
+    #: (a1)): wedges go straight in at a sharp edge, and at a convex one two overlap. Each
+    #: wedge's stiffness and its cover of the solid are weighted by it, so the skin counts once.
+    wedge_share: np.ndarray
 
 
 def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
@@ -1006,6 +1011,18 @@ def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
                                        prisms.min(axis=1), prisms.max(axis=1)) if len(
         prisms) else (np.zeros(0, dtype=int), np.zeros(0, dtype=int))  # fmt: skip
     rings_of: dict[tuple[int, int], list[np.ndarray]] = {}
+    # Wedges that may overlap, as pairs, each once.
+    if len(prisms):
+        pw_a, pw_b = areas.overlapping(prisms.min(axis=1), prisms.max(axis=1),
+                                       prisms.min(axis=1), prisms.max(axis=1))
+        keep = pw_a < pw_b
+        pw_a, pw_b = pw_a[keep], pw_b[keep]
+    else:
+        pw_a = pw_b = np.zeros(0, dtype=int)
+    wedge_raw = np.zeros(len(prisms))
+    wedge_own = np.zeros(len(prisms))
+    per_layer: list[tuple[int, np.ndarray, np.ndarray]] = []
+    pair_rows: list[np.ndarray] = []
 
     def rings(k: int, c: int) -> list[np.ndarray]:
         if (k, c) not in rings_of:
@@ -1048,7 +1065,11 @@ def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
             under, over = np.maximum(w_low[live_w], bottom), np.minimum(w_high[live_w], top)
             poly, count = areas.sections(prisms[live_w], areas.PRISM_EDGES, axis,
                                          (under + over) / 2)  # fmt: skip
-            layer_wedges[k] = float((areas.area(poly, count) * (over - under)).sum())
+            raw = areas.area(poly, count) * (over - under)
+            np.add.at(wedge_raw, live_w, raw)
+            np.add.at(wedge_own, live_w, raw)
+            per_layer.append((k, live_w, raw))
+            _overlaps(prisms, pw_a, pw_b, w_low, w_high, bottom, top, axis, wedge_own)
         live: np.ndarray = np.flatnonzero(
             (np.maximum(e_low[pair_e], w_low[pair_w]) < top)
             & (np.minimum(e_high[pair_e], w_high[pair_w]) > bottom)) if len(pair_e) else np.zeros(
@@ -1071,13 +1092,77 @@ def exact(layered: Layered, corners: np.ndarray, prisms: np.ndarray) -> Exact:
             for c in np.unique(cells):
                 its = cells == c
                 cored[its] = areas.inside_rings(both[its], cb[its], rings(k, int(c)))
-            np.add.at(in_wedges, e, shared * span)
-            covered_spans.append(np.column_stack([e, np.full(len(e), k),
-                                                  (shared - cored) * span]))
-            np.add.at(wedges_core, e, cored * span)
+            pair_rows.append(np.column_stack([e, w, np.full(len(e), k), shared * span,
+                                              cored * span]))
+    # Each wedge's own share, and what it covers weighted by it.
+    share = np.where(wedge_raw > 1e-12, wedge_own / np.maximum(wedge_raw, 1e-12), 1.0)
+    share = np.clip(share, 0.0, 1.0)
+    for k, live_w, raw in per_layer:
+        layer_wedges[k] = float((raw * share[live_w]).sum())
+    if pair_rows:
+        rows_all = np.concatenate(pair_rows)
+        e_all, w_all = rows_all[:, 0].astype(int), rows_all[:, 1].astype(int)
+        weight = share[w_all]
+        np.add.at(in_wedges, e_all, rows_all[:, 3] * weight)
+        np.add.at(wedges_core, e_all, rows_all[:, 4] * weight)
+        covered_spans = [np.column_stack([e_all, rows_all[:, 2],
+                                          (rows_all[:, 3] - rows_all[:, 4]) * weight])]
     return Exact(whole, core, in_wedges, wedges_core, cell_whole, cell_core, layer_core,
                  layer_wedges, np.array(spans).reshape(-1, 4), in_plane,
-                 np.concatenate(covered_spans) if covered_spans else np.zeros((0, 3)))
+                 np.concatenate(covered_spans) if covered_spans else np.zeros((0, 3)), share)
+
+
+def _overlaps(prisms: np.ndarray, pw_a: np.ndarray, pw_b: np.ndarray, w_low: np.ndarray,
+              w_high: np.ndarray, bottom: float, top: float, axis: int,
+              own: np.ndarray) -> None:
+    """What the wedges that overlap in one layer, `bottom` to `top`, share, taken off `own`:
+    half each pair's common section for each, a third of each three's added back, so what's
+    in two counts once and what's in three once (`exact`). Each common section at the middle
+    of the span both or all three are in, exactly as each one's own is read."""
+    from . import areas
+
+    if not len(pw_a):
+        return
+    under = np.maximum.reduce([w_low[pw_a], w_low[pw_b], np.full(len(pw_a), bottom)])
+    over = np.minimum.reduce([w_high[pw_a], w_high[pw_b], np.full(len(pw_a), top)])
+    live = np.flatnonzero(over > under)
+    if not len(live):
+        return
+    a, b = pw_a[live], pw_b[live]
+    under, over = under[live], over[live]
+    at = (under + over) / 2
+    sa, ca = areas.sections(prisms[a], areas.PRISM_EDGES, axis, at)
+    sb, cb = areas.sections(prisms[b], areas.PRISM_EDGES, axis, at)
+    both, cboth = areas.clip(sa, ca, sb, cb)
+    shared = areas.area(both, cboth) * (over - under)
+    hit = shared > 1e-12
+    np.add.at(own, a[hit], -shared[hit] / 2)
+    np.add.at(own, b[hit], -shared[hit] / 2)
+    if hit.sum() < 3:
+        return
+    # Three that overlap, each pair of them: a third of what all three share back to each.
+    pairs = {(int(i), int(j)) for i, j in zip(a[hit], b[hit], strict=True)}
+    by: dict[int, set[int]] = {}
+    for i, j in pairs:
+        by.setdefault(i, set()).add(j)
+    triples = [(i, j, m) for i, js in by.items() for j in js for m in js
+               if j < m and (j, m) in pairs]
+    if not triples:
+        return
+    t = np.array(triples, dtype=int)
+    t_under = np.maximum.reduce([w_low[t[:, 0]], w_low[t[:, 1]], w_low[t[:, 2]],
+                                 np.full(len(t), bottom)])
+    t_over = np.minimum.reduce([w_high[t[:, 0]], w_high[t[:, 1]], w_high[t[:, 2]],
+                                np.full(len(t), top)])
+    t_at = (t_under + t_over) / 2
+    s0, c0 = areas.sections(prisms[t[:, 0]], areas.PRISM_EDGES, axis, t_at)
+    s1, c1 = areas.sections(prisms[t[:, 1]], areas.PRISM_EDGES, axis, t_at)
+    s2, c2 = areas.sections(prisms[t[:, 2]], areas.PRISM_EDGES, axis, t_at)
+    p01, c01 = areas.clip(s0, c0, s1, c1)
+    all3, c3 = areas.clip(p01, c01, s2, c2)
+    third = areas.area(all3, c3) * np.maximum(t_over - t_under, 0.0) / 3
+    for column in range(3):
+        np.add.at(own, t[:, column], third)
 
 
 def exact_checked(layered: Layered, found: Exact, share: np.ndarray, band: float = BAND,

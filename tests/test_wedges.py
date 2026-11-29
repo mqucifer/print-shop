@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 import numpy as np
 import pytest
 
-from print_shop.bench import as_printed, classify, infill, load, wedges
+from print_shop.bench import areas, as_printed, classify, infill, load, wedges
 
 #: The unit wedge, its depth 1 along z.
 UNIT = np.array([[[x, y, (z + 1) / 2] for x, y, z in wedges.NODES]])
@@ -66,16 +66,33 @@ def test_a_face_s_skin_is_its_walls_upright_and_its_shells_flat_whichever_is_dee
     assert over == pytest.approx([bottom, top])
 
 
-def test_two_faces_meeting_at_an_edge_share_one_mitred_inner_node() -> None:
-    """A node on the edge of a wall and a top: its inner node lies its walls' depth in from the
-    wall and its shells' depth down from the top, so their wedges share the face between them;
-    on one plane it's its depth straight in."""
-    points = np.array([[0.0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, -1]])
-    rows = np.array([[0, 1, 2, 0, 0, 0], [0, 1, 3, 0, 0, 0]])
-    normals = np.array([[0.0, 0, 1], [0, 1, 0]])
-    inner, sharp = wedges.inner_nodes(points, rows, normals, np.array([1.0, 0.8]))
-    assert inner[0] == pytest.approx([0, -0.8, -1.0]) and not sharp
-    assert inner[2] == pytest.approx([0, 1, -1.0])
+def test_faces_meeting_at_a_sharp_edge_each_go_straight_in_and_a_gentle_one_is_mitred() -> None:
+    """mqucifer/print-shop#363, the operator's (a1): a wall and a top meeting at an edge, 90°
+    apart, each have their own inner node at its nodes, its own depth straight in, so neither
+    is shifted across the other's face, as a mitre shifted it by the other's depth and turned
+    over every wedge on a triangle not twice that across. Two triangles of one curved face,
+    20° apart, share one, mitred: its depth below each's plane."""
+    points = np.array([[0.0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, -1], [0.5, 0, 0], [0.5, 0.5, 0],
+                       [0, 0.5, 0], [0.5, 0, -0.5], [0, 0, -0.5]])
+    rows = np.array([[0, 1, 2, 4, 5, 6], [1, 0, 3, 4, 8, 7]])
+    normals = np.array([[0.0, 0, 1], [0, -1, 0]])
+    inner, sharp, keys = wedges.inner_nodes(points, rows, normals, np.array([1.0, 0.8]))
+    assert not sharp
+    assert inner[keys[0][0]] == pytest.approx([0, 0, -1.0])
+    assert inner[keys[1][1]] == pytest.approx([0, 0.8, 0])
+    assert keys[0][0] != keys[1][1] and keys[0][3] != keys[1][3]
+    turn = math.radians(20)
+    gentle = np.array([[0.0, 0, 1], [0, -math.sin(turn), math.cos(turn)]])
+    inner, _, keys = wedges.inner_nodes(points, rows, gentle, np.array([1.0, 1.0]))
+    assert keys[0][0] == keys[1][1]
+    for normal in gentle:
+        assert -(inner[keys[0][0]] - points[0]) @ normal == pytest.approx(1.0)
+    # A held face's plane, at no depth, joins each group at its nodes: a wall's inner node
+    # stays on it.
+    held = np.array([False, True])
+    inner, _, keys = wedges.inner_nodes(points, rows, normals, np.array([1.0, 0.0]), held)
+    assert inner[keys[0][0]] == pytest.approx([0, 0, -1.0])
+    assert keys[1][0] == (-1, -1)
 
 
 def cube(size: float = 10.0) -> tuple[np.ndarray, np.ndarray]:
@@ -120,8 +137,9 @@ def test_each_triangle_has_a_wedge_where_core_is_behind_its_skin_and_none_turned
     assert len(every.wedges) == 12 and every.thin == every.outside == every.inverted == 0
     assert np.all(wedges.lowest_jacobian(every.places) > 0)
     volume, _ = wedges.volumes(every.places)
-    # Mitred, the skin is the cube less the cube its depth in from every face, counted once.
-    assert volume.sum() == pytest.approx(10.0**3 - 9.0**3, rel=1e-9)
+    # Straight in at its edges, each face's wedges its own slab: their overlaps, at its edges
+    # and corners, are taken once by each wedge's own share (`classify.exact`).
+    assert volume.sum() == pytest.approx(6 * 10.0**2 * 0.5, rel=1e-9)
     thin = np.ones(12, dtype=bool)
     thin[0] = False
     some = wedges.layer(points, rows, normals, depth, kinds, thin, anywhere)
@@ -175,7 +193,11 @@ def test_a_part_s_elements_and_wedges_read_exactly_by_its_layers() -> None:
     found = classify.exact(Cubed(), points[wired[:, :4]], skin.places[:, :6])  # type: ignore[arg-type]
     assert found.whole.sum() == pytest.approx(1000.0)
     assert found.core.sum() == pytest.approx(512.0)
-    assert found.in_wedges.sum() == pytest.approx(float(wedges.volumes(skin.places)[0].sum()))
+    # Straight in at its edges, the wedges overlap there; each takes its own share, so what
+    # they cover is the skin once: the cube less its core, 8³ (mqucifer/print-shop#363, (a1)).
+    assert found.in_wedges.sum() == pytest.approx(1000.0 - 512.0)
+    own = float((wedges.volumes(skin.places)[0] * found.wedge_share).sum())
+    assert own == pytest.approx(1000.0 - 512.0)
     assert found.wedges_core.sum() == pytest.approx(0.0, abs=1e-3)
     assert found.layer_core.sum() == pytest.approx(512.0)
     share = (found.core + found.in_wedges - found.wedges_core) / found.whole
@@ -391,3 +413,127 @@ def test_an_elements_share_is_held_to_its_bands_as_its_core_and_cover_lie_in_the
     assert ((orca - mesh) / whole).max() > as_printed.SHORT
     short = classify.exact_checked(true, found, 0.96 * share, 2.0)  # type: ignore[arg-type]
     assert short.fails() is not None and "short" in str(short.fails()), short
+
+
+def extruded(polygon: list[tuple[float, float]], tall: float
+             ) -> tuple[np.ndarray, np.ndarray]:
+    """A polygon extruded `tall` along z, as second-order tetrahedra: its triangles, of its own
+    corners, each a prism of three, split by its corners' numbers so neighbours' sides agree;
+    its mid-side nodes shared, in `load.MIDS`' order."""
+    import shapely
+
+    outline = shapely.Polygon(polygon)
+    flat = [t for t in shapely.get_parts(shapely.delaunay_triangles(outline))
+            if outline.contains(t.centroid)]
+    points: list[np.ndarray] = []
+    index: dict[tuple[float, ...], int] = {}
+
+    def node(at: np.ndarray) -> int:
+        key = tuple(np.round(at, 9))
+        if key not in index:
+            index[key] = len(points)
+            points.append(np.asarray(at, dtype=float))
+        return index[key]
+
+    corner = {tuple(np.round(c, 9)): k for k, c in enumerate(polygon)}
+    rows = []
+    for triangle in flat:
+        ring = sorted(corner[tuple(np.round(c, 9))]
+                      for c in np.asarray(triangle.exterior.coords)[:-1])
+        low = [node(np.array([*polygon[c], 0.0])) for c in ring]
+        high = [node(np.array([*polygon[c], tall])) for c in ring]
+        for four in ((low[0], low[1], low[2], high[2]), (low[0], low[1], high[1], high[2]),
+                     (low[0], high[0], high[1], high[2])):
+            rows.append(list(four) + [node((points[four[i]] + points[four[j]]) / 2)
+                                      for i, j in load.MIDS])
+    return np.array(points), np.array(rows)
+
+
+class Prism:
+    """An extruded polygon's layers along z, 0.05 mm each, its core its outline less `depth`
+    all round, mitred, as OCCT's inward offset with its faces' planes intersected."""
+
+    layers, low, height = 2, 0.0, 0.05
+    regions: list[object] = []
+    unread: set[int] = set()
+    cells: list[object] = [None]
+
+    def __init__(self, polygon: list[tuple[float, float]], tall: float, depth: float) -> None:
+        import shapely
+
+        self.high, self.count, self.depth = tall, round(tall / self.height), depth
+        inner = shapely.Polygon(polygon).buffer(-depth, join_style="mitre", mitre_limit=50)
+        self.inner = [np.asarray(inner.exterior.coords)[:-1]]
+        self.inner_area = float(inner.area)
+
+    def cell_of(self, points: np.ndarray) -> np.ndarray:
+        return np.zeros(len(points), dtype=int)
+
+    def _readable(self, layer: int, cell: object) -> list[np.ndarray]:
+        at = (layer + 0.5) * self.height
+        return self.inner if self.depth < at < self.high - self.depth else []
+
+
+#: The planted outlines (mqucifer/print-shop#363, the operator's (a1)): a 30-60-90 triangle,
+#: its edges acute and square; a regular hexagon, obtuse; an L, a concave edge by square ones.
+OUTLINES = {
+    "acute": [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0 / math.sqrt(3))],
+    "obtuse": [(10 + 10 * math.cos(k * math.pi / 3), 10 + 10 * math.sin(k * math.pi / 3))
+               for k in range(6)],
+    "concave": [(0.0, 0.0), (20.0, 0.0), (20.0, 8.0), (8.0, 8.0), (8.0, 20.0), (0.0, 20.0)],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(OUTLINES))
+def test_straight_wedges_count_their_overlaps_once_at_every_edge_kind(kind: str) -> None:
+    """mqucifer/print-shop#363, the operator's (a1): wedges go straight in at a sharp edge, so
+    at a convex one two overlap and where three faces meet three do. On extruded outlines with
+    acute, square, obtuse and concave edges, 1 mm skin all round: none is turned or thinned;
+    their own shares (`classify.exact`) add to their union exactly, read apart by Shapely layer
+    by layer; none reaches the core, within 0.1% of the skin, as where a wedge's inner face lies
+    flush on the core's edge a few layers' clipped sections read a sliver in it (0.018% on the
+    triangle); and the skin they leave out of OCCT's inward offset, the outline less its depth
+    mitred, is a concave edge's gap alone, which the solid's layers read as skin. At convex
+    edges, acute, square or obtuse, they leave none: at an acute one each stops on the other
+    face's plane, and at an obtuse one their ends, square to their own faces, cross."""
+    import shapely
+
+    polygon, tall, depth = OUTLINES[kind], 10.0, 1.0
+    points, wired = extruded(polygon, tall)
+    rows, normals = wedges.faces_of(wired, points, load.MIDS)
+    count = len(rows)
+    skin = wedges.layer(points, rows, normals, np.full(count, depth), np.zeros(count, dtype=int),
+                        np.ones(count, dtype=bool), lambda p: np.ones(len(p), dtype=bool))
+    assert len(skin.wedges) == count and skin.inverted == skin.thinned == 0
+    assert np.all(wedges.lowest_jacobian(skin.places) > 0)
+    true = Prism(polygon, tall, depth)
+    prisms = skin.places[:, :6]
+    found = classify.exact(true, points[wired[:, :4]], prisms)  # type: ignore[arg-type]
+    raw = np.zeros(len(prisms))
+    union = 0.0
+    low, high = prisms[..., 2].min(axis=1), prisms[..., 2].max(axis=1)
+    for k in range(true.count):
+        bottom, top = k * true.height, (k + 1) * true.height
+        live = np.flatnonzero((low < top) & (high > bottom))
+        under, over = np.maximum(low[live], bottom), np.minimum(high[live], top)
+        poly, n = areas.sections(prisms[live], areas.PRISM_EDGES, 2, (under + over) / 2)
+        raw[live] += areas.area(poly, n) * (over - under)
+        # Their union at the layer's middle, of those there: a wedge ending at its edge by a
+        # hair of rounding has a span of nothing in it.
+        middle = (bottom + top) / 2
+        there = (low[live] < middle) & (high[live] > middle)
+        sliced, m = areas.sections(prisms[live[there]], areas.PRISM_EDGES, 2, middle)
+        shapes = [shapely.Polygon(p[:c]) for p, c in zip(sliced, m, strict=True) if c >= 3]
+        union += float(shapely.union_all(shapes).area) * true.height
+    own = float((raw * found.wedge_share).sum())
+    assert own == pytest.approx(union, rel=1e-6)
+    assert found.in_wedges.sum() == pytest.approx(union, rel=1e-6)
+    assert found.wedges_core.sum() <= 1e-3 * union
+    offset_skin = (shapely.Polygon(polygon).area * tall
+                   - true.inner_area * (tall - 2 * depth))  # fmt: skip
+    gap = offset_skin - union
+    assert gap >= -1e-6 * offset_skin
+    if kind == "concave":
+        assert gap > 1e-3
+    else:
+        assert gap == pytest.approx(0.0, abs=1e-6 * offset_skin)

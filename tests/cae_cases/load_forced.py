@@ -34,6 +34,8 @@ Nothing here changes how the bench reads anything else.
 - `wrong-rings`: each layer's core rings, as GEOS reads them from the mesh Orca slices, made
   0.1 mm smaller all round, as a wrong reading of them would be, which the band check, held
   to those same rings, can't see (mqucifer/print-shop#363's review);
+- `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
+  the operator's (a1): a read held to its formula at every mesh, refined or not);
 - `slow`: a second left of the read's limit, so a refined read's direct solve is projected past
   it and solved by the iterative solver instead, corrected (mqucifer/print-shop#363).
 
@@ -100,6 +102,8 @@ elif mode == "iterative":
     # A part read as printed solved by CalculiX's iterative solver from the start, corrected to
     # the nodes' balance (mqucifer/print-shop#363).
     load.ITERATE_PRINTED = True
+elif mode == "unrefined":
+    load.refined = lambda fine, coarse, size: []
 elif mode == "slow":
     load._time_left = lambda: 1.0
 elif mode == "wrong-rings":

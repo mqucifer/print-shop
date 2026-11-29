@@ -16,9 +16,10 @@ two together are the skin's. Left in, the planted beam reads 3.4% stiffer.
 
 Each wedge's depth is its skin's, normal to its face: its walls by how far its face stands
 upright to its layers, its top or bottom shells by how far it lies in their plane, whichever
-is more (`depths`). Each node of the part's faces has one inner node, the point its faces'
-depths put it at, so that two faces meeting at an edge are mitred, a wall's wedges and a top's
-sharing the face between them, neither overlapping nor apart (`inner_nodes`). A triangle has
+is more (`depths`). Each node of the part's faces has one inner node for each face group at
+it, the point its group's depths put it at: on a flat or curved face its depth in, mitred
+gently, and across a sharp edge each side's straight in by its own (`inner_nodes`), where
+they overlap each taking its own share (`classify.exact`). A triangle has
 no wedge where the part doesn't go on behind it for its skin and the skin across from it,
 with Orca's opening of the core between (`Layer.thin`): a web or a fin thinner than two walls
 is all skin, read so in the solid by its layers (`classify.shares`), never counted twice;
@@ -191,6 +192,8 @@ class Layer:
     outside: int = 0
     inverted: int = 0
     said: list[str] = field(default_factory=list)
+    #: Each wedge's own share of its volume, where another overlaps it (`classify.exact`).
+    share: np.ndarray | None = None
 
 
 def _kept(wired: np.ndarray) -> list[tuple[int, int]]:
@@ -245,24 +248,83 @@ def depths(normals_own: np.ndarray, layers: int, up: float, walls: np.ndarray,
     return np.asarray(np.maximum(walls * upright, shells * np.abs(along)))
 
 
-def inner_nodes(points: np.ndarray, rows: np.ndarray, normals: np.ndarray, depth: np.ndarray
-                ) -> tuple[dict[int, np.ndarray], set[int]]:
-    """Each face node's inner node: the point whose depth below each of its kept triangles'
-    planes is that triangle's skin's, by least squares, mitred where two faces meet, and on a
-    face of one plane its depth straight in. Its nodes too sharp to read so (`SHARPEST`)."""
-    planes: dict[int, list[int]] = {}
+#: How far apart two triangles' normals at a node may be, in degrees, for their wedges to share
+#: its inner node, mitred, as one face (`inner_nodes`): `classify.EDGE_DEGREES`, faces meeting
+#: within it as one, as the blends take them.
+GROUP_DEGREES = 30.0
+
+#: An inner node's key: its face node's row and the face group at it, the least of its
+#: triangles' indices.
+Key = tuple[int, int]
+
+
+def _root(group: dict[int, int], t: int) -> int:
+    """`t`'s group's root, its path halved on the way."""
+    while group[t] != t:
+        group[t] = group[group[t]]
+        t = group[t]
+    return t
+
+
+def inner_nodes(points: np.ndarray, rows: np.ndarray, normals: np.ndarray, depth: np.ndarray,
+                planes: np.ndarray | None = None,
+                ) -> tuple[dict[Key, np.ndarray], set[Key], list[list[Key]]]:
+    """Each face node's inner nodes, one for each face group at it: its triangles there whose
+    normals are within `GROUP_DEGREES` of a neighbour's in the fan round it, a flat face or a
+    curved one, joined. Each the point whose depth below each of its group's triangles' planes
+    is that triangle's skin's, by least squares: on a face of one plane its depth straight in,
+    on a curved face mitred gently. Not mitred across a sharp edge (mqucifer/print-shop#363, the
+    operator's (a1)): each side's wedges go straight in by their own depth, as a mitre shifted
+    an inner node across each face by about its skin's depth, turning over every wedge on a
+    triangle not twice that across, and a fine mesh read the planted beam 11% soft. Where they
+    overlap, at a convex edge, each takes its own share (`classify.exact`); where they leave a
+    gap, at a concave one, the solid's layers read its skin. `planes`, triangles with no wedge,
+    a held face's at no depth, join every group at their nodes, so a wall leaning onto a held
+    face keeps its inner nodes on that face's plane. Its keys too sharp to read so
+    (`SHARPEST`); and each triangle's six nodes' keys."""
+    fixed = np.zeros(len(rows), dtype=bool) if planes is None else np.asarray(planes, bool)
+    at: dict[int, list[int]] = {}
     for t, row in enumerate(rows.tolist()):
         for n in row:
-            planes.setdefault(n, []).append(t)
-    inner: dict[int, np.ndarray] = {}
-    sharp: set[int] = set()
-    for n, ts in planes.items():
-        ways = normals[ts]
-        offset, *_ = np.linalg.lstsq(ways, -depth[ts], rcond=1e-3)
-        if np.linalg.norm(offset) > SHARPEST * float(depth[ts].max()):
-            sharp.add(n)
-        inner[n] = points[n] + offset
-    return inner, sharp
+            at.setdefault(n, []).append(t)
+    near = math.cos(math.radians(GROUP_DEGREES))
+    inner: dict[Key, np.ndarray] = {}
+    sharp: set[Key] = set()
+    keys: list[list[Key]] = [[(-1, -1)] * rows.shape[1] for _ in range(len(rows))]
+    sets = [set(r) for r in rows.tolist()]
+    for n, ts in at.items():
+        own = [t for t in ts if not fixed[t]]
+        held = [t for t in ts if fixed[t]]
+        # The fan's triangles joined where they share a side through `n` and lie within
+        # `GROUP_DEGREES` of each other.
+        group = {t: t for t in own}
+        for i, a in enumerate(own):
+            for b in own[i + 1 :]:
+                if len(sets[a] & sets[b]) >= 2 and normals[a] @ normals[b] >= near:
+                    group[_root(group, a)] = _root(group, b)
+        members: dict[int, list[int]] = {}
+        for t in own:
+            members.setdefault(_root(group, t), []).append(t)
+        groups = list(members.values())
+        middle = [points[rows[of, :3]].mean(axis=(0, 1)) for of in groups]
+        way = [normals[of].mean(axis=0) for of in groups]
+        for g, of in enumerate(groups):
+            key = (n, min(of))
+            # At a convex acute edge, straight in would leave the part through the other
+            # face: its planes join this group's at no depth, so its inner node stops on them.
+            acute = [t for h, other in enumerate(groups) if h != g
+                     and way[g] @ way[h] < -1e-9 and way[g] @ (middle[h] - middle[g]) < 0
+                     for t in other]
+            planes_of = of + held + acute
+            offset, *_ = np.linalg.lstsq(
+                normals[planes_of],
+                -np.concatenate([depth[of], np.zeros(len(held) + len(acute))]), rcond=1e-3)
+            if np.linalg.norm(offset) > SHARPEST * float(depth[of].max()):
+                sharp.add(key)
+            inner[key] = points[n] + offset
+            for t in of:
+                keys[t][rows[t].tolist().index(n)] = key
+    return inner, sharp, keys
 
 
 def layer(points: np.ndarray, rows: np.ndarray, normals: np.ndarray, depth: np.ndarray,
@@ -291,37 +353,41 @@ def layer(points: np.ndarray, rows: np.ndarray, normals: np.ndarray, depth: np.n
         mine = np.flatnonzero(keep)
         held_rows = np.flatnonzero(fixed)
         both = np.concatenate([mine, held_rows])
-        offset_of, sharp = inner_nodes(points, rows[both], normals[both],
-                                       np.concatenate([depth[mine], np.zeros(len(held_rows))]))
-        used = {n for row in rows[mine].tolist() for n in row}
-        offset_of = {n: v for n, v in offset_of.items() if n in used}
+        is_held = np.concatenate([np.zeros(len(mine), dtype=bool),
+                                  np.ones(len(held_rows), dtype=bool)])
+        offset_of, sharp, keyed = inner_nodes(
+            points, rows[both], normals[both],
+            np.concatenate([depth[mine], np.zeros(len(held_rows))]), planes=is_held)
+        keys_of = keyed[: len(mine)]
+        used = {key for row in keys_of for key in row}
+        offset_of = {key: v for key, v in offset_of.items() if key in used}
         sharp &= used
         order = sorted(offset_of)
-        where = {n: k for k, n in enumerate(order)}
-        offsets = np.array([offset_of[n] - points[n] for n in order]).reshape(-1, 3)
+        where = {key: k for k, key in enumerate(order)}
+        offsets = np.array([offset_of[key] - points[key[0]] for key in order]).reshape(-1, 3)
         scale = np.ones(len(order))
-        for n in sharp:
-            scale[where[n]] = 0.5
-        corners = sorted({n for row in rows[mine].tolist() for n in row[:3]})
-        middle_of = {n: k for k, n in enumerate(corners)}
+        for key in sharp:
+            scale[where[key]] = 0.5
+        corners = sorted({key for row in keys_of for key in row[:3]})
+        middle_of = {key: k for k, key in enumerate(corners)}
         base = len(points)
         wedges = np.zeros((len(mine), 15), dtype=int)
         for k, t in enumerate(mine):
-            row = rows[t]
+            row, kr = rows[t], keys_of[k]
             # Its outer face turned so its normal points in, to its inner face.
             o = [row[0], row[2], row[1], row[5], row[4], row[3]]
-            wedges[k] = (o[:3] + [base + where[n] for n in o[:3]] + o[3:]
-                         + [base + where[n] for n in o[3:]]
-                         + [base + len(order) + middle_of[n] for n in o[:3]])
-        nodes_of = [[where[n] for n in rows[t]] for t in mine]
-        surface = np.array([points[n] for n in order]).reshape(-1, 3)
-        halves = np.array([points[n] for n in corners]).reshape(-1, 3)
-        half_of = np.array([where[n] for n in corners], dtype=int)
+            ko = [kr[0], kr[2], kr[1], kr[5], kr[4], kr[3]]
+            wedges[k] = (o[:3] + [base + where[key] for key in ko[:3]] + o[3:]
+                         + [base + where[key] for key in ko[3:]]
+                         + [base + len(order) + middle_of[key] for key in ko[:3]])
+        nodes_of = [[where[key] for key in kr] for kr in keys_of]
+        surface = np.array([points[key[0]] for key in order]).reshape(-1, 3)
+        halves = np.array([points[key[0]] for key in corners]).reshape(-1, 3)
+        half_of = np.array([where[key] for key in corners], dtype=int)
         # Each inner side's middle, and the corners it's between.
         sides = {}
-        for t in mine:
-            row = rows[t]
-            for m, (a, b) in zip(row[3:], ((row[0], row[1]), (row[1], row[2]), (row[2], row[0])),
+        for kr in keys_of:
+            for m, (a, b) in zip(kr[3:], ((kr[0], kr[1]), (kr[1], kr[2]), (kr[2], kr[0])),
                                  strict=True):
                 sides[where[m]] = (where[a], where[b])
         side_at = np.array(sorted(sides), dtype=int)

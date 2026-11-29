@@ -851,16 +851,6 @@ class _Model:
         # so where it's judged from, the zone's edge, its two meshes read it alike.
         return near, 2 * max(HELD_DEPTH * cell, HELD_ZONE)
 
-    def _part_faces(self, name: str) -> list[int]:
-        """The joined shape's numbers of a part's faces, for gmsh's fields: those it holds as
-        they are, a face the joining split left out, its pieces none of the part's own."""
-        k = [p.name for p in self.assembly.parts].index(name)
-        found = set()
-        for face in self.solids[k].Faces:
-            with contextlib.suppress(NoAnswer):
-                found.add(int(self._face_name(face).removeprefix("Face")))
-        return sorted(found)
-
     def _held_fine(self, sizes: str) -> str:
         """gmsh's local sizes, `sizes`, and the held faces of an assembly with a printed part
         meshed finer (`held_mesh`), and each place in `refine_at` (`refined`), each growing
@@ -892,8 +882,7 @@ class _Model:
                 f"Field[{threshold}].StopAtDistMax = 1;",
             ]
             least_of.append(threshold)
-        floors: dict[tuple[str, float], int] = {}
-        for middle, near, half, why in self.refine_at:
+        for middle, near, half, _ in self.refine_at:
             if near >= self.size:
                 continue
             lines += [
@@ -906,37 +895,8 @@ class _Model:
                   for k, axis in enumerate("XYZ")),
                 f"Field[{number}].Thickness = {close_faces.GRADE * (self.size - near):.6g};",
             ]
-            box = number
+            least_of.append(number)
             number += 1
-            floor = float(why.get("face_floor_mm") or 0)
-            if floor > near:
-                # Its part's faces no finer than its floor there (`face_floor`): the larger of
-                # the box's size and the floor's, which grades from it at the faces to the
-                # box's within a floor's depth more.
-                key = (str(why["part"]), floor)
-                if key not in floors:
-                    faces = self._part_faces(key[0])
-                    distance, threshold = number, number + 1
-                    number += 2
-                    lines += [
-                        "// a refined place's faces no finer than its skin allows "
-                        "(mqucifer/print-shop#363)",
-                        f"Field[{distance}] = Distance;",
-                        f"Field[{distance}].SurfacesList = {{{', '.join(map(str, faces))}}};",
-                        f"Field[{distance}].Sampling = {close_faces.SAMPLING};",
-                        f"Field[{threshold}] = Threshold;",
-                        f"Field[{threshold}].InField = {distance};",
-                        f"Field[{threshold}].SizeMin = {floor:.6g};",
-                        f"Field[{threshold}].SizeMax = {HELD_FINEST / 2:.6g};",
-                        f"Field[{threshold}].DistMin = {floor / 2:.6g};",
-                        f"Field[{threshold}].DistMax = {1.5 * floor:.6g};",
-                    ]
-                    floors[key] = threshold
-                lines += [f"Field[{number}] = Max;",
-                          f"Field[{number}].FieldsList = {{{box}, {floors[key]}}};"]
-                box = number
-                number += 1
-            least_of.append(box)
         if not least_of:
             return sizes
         least = re.search(r"^Field\[(\d+)\] = Min;\nField\[\1\]\.FieldsList = \{([^}]*)\};",
@@ -1071,7 +1031,8 @@ class _Model:
                             tensor = classify.reuss(skin, core, share)
                         tensors.append(tensor)
                         recovered.append(classify.core_strain(kind, skin, core, share, given))
-            wedge_volume, _ = wedges.volumes(skin_layer.places)
+            skin_layer.share = found.wedge_share
+            wedge_volume = wedges.volumes(skin_layer.places)[0] * found.wedge_share
             bands = classify.exact_checked(layered, found, held, classify.band_for(self.size))
             # The mesh held to Orca's layers, or nothing is read (mqucifer/print-shop#363's
             # review: computed and never enforced, a part would read stronger than printed).
@@ -1195,9 +1156,17 @@ class _Model:
                 cell = layered.cells[int(c)]
                 cores[int(c)] = skin - infill.core(cell.settings, part.material).stiffness(
                     *frame_of[part.name])
-            for c in layer.cells:
-                tensors.append(cores[int(c)])
-                cells.append(f"{k}_{int(c)}")
+            # Each wedge's stiffness by its own share of its volume (`classify.exact`), in
+            # `classify.STEPS`, where another overlaps it at a convex edge, so the skin there
+            # counts once (mqucifer/print-shop#363, the operator's (a1)).
+            own = (np.ones(len(layer.cells)) if layer.share is None
+                   else np.clip(np.round(layer.share * classify.STEPS), 1, classify.STEPS))
+            if layer.share is not None:
+                own = own / classify.STEPS
+            for c, part_of in zip(layer.cells, own, strict=True):
+                tensors.append(cores[int(c)] * part_of)
+                cells.append(f"{k}_{int(c)}" + ("" if part_of == 1 else
+                                                f"_{int(round(part_of * classify.STEPS))}"))
         if not numbers:
             return
         self.wedge_numbers = np.concatenate(numbers)
@@ -3681,12 +3650,6 @@ REFINE_SURE = 1.5
 REFINE_MARGIN = 0.25
 REFINE_OVER = 1.5
 REFINE_SIZE_CELLS = 0.5
-#: A refined place's faces meshed no finer than this many times its part's deepest skin, its
-#: walls' or its shells' (`face_floor`): the operator's ruling on mqucifer/print-shop#363.
-#: Refinement is for the core; a face mesh finer than a few of the skin's depths turns its
-#: wedges' mitres over, and their skin falls to the blends: the planted 2-20 beam refined at
-#: half its cell read 9% soft, 2,231 of its 4,696 wedges thinned, against none unrefined.
-FACE_FLOOR_DEPTHS = 2.5
 REFINE_CELLS = 4.0
 REFINE_MOST = 24
 #: How many of those the reply names, with what each read first; the rest are in its numbers.
@@ -4154,22 +4117,6 @@ def _solved(
 Refine = tuple[list[float], float, float, dict[str, Any]]
 
 
-def face_floor(read: dict[str, Any], part: str) -> float:
-    """How fine a printed part's faces may be meshed at a refined place, in mm: `FACE_FLOOR_
-    DEPTHS` of its deepest skin, its walls' or its shells', over its cells; 0 where it has none
-    said."""
-    deepest = [float(cell.get(key) or 0) for cell in (read.get("printed") or {}).get(part) or ()
-               for key in ("walls_mm", "top_mm", "bottom_mm")]
-    return FACE_FLOOR_DEPTHS * max(deepest, default=0.0)
-
-
-def _floored(why: dict[str, Any], read: dict[str, Any], near: float) -> dict[str, Any]:
-    """`why` with its part's face floor (`face_floor_mm`), where that stops its faces short of
-    `near`, the place's aim, as the refined record says."""
-    floor = face_floor(read, str(why["part"]))
-    return {**why, "face_floor_mm": round(floor, 3)} if floor > near else why
-
-
 def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[Refine]:
     """Where a read's printed cores are meshed finer and read again (mqucifer/print-shop#363):
     where a core's verdict is in doubt, either mesh's worst reading, across its layers or its
@@ -4229,10 +4176,9 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
                 box = tuple(int(v // reach) for v in one["at"])
                 if box in found and found[box][0] >= share:
                     continue
-                why = _floored({"part": name, "cell": core.get("cell"),
-                                "reading": one["reading"], "first_pct": one["pct"],
-                                "limit_pct": limit_pct, "first_cell_mesh_mm": one["mesh_mm"],
-                                "held": bool(one.get("held"))}, fine, near)
+                why = {"part": name, "cell": core.get("cell"), "reading": one["reading"],
+                       "first_pct": one["pct"], "limit_pct": limit_pct,
+                       "first_cell_mesh_mm": one["mesh_mm"], "held": bool(one.get("held"))}
                 found[box] = (share, (list(one["at"]), near, reach, why))
     # A printed part's skin near its limit read in fine elements too (the Sponsor's decision
     # on mqucifer/print-shop#363): where in doubt by the same rule, at its worst places on
@@ -4262,10 +4208,9 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float) -> list[R
                 box = tuple(int(v // reach) for v in one[at])
                 if box in found and found[box][0] >= share:
                     continue
-                why = _floored({"part": name, "cell": "its skin",
-                                "reading": value.replace("_pct", ""),
-                                "first_pct": round(float(one[value]), 4), "limit_pct": most,
-                                "first_cell_mesh_mm": None, "held": False}, fine, near)
+                why = {"part": name, "cell": "its skin", "reading": value.replace("_pct", ""),
+                       "first_pct": round(float(one[value]), 4), "limit_pct": most,
+                       "first_cell_mesh_mm": None, "held": False}
                 found[box] = (share, (list(one[at]), near, reach, why))
     ordered = sorted(found.values(), key=lambda kv: -kv[0])
     for _, place in ordered:
