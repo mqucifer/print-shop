@@ -231,12 +231,14 @@ def test_the_whole_grid_of_walls_and_infill_reads_in_order(cae: Any) -> None:
 
 
 def forced(cae: Any, mode: str, *args: str) -> Answer:
-    """`load` with one step forced (`cae_cases/load_forced.py`), read once a module."""
+    """`load` with one step forced (`cae_cases/load_forced.py`), read once a module, with the
+    hour a read as printed has, as a script's limit is otherwise `host.TIMEOUT`'s."""
     work: Path = cae.work
     asked: dict[tuple[str, tuple[str, ...]], Answer] = cae.__dict__.setdefault("forced", {})
     if (mode, args) not in asked:
         shutil.copy(CASES / "load_forced.py", work / "load_forced.py")
-        done = host.run(["load_forced.py", mode, *args], work, python=True, image=host.CAE_IMAGE)
+        done = host.run(["load_forced.py", mode, *args], work, python=True, image=host.CAE_IMAGE,
+                        timeout=host.TWO_PASSES)  # fmt: skip
         found = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
         assert found, done.stdout + done.stderr
         asked[(mode, args)] = Answer(done.returncode, done.stdout,
