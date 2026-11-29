@@ -89,23 +89,23 @@ def cae(tmp_path_factory: pytest.TempPathFactory) -> Any:
     return ask
 
 
-def section(walls: int, density: float, pattern: str = "grid", angle: float = 0.0
-            ) -> tuple[float, float, float]:
+def section(walls: int, density: float, pattern: str = "grid", angle: float = 0.0,
+            tall: float = DEPTH) -> tuple[float, float, float]:
     """The beam's section as a sandwich: its EI, the skin's and the core's about their own
     neutral axis, the skin solid and the core its infill's stiffness along the beam
     (`infill.Core`), in N·mm²; that axis's height, and the core's top's, in mm. Its walls are
     Orca's beads' spacing at 0.45 mm lines and 0.2 mm layers (`as_printed.wall_thickness`), and
-    its 5 top and 3 bottom layers 0.2 mm, as `make_fixtures.PRINT` has them."""
+    its 5 top and 3 bottom layers 0.2 mm, as `make_fixtures.PRINT` has them; `tall` deep."""
     found = infill.core(Settings(pattern=pattern, infill=density, infill_angle=angle),
                         MATERIALS["petg"])
     up, first, second = np.eye(3)[2], np.eye(3)[0], np.eye(3)[1]
     core = infill.pulled(found.stiffness(up, first, second), first)
-    side, low, high = as_printed.wall_thickness(walls, 0.45, 0.2), 3 * 0.2, DEPTH - 5 * 0.2
-    area, inner = WIDTH * DEPTH, (WIDTH - 2 * side) * (high - low)
+    side, low, high = as_printed.wall_thickness(walls, 0.45, 0.2), 3 * 0.2, tall - 5 * 0.2
+    area, inner = WIDTH * tall, (WIDTH - 2 * side) * (high - low)
     soft = MODULUS - core
     axial = MODULUS * area - soft * inner
-    middle = (MODULUS * area * DEPTH / 2 - soft * inner * (low + high) / 2) / axial
-    bending = MODULUS * (WIDTH * DEPTH**3 / 12 + area * (DEPTH / 2 - middle) ** 2) - soft * (
+    middle = (MODULUS * area * tall / 2 - soft * inner * (low + high) / 2) / axial
+    bending = MODULUS * (WIDTH * tall**3 / 12 + area * (tall / 2 - middle) ** 2) - soft * (
         (WIDTH - 2 * side) * (high - low) ** 3 / 12 + inner * ((low + high) / 2 - middle) ** 2
     )
     return float(bending), float(middle), float(high)
@@ -114,6 +114,19 @@ def section(walls: int, density: float, pattern: str = "grid", angle: float = 0.
 def sandwich(walls: int, density: float, pattern: str = "grid", angle: float = 0.0) -> float:
     """How far the beam's tip moves as a sandwich beam, 1 kg at its tip: FL³/(3·EI)."""
     return G * LENGTH**3 / (3 * section(walls, density, pattern, angle)[0])
+
+
+def stepped(spans: list[tuple[float, float]], kg: float, walls: int = 2,
+            density: float = 20) -> float:
+    """How far a beam of sections `spans`, each (to x, its depth) from its root out, moves at
+    its tip, `kg` there, as a sandwich beam span by span: P∫(L−x)²/EI dx, each span's EI its
+    own section's (`section`)."""
+    moved, start = 0.0, 0.0
+    for end, tall in spans:
+        bending = section(walls, density, tall=tall)[0]
+        moved += ((LENGTH - start) ** 3 - (LENGTH - end) ** 3) / (3 * bending)
+        start = end
+    return kg * G * moved
 
 
 def core_at_root(walls: int, density: float, kg: float = 1.0) -> float:
@@ -463,26 +476,36 @@ def edged(moves: float, reference: float, why: object) -> None:
     assert moves <= reference * (1 + EDGE_SOFT), (why, moves, reference)
 
 
+#: The stepped and notched bars' sections from the root, as (to x, depth), mm: stepped to 6 mm
+#: from x 60; notched 3 mm deep across its top from x 60 to 64 (`make_fixtures.edged`).
+EDGED = {"stepped": [(60.0, DEPTH), (LENGTH, 6.0)],
+         "notched": [(60.0, DEPTH), (64.0, DEPTH - 3.0), (LENGTH, DEPTH)]}
+
+
 @pytest.mark.parametrize(("name", "at"), [("stepped", "115,10,6"), ("notched", "115,10,10")])
-def test_a_step_or_notch_across_a_bent_bar_reads_its_skin_soft_never_stiff(
+def test_a_step_or_notch_across_a_bent_bar_reads_no_stiffer_than_its_sections(
     cae: Any, name: str, at: str,
 ) -> None:
-    """mqucifer/print-shop#363, the Sponsor's safe-side choice: the 2-20 beam stepped down at its
-    middle, or notched across its top there, each a sharp edge across its bending, moves at
-    `load`'s mesh and at half it within `edged`'s bound of its physical reference: the same part
-    with its square edges mitred, as the wedges stand it at `load`'s mesh, read unrefined. None
-    of its wedges turned or thinned, its reference's either."""
-    words = ("load", f"load/printed-{name}.json", "--weight", "1", "--at", at)
-    reference = forced(cae, "mitred", *words)
-    cell = reference.numbers["printed"]["bar"][0]
-    assert reference.verdict == "OK", reference.text
-    assert cell["faces_inverted"] == 0 and cell["wedges_thinned"] == 0, cell
+    """mqucifer/print-shop#363, the operator's ruling: the 2-20 beam stepped down at its middle,
+    or notched across its top there, each with sharp edges across its bending, at 0.3 kg, moves
+    no less than a sandwich beam span by span says (`stepped`), but for the beam test's
+    `AGREE`, at `load`'s mesh and at half it, none of its wedges turned or thinned. One-sided:
+    unrefined at 5 mm it reads 10.7% and 15.7% softer than that, where the solid bars read
+    4.7% and 4.3% stiffer than theirs and a uniform printed bar 6 mm deep 1.8% stiffer; why is
+    unproven, shear lag suspected, the skin ending at the step or notch and its pull reaching
+    the rest through the soft core. Its direction is safe. The bound can't see the wedges'
+    shares' smear there either, 2 to 3%: the joined halves carry the direction test, the one
+    case with an exact reference in `load` (`edged`). A measured printed beam, and a near-exact
+    computed reference (`scripts/edge_corrections.py`), are mqucifer/print-shop#398's."""
+    words = ("load", f"load/printed-{name}.json", "--weight", "0.3", "--at", at)
     for mesh in ((), ("--mesh", "2.5")):
         read = cae(*words, *mesh)
         assert read.verdict == "OK", (mesh, read.text)
         cell = read.numbers["printed"]["bar"][0]
         assert cell["faces_inverted"] == 0 and cell["wedges_thinned"] == 0, (mesh, cell)
-        edged(read.numbers["moves_mm"], reference.numbers["moves_mm"], (name, mesh))
+        formula = stepped(EDGED[name], 0.3)
+        assert read.numbers["moves_mm"] >= formula * (1 - AGREE), (
+            mesh, read.numbers["moves_mm"], formula)
 
 
 def test_lines_along_the_bar_hold_it_stiffer_than_lines_across_it(cae: Any) -> None:

@@ -286,14 +286,16 @@ def inner_nodes(points: np.ndarray, rows: np.ndarray, normals: np.ndarray, depth
     normals are within `GROUP_DEGREES` of a neighbour's in the fan round it, a flat face or a
     curved one, joined. Each the point whose depth below each of its group's triangles' planes
     is that triangle's skin's, by least squares: on a face of one plane its depth straight in,
-    on a curved face mitred gently. Not mitred across a sharp edge (mqucifer/print-shop#363, the
-    operator's (a1)): each side's wedges go straight in by their own depth, as a mitre shifted
-    an inner node across each face by about its skin's depth, turning over every wedge on a
-    triangle not twice that across, and a fine mesh read the planted beam 11% soft. Where they
-    overlap, at a convex edge, each takes its own share (`classify.exact`); where they leave a
-    gap, at a concave one, the solid's layers read its skin. `planes`, triangles with no wedge,
-    a held face's at no depth, join every group at their nodes, so a wall leaning onto a held
-    face keeps its inner nodes on that face's plane. Its keys too sharp to read so
+    on a curved face mitred gently. Not mitred across a sharp convex edge (mqucifer/print-shop#363,
+    the operator's (a1)): each side's wedges go straight in by their own depth, as a mitre
+    shifted an inner node across each face toward its triangle by about its skin's depth,
+    turning over every wedge on a triangle not twice that across, and a fine mesh read the
+    planted beam 11% soft; where they overlap each takes its own share (`classify.exact`).
+    Mitred across a concave one, where the mitre shifts each inner node away from its own
+    triangle and turns none over, so the skin runs on round the inside corner. `planes`,
+    triangles with no wedge, a held face's at no depth, join every group at their nodes, so a
+    wall leaning onto a held face keeps its inner nodes on that face's plane. Its keys too
+    sharp to read so
     (`SHARPEST`); and each triangle's six nodes' keys."""
     fixed = np.zeros(len(rows), dtype=bool) if planes is None else np.asarray(planes, bool)
     at: dict[int, list[int]] = {}
@@ -321,6 +323,27 @@ def inner_nodes(points: np.ndarray, rows: np.ndarray, normals: np.ndarray, depth
         groups = list(members.values())
         middle = [points[rows[of, :3]].mean(axis=(0, 1)) for of in groups]
         way = [normals[of].mean(axis=0) for of in groups]
+        # Mitred across a concave edge: there a mitre shifts each inner node away from its own
+        # triangle, so no wedge turns over, and the skin runs on round the inside corner as
+        # Orca prints it. Straight in, the two faces' wedges met at the edge's line alone,
+        # their corner a gap the solid's blends read in series across the edge, and a step or
+        # a notch across a bent bar read 14% to 19% soft (mqucifer/print-shop#363).
+        if len(groups) > 1:
+            joined = {g: g for g in range(len(groups))}
+            for g in range(len(groups)):
+                for h in range(g + 1, len(groups)):
+                    facing = _unit(way[g]) @ _unit(way[h])
+                    if facing > -1 + BACK_TO_BACK and (
+                            _unit(way[g]) @ (middle[h] - middle[g]) > BEHIND_SHARE
+                            * float(depth[groups[g]].max())):
+                        joined[_root(joined, g)] = _root(joined, h)
+            merged: dict[int, list[int]] = {}
+            for g in range(len(groups)):
+                merged.setdefault(_root(joined, g), []).extend(groups[g])
+            if len(merged) < len(groups):
+                groups = list(merged.values())
+                middle = [points[rows[of, :3]].mean(axis=(0, 1)) for of in groups]
+                way = [normals[of].mean(axis=0) for of in groups]
         for g, of in enumerate(groups):
             key = (n, min(of))
             # At a convex acute edge, straight in would leave the part through the other

@@ -415,16 +415,30 @@ def test_an_elements_share_is_held_to_its_bands_as_its_core_and_cover_lie_in_the
     assert short.fails() is not None and "short" in str(short.fails()), short
 
 
-def extruded(polygon: list[tuple[float, float]], tall: float
+def extruded(polygon: list[tuple[float, float]], tall: float, step: float | None = None
              ) -> tuple[np.ndarray, np.ndarray]:
-    """A polygon extruded `tall` along z, as second-order tetrahedra: its triangles, of its own
-    corners, each a prism of three, split by its corners' numbers so neighbours' sides agree;
-    its mid-side nodes shared, in `load.MIDS`' order."""
+    """A polygon extruded `tall` along z, as second-order tetrahedra: its triangles each a prism
+    of three, split by its corners' numbers so neighbours' sides agree; its mid-side nodes
+    shared, in `load.MIDS`' order. Its triangles of its own corners, one layer of prisms; or,
+    with `step`, of its outline's points and a grid inside about `step` apart, in layers
+    `step` tall, as a mesh that fine would be."""
     import shapely
 
     outline = shapely.Polygon(polygon)
-    flat = [t for t in shapely.get_parts(shapely.delaunay_triangles(outline))
-            if outline.contains(t.centroid)]
+    corners_of = list(polygon)
+    if step is not None:
+        corners_of = []
+        for (x0, y0), (x1, y1) in zip(polygon, [*polygon[1:], polygon[0]], strict=True):
+            count = max(1, math.ceil(math.hypot(x1 - x0, y1 - y0) / step))
+            corners_of += [(x0 + (x1 - x0) * k / count, y0 + (y1 - y0) * k / count)
+                           for k in range(count)]
+        low_x, low_y, high_x, high_y = outline.bounds
+        inside = outline.buffer(-step / 2)
+        corners_of += [(x, y) for x in np.arange(low_x, high_x, step)
+                       for y in np.arange(low_y, high_y, step)
+                       if inside.contains(shapely.Point(x, y))]
+    flat = [t for t in shapely.get_parts(shapely.delaunay_triangles(
+        shapely.MultiPoint(corners_of))) if outline.contains(t.centroid)]
     points: list[np.ndarray] = []
     index: dict[tuple[float, ...], int] = {}
 
@@ -435,17 +449,19 @@ def extruded(polygon: list[tuple[float, float]], tall: float
             points.append(np.asarray(at, dtype=float))
         return index[key]
 
-    corner = {tuple(np.round(c, 9)): k for k, c in enumerate(polygon)}
+    spots = np.array(corners_of)
+    levels = np.linspace(0.0, tall, (1 if step is None else max(1, round(tall / step))) + 1)
     rows = []
     for triangle in flat:
-        ring = sorted(corner[tuple(np.round(c, 9))]
+        ring = sorted(int(np.argmin(np.linalg.norm(spots - c, axis=1)))
                       for c in np.asarray(triangle.exterior.coords)[:-1])
-        low = [node(np.array([*polygon[c], 0.0])) for c in ring]
-        high = [node(np.array([*polygon[c], tall])) for c in ring]
-        for four in ((low[0], low[1], low[2], high[2]), (low[0], low[1], high[1], high[2]),
-                     (low[0], high[0], high[1], high[2])):
-            rows.append(list(four) + [node((points[four[i]] + points[four[j]]) / 2)
-                                      for i, j in load.MIDS])
+        for under, over in zip(levels[:-1], levels[1:], strict=True):
+            low = [node(np.array([*corners_of[c], under])) for c in ring]
+            high = [node(np.array([*corners_of[c], over])) for c in ring]
+            for four in ((low[0], low[1], low[2], high[2]), (low[0], low[1], high[1], high[2]),
+                         (low[0], high[0], high[1], high[2])):
+                rows.append(list(four) + [node((points[four[i]] + points[four[j]]) / 2)
+                                          for i, j in load.MIDS])
     return np.array(points), np.array(rows)
 
 
@@ -492,10 +508,10 @@ def test_straight_wedges_count_their_overlaps_once_at_every_edge_kind(kind: str)
     their own shares (`classify.exact`) add to their union exactly, read apart by Shapely layer
     by layer; none reaches the core, within 0.1% of the skin, as where a wedge's inner face lies
     flush on the core's edge a few layers' clipped sections read a sliver in it (0.018% on the
-    triangle); and the skin they leave out of OCCT's inward offset, the outline less its depth
-    mitred, is a concave edge's gap alone, which the solid's layers read as skin. At convex
-    edges, acute, square or obtuse, they leave none: at an acute one each stops on the other
-    face's plane, and at an obtuse one their ends, square to their own faces, cross."""
+    triangle); and they leave none of OCCT's inward offset, the outline less its depth mitred,
+    at any edge kind: at a concave one they're mitred, the skin running on round the inside
+    corner, at an acute one each stops on the other face's plane, and at an obtuse one their
+    ends, square to their own faces, cross."""
     import shapely
 
     polygon, tall, depth = OUTLINES[kind], 10.0, 1.0
@@ -533,7 +549,28 @@ def test_straight_wedges_count_their_overlaps_once_at_every_edge_kind(kind: str)
                    - true.inner_area * (tall - 2 * depth))  # fmt: skip
     gap = offset_skin - union
     assert gap >= -1e-6 * offset_skin
-    if kind == "concave":
-        assert gap > 1e-3
-    else:
-        assert gap == pytest.approx(0.0, abs=1e-6 * offset_skin)
+    assert gap == pytest.approx(0.0, abs=1e-6 * offset_skin)
+
+
+def test_no_wedge_turns_over_at_a_concave_edge_on_a_fine_mesh() -> None:
+    """mqucifer/print-shop#363, the operator's ruling: at a concave edge the faces' wedges are
+    mitred, and there a mitre shifts each inner node away from its own triangle, so none turns
+    over, as a mitre at a convex edge did on a triangle not twice its skin's depth across. The
+    L, meshed 2.5 mm fine, its skin 1 mm all round: none turned, none thinned, and its concave
+    edge's nodes each one inner node for both its faces."""
+    points, wired = extruded(OUTLINES["concave"], 10.0, step=2.5)
+    rows, normals = wedges.faces_of(wired, points, load.MIDS)
+    count = len(rows)
+    depth = np.full(count, 1.0)
+    skin = wedges.layer(points, rows, normals, depth, np.zeros(count, dtype=int),
+                        np.ones(count, dtype=bool), lambda p: np.ones(len(p), dtype=bool))
+    assert len(skin.wedges) == count and skin.inverted == skin.thinned == 0
+    assert np.all(wedges.lowest_jacobian(skin.places) > 0)
+    _, _, keys = wedges.inner_nodes(points, rows, normals, depth)
+    inside = np.flatnonzero(np.all(np.isclose(points[:, :2], [8.0, 8.0]), axis=1))
+    assert len(inside) > 2
+    for n in inside:
+        groups = {key for row, key_row in zip(rows.tolist(), keys, strict=True)
+                  for node, key in zip(row, key_row, strict=True) if node == n
+                  and abs(normals[rows.tolist().index(row)][2]) < 0.5}
+        assert len(groups) == 1, (n, groups)
