@@ -176,9 +176,11 @@ jobs:
 
   # The `-m cae` tests that read a part as printed (mqucifer/print-shop#363), in a job of their
   # own: each element read by its layers, its skin a layer of wedges, at `load`'s own mesh and
-  # its own limits (`host.MEMORY`, 3 GiB), up to a few minutes a read, about thirty of them. In
-  # three parts, each two at once on a 16 GiB runner. `scripts/check_shards.py` holds the parts
-  # to the whole.
+  # its own limits (`host.MEMORY`, 3 GiB, and the hour), refined where in doubt, so a read
+  # takes minutes where a solid one takes seconds. In seventeen parts of about two tests, each
+  # two at once on a 16 GiB runner, so each test has a part's worker to itself; a test that
+  # can't end in 25 minutes fails alone (pytest-timeout), and every test's time is printed, for
+  # the parts to be set from CI's own. `scripts/check_shards.py` holds the parts to the whole.
   cae-printed:
     needs: [image, cae-image]
     runs-on: ubuntu-24.04
@@ -186,7 +188,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -202,8 +204,8 @@ jobs:
           name: cae-image
       - run: zstd -d --stdout cae-image.tar.zst | docker load && rm cae-image.tar.zst
       - run: uv run python scripts/bench.py check
-      - run: uv run python scripts/check_shards.py 3 -m "cae and printed and not proof"
-      - run: uv run pytest -q -m "cae and printed and not proof" --shard ${{ matrix.shard }}/3 -n 2 -rps --durations=20
+      - run: uv run python scripts/check_shards.py 17 -m "cae and printed and not proof"
+      - run: uv run --with pytest-timeout pytest -q -m "cae and printed and not proof" --shard ${{ matrix.shard }}/17 -n 2 --timeout 1500 -rps --durations=0
 
   # The `-m bands` tests, a glass frame's band under `--parts` and a lift
   # (mqucifer/print-shop#375), in a job of their own beside `cae-assembly`, which is near its 30
