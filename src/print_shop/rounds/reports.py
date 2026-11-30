@@ -437,7 +437,14 @@ REPORTS: dict[str, tuple[str, ...]] = {
         # (mqucifer/print-shop#337).
         "printed",
         "reaction_n",
+        # Where a printed core's worst cells were read in coarse elements near their limit,
+        # the places meshed again finer and what each read first (mqucifer/print-shop#363).
+        "refined",
         "solve_s",
+        # Each solve's own times and counts, in the order they ran, whether the read ends or
+        # not: its mesh, its printed parts' elements read by their layers, its solves and its
+        # read (mqucifer/print-shop#363).
+        "steps",
         "toward",
         # Where it's read in two passes, why, and each pass's meshes, time and memory
         # (mqucifer/print-shop#301).

@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from print_shop.bench import assembly, dovetail, host, through, way_in
+from print_shop.bench import assembly, dovetail, host, load, through, way_in
 from print_shop.bench.load import (
     MIDS,
     _gmsh_errors,
@@ -1633,6 +1633,156 @@ def test_a_triangle_taken_by_its_corners_lies_on_the_face_or_is_left_out() -> No
     assert not lies_on(flat + [0, 0, 0.01], flat.mean(axis=0), up, 0.0)
 
 
+def _read_with(core: dict[str, Any]) -> dict[str, Any]:
+    base = {"cell_mm": 1.2, "cell": "the part", "across_layers_pct": 0.1,
+            "across_limit_pct": 0.481, "stretch_pct": 0.2, "stretch_limit_pct": 1.51,
+            "near_limit": [{"at": [0.0, 0.0, 0.0], "reading": "across", "pct": 0.5,
+                            "mesh_mm": 20.0},
+                           {"at": [5.0, 5.0, 5.0], "reading": "stretch", "pct": 1.3,
+                            "mesh_mm": 20.0}]}  # fmt: skip
+    return {"parts": {"leg": {"cores": [{**base, **core}]}}}
+
+
+def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_finer() -> None:
+    """mqucifer/print-shop#363 and its cold review: every place either mesh lists in a core's
+    coarse elements (`_Model._near_limit`) at its limit over `REFINE_COARSE_FACTOR` or more, as
+    a coarse read's under-reading could take it there, however fine the elements its worst lies
+    in, is meshed again finer, at `REFINE_SIZE_CELLS` of its cell, no finer than
+    `HELD_FINEST`, out `REFINE_CELLS` cells or `HELD_ZONE`, whichever is more, each with what
+    it read first, one to a box; and where its worst lies in coarse elements, its highest
+    places whatever their share. A read failing beyond doubt, or whose coarse places can't
+    reach its limit, or a mesh no coarser than that, is read as it was."""
+    near = max(load.REFINE_SIZE_CELLS * 1.2, load.HELD_FINEST)
+    reach = max(load.REFINE_CELLS * 1.2, load.HELD_ZONE)
+    # Either side of its limit, as a real leg's core across its layers read: both places.
+    over, under = _read_with({"across_layers_pct": 0.55}), _read_with({"across_layers_pct": 0.40})
+    found = load.refined(over, under, 20.0)
+    assert sorted(p[:3] for p in found) == [([0.0, 0.0, 0.0], near, reach),
+                                            ([5.0, 5.0, 5.0], near, reach)]
+    # A place in elements no coarser than its aim is said, marked resolved, and not refined:
+    # it tells a study's strategy where (mqucifer/print-shop#385).
+    marked = _read_with({"across_layers_pct": 0.55, "near_limit": [
+        {"at": [0.0, 0.0, 0.0], "reading": "across", "pct": 0.5, "mesh_mm": 20.0},
+        {"at": [5.0, 5.0, 5.0], "reading": "stretch", "pct": 1.3, "mesh_mm": near,
+         "resolved": True}]})
+    assert [p[0] for p in load.refined(marked, marked, 20.0)] == [[0.0, 0.0, 0.0]]
+    why = next(p[3] for p in found if p[0] == [0.0, 0.0, 0.0])
+    assert why["reading"] == "across" and why["first_pct"] == 0.5
+    assert why["limit_pct"] == 0.481 and why["first_cell_mesh_mm"] == 20.0
+    # Both under it, one within `REFINE_DOUBT`: in doubt.
+    close = _read_with({"stretch_pct": 1.45})
+    assert len(load.refined(close, _read_with({"stretch_pct": 1.2}), 20.0)) == 2
+    # Both well under it, and its coarse places too far under for a coarse read's
+    # under-reading to take them there (0.21 and 0.26 of their limits, under 1/3.2): not in
+    # doubt.
+    far = {"near_limit": [{"at": [0.0, 0.0, 0.0], "reading": "across", "pct": 0.1,
+                           "mesh_mm": 20.0},
+                          {"at": [5.0, 5.0, 5.0], "reading": "stretch", "pct": 0.4,
+                           "mesh_mm": 20.0}]}  # fmt: skip
+    assert load.refined(_read_with({"stretch_pct": 1.23, **far}),
+                        _read_with({"stretch_pct": 0.94, **far}), 20.0) == []  # fmt: skip
+    # The same places at a third of their limits: refined, a coarse read 3.2 times under.
+    third = {"near_limit": [{"at": [0.0, 0.0, 0.0], "reading": "across", "pct": 0.16,
+                             "mesh_mm": 20.0}]}  # fmt: skip
+    assert len(load.refined(_read_with({"stretch_pct": 0.5, **third}),
+                            _read_with({"stretch_pct": 0.5, **third}), 20.0)) == 1
+    # Both over it, its elements' size not known: in doubt, refined.
+    high = _read_with({"across_layers_pct": 1.5})
+    assert load.refined(high, high, 20.0)
+    # A coarse cell over its limit by 15% to 30% on both meshes, as a real leg's first read:
+    # refined, not a FAIL, as such a cell over-reads.
+    for share in (1.15, 1.3):
+        reading = share * 0.481
+        assert load.refined(_read_with({"across_layers_pct": reading}),
+                            _read_with({"across_layers_pct": reading}), 20.0)  # fmt: skip
+    # The same, its worst cells already in elements at its aim on both meshes, an aim above
+    # the floor (a 4.07 mm cell): a finer mesh wouldn't move them, so it fails beyond doubt.
+    at_aim = max(load.REFINE_SIZE_CELLS * 4.07, load.HELD_FINEST)
+    sized = {"cell_mm": 4.07, "across_layers_pct": 1.3 * 0.481, "across_cell_mesh_mm": at_aim}
+    assert load.refined(_read_with(sized), _read_with(sized), 20.0) == []
+    # Over by 3.2 times on both meshes, in coarse elements: refined, not a FAIL, as a coarse
+    # read over-reads a core by that much (the planted 4-60 beam's 1.285% read 0.399% refined;
+    # the Sponsor's decision, an unresolved reading in doubt whatever its share). Resolved,
+    # over by more than `REFINE_DOUBT`: a FAIL beyond doubt.
+    coarse_over = _read_with({"across_layers_pct": 3.2 * 0.481, "stretch_pct": 1.45,
+                              "across_cell_mesh_mm": 20.0, "stretch_cell_mesh_mm": 20.0})
+    assert load.refined(coarse_over, coarse_over, 20.0)
+    # Resolved, a cell whose aim is above the floor (4.07 mm, grid at 20%): beyond doubt.
+    wide = max(load.REFINE_SIZE_CELLS * 4.07, load.HELD_FINEST)
+    sure = _read_with({"cell_mm": 4.07, "across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
+                       "across_cell_mesh_mm": wide, "stretch_cell_mesh_mm": wide})
+    assert load.refined(sure, sure, 20.0) == []
+    # The same, its worst across its layers within a cell of a held face's edge: unresolved,
+    # never beyond doubt, refined (the operator's ruling, (B)).
+    edged = _read_with({"cell_mm": 4.07, "across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
+                        "across_cell_mesh_mm": wide, "stretch_cell_mesh_mm": wide,
+                        "held_edge": [{"reading": "across", "off_mm": 2.2, "cell_mm": 4.07}]})
+    assert load.refined(edged, edged, 20.0)
+    # The same at a 1.2 mm cell, its aim 0.6 mm under the 1 mm floor: unresolved however fine
+    # its elements, so never beyond doubt, and refined (the operator's ruling).
+    floored = _read_with({"across_layers_pct": 1.2 * 0.481, "stretch_pct": 1.45,
+                          "across_cell_mesh_mm": near, "stretch_cell_mesh_mm": near})
+    assert load.refined(floored, floored, 20.0)
+    # And a skin's: no cell of its own to refine, so only past `REFINE_SURE`.
+    skin = {"across_layers_pct": 1.6, "across_limit_pct": 1.0}
+    failing = {"parts": {"leg": {**over["parts"]["leg"], **skin}}}
+    assert load.refined(failing, {"parts": {"leg": {**under["parts"]["leg"], **skin}}},
+                        20.0) == []  # fmt: skip
+    nearer = {"parts": {"leg": {**over["parts"]["leg"], "across_layers_pct": 1.3,
+                                "across_limit_pct": 1.0}}}
+    assert load.refined(nearer, nearer, 20.0)
+    # Under its limit and out of doubt, but its worst read in elements many times its aim:
+    # refined whatever its share, as such a reading is the mesh's (the Sponsor's decision on
+    # mqucifer/print-shop#363). Resolved: not.
+    coarse = {"stretch_pct": 0.7 * 1.51, "stretch_cell_mesh_mm": 20.0,
+              "across_cell_mesh_mm": 20.0}
+    assert load.refined(_read_with(coarse), _read_with(coarse), 20.0)
+    # Its worst resolved, but places listed in coarse elements that could reach its limit:
+    # refined, as the worst's own elements don't speak for them (the cold review).
+    resolved = {**coarse, "stretch_cell_mesh_mm": near, "across_cell_mesh_mm": near}
+    assert load.refined(_read_with(resolved), _read_with(resolved), 20.0)
+    assert load.refined(_read_with({**resolved, **far}), _read_with({**resolved, **far}),
+                        20.0) == []  # fmt: skip
+    low = {**coarse, "stretch_pct": 0.3 * 1.51}
+    assert load.refined(_read_with(low), _read_with(low), 20.0)
+    # The coarser mesh refined at `REFINE_COARSER` times the finer's size, so the second check
+    # reads the mesh there, not gmsh's spread at one size.
+    places = load.refined(over, under, 20.0)
+    assert [p[1] for p in load.coarser_refine(places)] == [
+        pytest.approx(load.REFINE_COARSER * p[1]) for p in places]
+    # No place near its limit in coarse elements: read as it was.
+    bare = _read_with({"across_layers_pct": 0.55, "near_limit": []})
+    assert load.refined(bare, bare, 20.0) == []
+    # A mesh no coarser than its aim already.
+    assert load.refined(over, under, near) == []
+    # A solid part, or one with no cell: nothing.
+    solid: dict[str, Any] = {"parts": {"leg": {"part": {}}}}
+    assert load.refined(solid, solid, 20.0) == []
+    none = _read_with({"cell_mm": 0, "across_layers_pct": 0.55})
+    assert load.refined(none, none, 20.0) == []
+
+
+def test_a_held_face_s_coarser_mesh_is_coarser_there_too() -> None:
+    """mqucifer/print-shop#363's review: a printed part's held faces were meshed at the same
+    size on both meshes, so the second check there read gmsh's spread at one size, not the
+    mesh's own. The coarser mesh's held size is `COARSER` times the finer's, as its refined
+    places are (`coarser_refine`); its zone's depth the same."""
+    from types import SimpleNamespace
+
+    fine = SimpleNamespace(size=5.0, finest_cell=lambda: 1.357, held_scale=1.0)
+    held = load._Model.held_mesh(fine)  # type: ignore[arg-type]
+    assert held is not None
+    near, deep = held
+    coarse = SimpleNamespace(size=7.5, finest_cell=lambda: 1.357, held_scale=1.0)
+    load.coarser(coarse, ([], 0))  # type: ignore[arg-type]
+    assert coarse.held_scale == load.COARSER
+    held_coarse = load._Model.held_mesh(coarse)  # type: ignore[arg-type]
+    assert held_coarse is not None
+    near_coarse, deep_coarse = held_coarse
+    assert near_coarse == pytest.approx(load.COARSER * near)
+    assert deep_coarse == pytest.approx(deep)
+
+
 def _inverted_model(banded: bool, leading: tuple[list[str], int] | Exception) -> Any:
     """A model as far as `_Model._inverted_read` asks: its size, its parts, banded or not, and
     which of the elements turned inside out its `_leading` puts in a band's leading."""
@@ -1774,3 +1924,176 @@ def test_an_element_turned_inside_out_outside_load_s_own_read_is_never_left_to_a
     report: Any = types.SimpleNamespace(numbers={})
     load.run(nothing, report)
     assert during == [True] and load._by_load["now"] is False
+
+
+def test_a_refined_read_too_big_for_the_direct_solver_in_the_time_left_is_solved_iteratively(
+) -> None:
+    """mqucifer/print-shop#363, the operator's ruling: a refined printed read whose direct
+    solve is projected past half the time left, from the first read's solve's seconds scaled by
+    its elements' count to the 1.5, the direct solver's usual growth, is solved by the
+    iterative solver and corrected, held to the same balance; one that fits, by the direct."""
+    assert load.projected_direct_s(100.0, 7_000, 71_736) == pytest.approx(
+        100.0 * (71_736 / 7_000) ** 1.5)
+    assert load.too_slow(100.0, 7_000, 71_736, left=3600 - 2180)
+    assert not load.too_slow(100.0, 7_000, 8_000, left=3000)
+    assert not load.too_slow(None, 7_000, 71_736, left=3000)
+
+
+def test_a_core_the_floor_stops_short_of_half_its_cell_is_unresolved() -> None:
+    """mqucifer/print-shop#363, the operator's ruling: where `HELD_FINEST` stops a core's aim,
+    half its cell, short, it's unresolved whatever its elements, and the record says so with
+    its cell, aim and floor: a 60% grid's 1.36 mm cell, aim 0.68 mm under the 1 mm floor; a 20%
+    grid's 4.07 mm cell, aim 2.04 mm, isn't."""
+    stopped = load.floor_stopped(1.357)
+    assert stopped is not None and stopped["floor_mm"] == load.HELD_FINEST
+    assert stopped["cell_mm"] == pytest.approx(1.357) and stopped["aim_mm"] == pytest.approx(
+        0.6785, abs=1e-3)
+    assert load.floor_stopped(4.071) is None
+    assert load.floor_stopped(0.0) is None
+
+
+class _Point:
+    def __init__(self, x: float, y: float, z: float) -> None:
+        self.X, self.Y, self.Z = x, y, z
+        self.x, self.y, self.z = x, y, z
+
+
+class _Edge:
+    def __init__(self, a: tuple[float, float, float], b: tuple[float, float, float]) -> None:
+        self.a, self.b = np.array(a), np.array(b)
+        self.Vertexes = [_Point(*a), _Point(*b)]
+
+    def discretize(self, Number: int = 2, Distance: float | None = None) -> list[_Point]:  # noqa: N803
+        return [_Point(*(self.a + (self.b - self.a) * t)) for t in np.linspace(0, 1, Number)]
+
+
+class _Face:
+    def __init__(self, outline: list[tuple[float, float, float]]) -> None:
+        self.Edges = [_Edge(a, b) for a, b in zip(outline, [*outline[1:], outline[0]],
+                                                  strict=True)]
+        self.Vertexes = [_Point(*p) for p in outline]
+
+
+def test_a_held_face_s_corners_are_where_two_of_its_edges_meet_at_an_angle() -> None:
+    """mqucifer/print-shop#363's cold review: a held face's zone reaches a cell from its corners,
+    where it meets two other faces, not from every vertex: a square face's bottom side split at
+    its middle by a vertex, as a mesher or a seam splits a side, has its four corners, not five."""
+    square = _Face([(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0),
+                    (0.0, 10.0, 0.0)])
+    corners = sorted(tuple(np.round(p, 6).tolist()) for p in load._corners_of(square))
+    assert corners == [(0.0, 0.0, 0.0), (0.0, 10.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]
+
+
+class _Circle(_Edge):
+    """A circle's one edge, round from its seam vertex back to it, as OCCT makes it."""
+
+    def __init__(self, radius: float) -> None:  # noqa: D107
+        super().__init__((radius, 0.0, 0.0), (radius, 0.0, 0.0))
+        self.radius = radius
+        self.Vertexes = [_Point(radius, 0.0, 0.0), _Point(radius, 0.0, 0.0)]
+
+    def discretize(self, Number: int = 2, Distance: float | None = None) -> list[_Point]:  # noqa: N803
+        return [_Point(self.radius * math.cos(t), self.radius * math.sin(t), 0.0)
+                for t in np.linspace(0, 2 * math.pi, Number)]
+
+
+def test_a_held_face_s_mere_edge_vertices_are_never_its_corners() -> None:
+    """The operator's check on mqucifer/print-shop#363's corner rule: the held zone's spheres go
+    only where the held face meets two other faces, never at a vertex an edge runs on through.
+    A planar face's edge borders one other face, and a plane meets it in one line, so two of
+    its edges at an angle are two other faces: a three-face corner, as an L's six, its inner one
+    too. A circle's seam, a polygon's sides split, and a 32-sided circle's facets' vertices, each
+    turning 11.25 degrees, are not; nor a kink as shallow as 160 degrees, which the held edge's
+    rule takes (a core's worst within a cell of it is unresolved)."""
+    circle = _Face([(0.0, 0.0, 0.0)])
+    circle.Edges, circle.Vertexes = [_Circle(5.0)], [_Point(5.0, 0.0, 0.0)]
+    assert load._corners_of(circle) == []
+    facets = _Face([(5 * math.cos(t), 5 * math.sin(t), 0.0)
+                    for t in np.linspace(0, 2 * math.pi, 32, endpoint=False)])
+    assert load._corners_of(facets) == []
+    shallow = _Face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0),
+                     (10.0 + 10 * math.cos(math.radians(20)), 10 * math.sin(math.radians(20)), 0.0),
+                     (0.0, 10.0, 0.0)])
+    found = {tuple(np.round(p, 6).tolist()) for p in load._corners_of(shallow)}
+    assert (10.0, 0.0, 0.0) not in found and len(found) == 3
+    ell = _Face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 4.0, 0.0), (4.0, 4.0, 0.0),
+                 (4.0, 10.0, 0.0), (0.0, 10.0, 0.0)])
+    assert len(load._corners_of(ell)) == 6
+
+
+def test_a_core_s_worst_within_its_own_cell_of_a_held_edge_is_said_however_fine_another_s() -> None:
+    """The delta review of mqucifer/print-shop#363, on the operator's ruling (B): a core's worst
+    within its own cell of a held face's edge is unresolved, said with that cell. A 20% core's
+    4.07 mm cell, its worst 2.2 mm from its clamp's edge, is said, though a fine region's 1.36 mm
+    cell, the finest, wouldn't reach it; its worst 4.5 mm off isn't."""
+    read = {"across_at": [30.0, 10.0, 5.0], "stretch_at": [2.2, 10.0, 0.0]}
+    off: dict[tuple[float, ...], float] = {(30.0, 10.0, 5.0): 4.5, (2.2, 10.0, 0.0): 2.2}
+
+    def off_of(place: np.ndarray) -> float | None:
+        return off[tuple(float(v) for v in place)]
+
+    said = load.held_edged(read, 4.071, off_of)
+    assert said == [{"reading": "stretch", "off_mm": 2.2, "cell_mm": 4.071}]
+    assert load.held_edged(read, 1.357, off_of) == []
+    assert load.held_edged(read, 4.071, lambda place: None) == []
+
+
+def test_places_past_the_most_a_read_refines_leave_their_core_unresolved_and_said() -> None:
+    """The delta review of mqucifer/print-shop#363: past `REFINE_MOST`, a core's places a coarse
+    read could take to its limit aren't meshed again, so its core is marked unresolved with how
+    many (`unrefined`), said, and never taken beyond doubt; the places refined are the highest,
+    and those left the rest."""
+    reach = max(load.REFINE_CELLS * 1.2, load.HELD_ZONE)
+    many = load.REFINE_MOST + 5
+    # Each in a box of its own, all at least its limit over the coarse factor.
+    places = [{"at": [k * 2 * reach, 0.0, 0.0], "reading": "stretch",
+               "pct": 1.0 + k / 100, "mesh_mm": 20.0} for k in range(many)]
+    read = _read_with({"stretch_pct": 1.4, "near_limit": places})
+    kept = load.refined(read, read, 20.0)
+    left = load.refined(read, read, 20.0, rest=True)
+    assert len(kept) == load.REFINE_MOST and len(left) == 5
+    assert min(p[3]["first_pct"] for p in kept) > max(p[3]["first_pct"] for p in left)
+    assert all(p[3]["of"] == many for p in [*kept, *left])
+    after = _read_with({"stretch_pct": 1.4})
+    load.unrefined_said(after, left)
+    assert after["parts"]["leg"]["cores"][0]["unrefined"] == {"places": 5,
+                                                             "most": load.REFINE_MOST}
+    few = _read_with({"stretch_pct": 1.4})
+    load.unrefined_said(few, load.refined(_read_with({"stretch_pct": 1.4}), few, 20.0, rest=True))
+    assert "unrefined" not in few["parts"]["leg"]["cores"][0]
+
+
+def test_a_core_s_places_past_the_most_listed_are_counted_unrefined_through_its_read() -> None:
+    """The check of mqucifer/print-shop#363's delta review: `_near_limit` lists `REFINE_MOST` of a
+    core's coarse places, so `refined` never saw the 25th and later. Thirty places, each in a
+    box and an element of its own, coarse, each at its limit over `REFINE_COARSE_FACTOR` or
+    more: 24 listed and refined, the other 6 kept apart (`near_limit_beyond`), counted, and the
+    core marked unrefined with 6, the reply's "of" 30."""
+    from types import SimpleNamespace
+
+    cell = 1.2
+    reach = max(load.REFINE_CELLS * cell, load.HELD_ZONE)
+    count = load.REFINE_MOST + 6
+    at = np.array([[k * 2 * reach + 0.1, 0.1, 0.1] for k in range(count)])
+    strain = np.zeros((count, 3, 3))
+    strain[:, 0, 0] = 0.01 * (1 + np.arange(count) / 100)
+    # Each place's own element, a corner tetrahedron 10 mm on its sides, far coarser than its aim.
+    corner = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]], dtype=float)
+    points = np.concatenate([place + corner for place in at])
+    wired = np.arange(4 * count).reshape(count, 4)
+    model = SimpleNamespace(points=points, _wired=lambda: wired, _highest=load._Model._highest)
+    averaged = SimpleNamespace(rows=np.arange(count), at=at, strain=strain)
+    core: dict[str, Any] = {"cell_mm": cell, "cell": "the part", "across_layers_pct": 0.1,
+                            "across_limit_pct": 0.481, "stretch_pct": 1.4,
+                            "stretch_limit_pct": 1.51}
+    core["near_limit"] = load._Model._near_limit(
+        model, averaged, np.arange(count), np.array([0.0, 0.0, 1.0]), core, cell)  # type: ignore[arg-type]
+    assert len(core["near_limit"]) == load.REFINE_MOST
+    assert len(core["near_limit_beyond"]) == 6
+    read = {"parts": {"leg": {"cores": [core]}}}
+    kept = load.refined(read, read, 20.0)
+    left = load.refined(read, read, 20.0, rest=True)
+    assert len(kept) == load.REFINE_MOST and len(left) == 6
+    assert all(place[3]["of"] == count for place in kept)
+    load.unrefined_said(read, left)
+    assert core["unrefined"] == {"places": 6, "most": load.REFINE_MOST}

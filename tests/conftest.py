@@ -58,6 +58,9 @@ from print_shop.env import SETTINGS_PATH, load_env, refuse_under_tests
 from print_shop.expert.client import DEFAULT_URL, URL_KEY
 from tests.live import OPT_IN, TEST_NODE, TEST_PREFIX, opted_in
 
+#: Each bench container a test starts, removed as it ends (`tests/containers.py`).
+pytest_plugins = ["tests.containers"]
+
 
 class HardwareDisarmed(RuntimeError):
     """Raised when a test tries to open a connection that could move the machine."""

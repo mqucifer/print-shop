@@ -1,0 +1,127 @@
+# The printed reads too long for a pull request's 30-minute job (mqucifer/print-shop#363, the
+# Sponsor's choice): the `printed_slow` tests, each a read as printed refined where in doubt,
+# of a tile, a boxed root, joined halves, lines along and across a bar and a slotted bar; and
+# the iterative solver's, the beam's formula at any mesh and the bar's walls and infill, which
+# ran past or within a twentieth of CI's 25 minutes once every coarse place that might reach
+# its limit was refined. Each alone on a runner's worker ran past CI's 25 minutes, or nearly.
+# Run nightly on main, and by hand on any branch (`workflow_dispatch`), in five parts of two
+# or three, two at once on a 16 GiB runner, each job 90 minutes at most and each test 85
+# (pytest-timeout), every test's time printed.
+# `scripts/check_shards.py` holds the parts to the whole; `ci.yml`'s cae-printed runs the rest
+# of `-m printed`, so each printed test runs in exactly one of the two.
+#
+# A pull request runs them on demand from its own copy of this file, as `workflow_dispatch`
+# finds a workflow only once it's on main: label it `slow-tests`, and they run when the label
+# is added and again on each push while it's on. Another label added runs nothing; a newer
+# push stops the PR's run before it.
+
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize]
+
+# A PR's runs that test share a group, so a newer push stops the one before; any other run,
+# another label's that tests nothing among them, is in a group of its own and stops none.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request' &&
+        ((github.event.action == 'labeled' && github.event.label.name == 'slow-tests') ||
+         (github.event.action == 'synchronize' &&
+          contains(github.event.pull_request.labels.*.name, 'slow-tests'))) &&
+        format('nightly-pr-{0}', github.event.pull_request.number) ||
+        format('nightly-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The two images, as `ci.yml` builds them, for amd64; nothing cached between nights.
+  image:
+    # The others need it, so they're skipped with it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'slow-tests') ||
+      (github.event.action == 'synchronize' &&
+       contains(github.event.pull_request.labels.*.name, 'slow-tests'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - id: tag
+        run: echo "tag=$(uv run python -c 'from print_shop.bench.host import IMAGE; print(IMAGE)')" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: src/print_shop/bench/image
+          platforms: linux/amd64
+          tags: ${{ steps.tag.outputs.tag }}
+          load: true
+          no-cache: true
+      - run: uv run python scripts/bench.py check
+      - run: docker save "${{ steps.tag.outputs.tag }}" | zstd -T0 -3 -o bench-image.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-image
+          path: bench-image.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  cae-image:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-image
+      - run: zstd -d --stdout bench-image.tar.zst | docker load && rm bench-image.tar.zst
+      - run: uv run python scripts/bench.py build cae
+      - run: docker save "$(uv run python -c 'from print_shop.bench.host import CAE_IMAGE; print(CAE_IMAGE)')" | zstd -T0 -3 -o cae-image.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cae-image
+          path: cae-image.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  printed-slow:
+    needs: [image, cae-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-image
+      - run: zstd -d --stdout bench-image.tar.zst | docker load && rm bench-image.tar.zst
+      - uses: actions/download-artifact@v4
+        with:
+          name: cae-image
+      - run: zstd -d --stdout cae-image.tar.zst | docker load && rm cae-image.tar.zst
+      - run: uv run python scripts/bench.py check
+      - run: uv run python scripts/check_shards.py 5 -m "cae and printed_slow and not proof"
+      - run: uv run pytest -q -m "cae and printed_slow and not proof" --shard ${{ matrix.shard }}/5 -n 2 --timeout 5100 -rps --durations=0

@@ -28,7 +28,18 @@ Nothing here changes how the bench reads anything else.
 - `search-fails`: the search for faces closer than the mesh's sag failing;
 - `unsized`: the faces found close where gmsh's triangles cross given no local size, so gmsh
   refuses them as it did (mqucifer/print-shop#346);
-- `plain`: nothing forced, `load` as the bench runs it.
+- `plain`: nothing forced, `load` as the bench runs it;
+- `iterative`: a part read as printed solved by the iterative solver from the start
+  (mqucifer/print-shop#363);
+- `wrong-rings`: each layer's core rings, as GEOS reads them from the mesh Orca slices, made
+  0.1 mm smaller all round, as a wrong reading of them would be, which the band check, held
+  to those same rings, can't see (mqucifer/print-shop#363's review);
+- `mitred`: every square edge's wedges mitred, unrefined, the reference at an edge across the
+  stress where the mitre stands, as at `load`'s own mesh;
+- `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
+  the operator's (a1): a read held to its formula at every mesh, refined or not);
+- `slow`: a second left of the read's limit, so a refined read's direct solve is projected past
+  it and solved by the iterative solver instead, corrected (mqucifer/print-shop#363).
 
 And either of these may follow MODE, for two runs read on the same meshes
 (mqucifer/print-shop#348): gmsh's high-order optimisation numbers each patch of elements it
@@ -89,6 +100,33 @@ if given[:1] in (["--keep-meshes"], ["--meshes"]):
     GmshTools.update_properties = same_meshes
 if mode == "plain":
     pass
+elif mode == "iterative":
+    # A part read as printed solved by CalculiX's iterative solver from the start, corrected to
+    # the nodes' balance (mqucifer/print-shop#363).
+    load.ITERATE_PRINTED = True
+elif mode == "unrefined":
+    load.refined = lambda fine, coarse, size, rest=False: []
+elif mode == "mitred":
+    # The physical reference at an edge across the stress: every square edge mitred, as the
+    # wedges stand it at `load`'s own mesh, read unrefined (mqucifer/print-shop#363).
+    load.refined = lambda fine, coarse, size, rest=False: []
+    setattr(importlib.import_module("bench.wedges"), "GROUP_DEGREES", 100.0)  # noqa: B010
+elif mode == "slow":
+    load._time_left = lambda: 1.0
+elif mode == "wrong-rings":
+    slices: Any = importlib.import_module("bench.slices")
+    import shapely
+
+    right = slices.layer_rings
+
+    def shrunk(*args: Any, **kwargs: Any) -> Any:
+        rings = right(*args, **kwargs)
+        shape = shapely.Polygon()
+        for ring in rings:
+            shape = shape.symmetric_difference(shapely.Polygon(ring).buffer(0))
+        return slices.rings_of(shape.buffer(-0.1))
+
+    slices.layer_rings = shrunk
 elif mode == "straight":
     solve = load._Model.solve
 

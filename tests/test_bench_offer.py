@@ -512,16 +512,32 @@ def test_a_rounds_offered_read_has_the_runs_own_limits_of_time(
     root = tmp_path / "spark"
     fake = _remote(root)
     monkeypatch.setattr(RemoteHost, "docker", lambda self: fake.docker)
-    planted = _planted(tmp_path / "work")
     met = Met(3 * GIB, 3 * GIB - 1, NEED_MB * 2**20, 2 * GIB, "meshing")
+    # A solid read: the run's own limit, and the hour it's offered.
+    planted = _planted(tmp_path / "work")
+    raw = json.loads((planted.folder / "study-assembly.json").read_text())
+    for one in raw["parts"]:
+        one.pop("print", None)
+    (planted.folder / "study-assembly.json").write_text(json.dumps(raw))
     box = Box(planted.folder, timeout=450)
     box.offers = Offers(SETTINGS)
     monkeypatch.setattr(box, "_run", lambda *a, **k: Ran(2, "verdict: NO ANSWER\n", 4.0, met=met))
-    assert box.bench(list(planted.args)).code == 0
+    box.bench(list(planted.args))
     (run,) = _runs(root)
     told = [run[k + 1] for k, word in enumerate(run) if word == "-e"]
     assert "BENCH_TIMEOUT=450" in told, "the run's own limit, as here"
     assert f"{host.OFFER}={host.TWO_PASSES}" in told, "and the hour it's offered, as here"
+    # A read as printed has the hour from the start, here and there (the Sponsor's decision on
+    # mqucifer/print-shop#363), so nothing longer to offer.
+    printed = _planted(tmp_path / "printed")
+    box = Box(printed.folder, timeout=450)
+    box.offers = Offers(SETTINGS)
+    monkeypatch.setattr(box, "_run", lambda *a, **k: Ran(2, "verdict: NO ANSWER\n", 4.0, met=met))
+    box.bench(list(printed.args))
+    assert len(_runs(root)) == 2, "it was offered"
+    run = _runs(root)[-1]
+    told = [run[k + 1] for k, word in enumerate(run) if word == "-e"]
+    assert f"BENCH_TIMEOUT={host.TWO_PASSES}" in told, "the hour, as here"
 
 
 def test_an_unexpected_error_in_the_offered_read_keeps_the_first_answer(
