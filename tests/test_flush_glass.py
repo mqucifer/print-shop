@@ -87,7 +87,7 @@ def test_a_flush_frame_is_declared_with_each_panes_laid_file_and_both_thicknesse
     capture = one.commands()[standing.HOLD]
     assert capture.endswith("--raised-faces pane_blue.step --face-play 0.25"), capture
     assert one.commands()[standing.INSERT].endswith("--pane-thickness 1"), "the body's"
-    assert standing.placed_panes([ENTRY]) == {"pane_blue.step"}
+    assert standing.prints_as([one]) == {"pane_blue.step": "pane_blue-laid.step"}
 
 
 @pytest.mark.parametrize(

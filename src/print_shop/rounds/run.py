@@ -3624,12 +3624,19 @@ class Run:
         if not fix_shape or not closing:
             reply = "`fix_shape` and `closing` each take your own words, and one is empty."
             return Judged("done", "failed", reply, "empty")
+        # The frames and panes' shape first, every fault at once, and nothing run: a flush pane
+        # where it sits prints as its laid file, so which files `on_bed` names follows from it
+        # (mqucifer/print-shop#395).
+        shaped = self._glass_shape(args.get("glass"), part, "done")
+        if isinstance(shaped, Judged):
+            return shaped
         # Every printed file's side is named, unless the request leaves it to the refinement pass
         # (mqucifer/print-shop#192): a refinement pass printed a lid skirt-down as `done` named
         # no side for it.
-        unnamed = self._no_bed_side(part, on_bed, args.get("glass"))
+        unnamed = self._no_bed_side(part, on_bed, shaped)
         if unnamed:
-            return Judged("done", "failed", self._no_bed_side_refused(unnamed), "no_bed_side")
+            reply = self._no_bed_side_refused(unnamed, shaped)
+            return Judged("done", "failed", reply, "no_bed_side")
         # Each fault named to fix first has the way taken said, before anything runs: the next
         # stop shows it beside the fault (mqucifer/print-shop#175).
         ways_wrong = self._ways_taken("done", args.get("ways"))
@@ -3640,10 +3647,11 @@ class Run:
             return Judged("done", "failed", faults.unsaid_refused(waiting), "fault_way_unsaid")
         # The frames and panes first: a settled need's files and counts follow them
         # (mqucifer/print-shop#59), so what's off the part is read against the part as it is.
-        declared = self._glass_declared(args.get("glass"), part, "done")
+        declared = self._glass_borne(shaped, "done") if self.toolset.standing else shaped
         off = self._off_part(part)
         if off:
-            return Judged("done", "failed", _off_part_refused(off), "need_off_part")
+            reply = _off_part_refused(off, self._seated_off(off, part, shaped))
+            return Judged("done", "failed", reply, "need_off_part")
         replaced = self._on_replaced(part)
         if replaced:
             return Judged("done", "failed", _on_replaced_refused(replaced), "need_on_replaced")
@@ -4041,7 +4049,7 @@ class Run:
         )
 
     def _no_bed_side(
-        self, part: list[str], on_bed: dict[str, str], given_glass: Any = None
+        self, part: list[str], on_bed: dict[str, str], glass: list[glass_checks.Glass]
     ) -> list[str]:
         """Each printed file of `part` that `on_bed` names no side for: none where the request
         leaves the side to the refinement pass, or the run is from before the request's form."""
@@ -4050,20 +4058,23 @@ class Run:
         request = (self.folder / "request.md").read_text(encoding="utf-8")
         if print_sides.left_to_the_pass(request):
             return []
-        # A flush pane where it sits isn't printed: its laid file is (mqucifer/print-shop#293).
-        placed = glass_checks.placed_panes(given_glass)
+        # A flush pane where it sits isn't printed: it prints as its laid file, which `on_bed`
+        # names (mqucifer/print-shop#293), read from the declaration once its shape is right.
+        sits = glass_checks.prints_as(glass)
         return [
             name
             for name in part
             if name not in on_bed
-            and name not in placed
+            and name not in sits
             and not name.startswith("references/")
             and Path(name).suffix.lower() in GEOMETRY
         ]
 
-    def _no_bed_side_refused(self, unnamed: list[str]) -> str:
+    def _no_bed_side_refused(self, unnamed: list[str], glass: list[glass_checks.Glass]) -> str:
         """`done`'s refusal of a printed file with no side: what an assembly and `fit-bed` say of
-        it, and to read what its first layer lies on and bridges before choosing."""
+        it, and to read what its first layer lies on and bridges before choosing. With a flush
+        frame, each pane where it sits is said as the laid file it prints as, needing no side,
+        and the whole form is shown (mqucifer/print-shop#395)."""
         rows = self._bench_rows()
         layered = print_sides.layered(self.work, print_sides.named_assemblies(rows))
         laid = downward.laid_on(
@@ -4073,7 +4084,36 @@ class Run:
             {f: (p.layers, p.assembly) for f, p in layered.items()},
             {f: (one.side, one.at_call) for f, one in print_sides.fitted(rows).items()},
         )
-        return print_sides.no_side_said(unnamed, laid)
+        said = print_sides.no_side_said(unnamed, laid)
+        sits = glass_checks.prints_as(glass)
+        if not sits:
+            return said
+        lines = [
+            f"- `{pane}`: prints as `{one}`, so it needs no side of its own."
+            for pane, one in sits.items()
+        ]
+        heading = "A flush pane where it sits is of the part and checked as it is:"
+        return "\n".join([said, heading, *lines, glass_checks.FLUSH_SHAPE])
+
+    def _seated_off(
+        self, off: list[tuple[str, str, str]], part: list[str], glass: list[glass_checks.Glass]
+    ) -> dict[str, str]:
+        """Each file a need reads off the part that's a flush pane where it sits, by the laid file
+        it prints as: as `glass` declares it now or last, or as `pieces build --flush` names a
+        laid file of the part beside it (mqucifer/print-shop#395)."""
+        known = {
+            **glass_checks.prints_as(glass_checks.load(self.state.glass)),
+            **glass_checks.prints_as(glass),
+        }
+        found: dict[str, str] = {}
+        for _, name, _ in off:
+            plain = _plain_name(name)
+            beside = glass_checks.laid_beside(plain)
+            if plain in known:
+                found[plain] = known[plain]
+            elif beside in part:
+                found[plain] = beside
+        return found
 
     def _unplaced(self, declared: list[glass_checks.Glass]) -> list[str]:
         """What a stop says of each frame `glass` declares that's read against a given file
@@ -4808,6 +4848,12 @@ class Run:
             bad = _close_problem(args.get("close"))
         if bad is not None:
             return Judged("ask", "failed", bad[1], bad[0])
+        # The frames and panes' shape before anything is drawn or read, every fault in it at
+        # once: on a design run a plan's `ask` was refused on `glass` a fault at a time, each
+        # after the bench had run (mqucifer/print-shop#395).
+        shaped = self._glass_shape(args.get("glass"), _variant_files(variants), "ask")
+        if isinstance(shaped, Judged):
+            return shaped
         ways_wrong = self._ways_taken("ask", args.get("ways"))
         if ways_wrong is not None:
             return ways_wrong
@@ -4848,10 +4894,20 @@ class Run:
         repeated = self._already_picked(stop, eyes, seen_now, plan)
         if repeated is not None:
             return Judged("ask", "failed", repeated, "already_picked")
-        drawn = list(dict.fromkeys(str(f) for v in named for f in v["files"]))
+        drawn = _variant_files(named)
         looks = self._looks(args.get("looks"), drawn, "ask")
         if isinstance(looks, Judged):
             return looks
+        # A flush frame's steps read before the sheet is drawn: a declaration the files don't
+        # bear out is refused before the slowest of the bench's work.
+        borne = (
+            self._glass_borne(shaped, "ask")
+            if args.get("glass") is not None and self.toolset.standing
+            else shaped
+        )
+        if isinstance(borne, Judged):
+            return borne
+        declared = borne
         n = self.state.asks + 1
         out = f".pictures/ask-{n}"
         sheet: str | None = None
@@ -4879,9 +4935,6 @@ class Run:
             image = paths.read_bytes_inside(self.work, sheet)
             bench_said = [line for line in done.output.splitlines() if _sheet_line(line)]
             images.append((f"{out}/sheet.png", base64.b64encode(image).decode()))
-        declared = self._glass_declared(args.get("glass"), drawn, "ask")
-        if isinstance(declared, Judged):
-            return declared
         # A file in `scratch/` is drawn, and never read as the part (mqucifer/print-shop#315).
         of_part = [f for f in drawn if not paths.in_scratch(_plain_name(f))]
         # Nor is a given file read for printing (mqucifer/print-shop#365): a need still reads it.
@@ -5227,24 +5280,34 @@ class Run:
                 return "hold_unread", holds.plan_waits(missing, sorted(self._references()))
         return None
 
-    def _glass_declared(
+    def _glass_shape(
         self, given: Any, part: list[str], tool: str
     ) -> list[glass_checks.Glass] | Judged:
-        """The frames and panes the kind's standing checks read (`standing.py`): at `done` given,
-        with every file of `part`; at `ask`, the latest given."""
+        """The frames and panes the kind's standing checks read (`standing.py`), at `done` given,
+        with every file of `part`, and at `ask`, the latest unless given. Its shape is read
+        against the files with nothing run, and refused for every fault in it at once, before
+        anything else of `done` or `ask` reads it or the bench runs (mqucifer/print-shop#395);
+        `_glass_borne` then holds a flush frame to its files and keeps it."""
         if not self.toolset.standing:
             return []
         if given is None:
             if tool == "done":
                 reply = (
                     f"Nothing was checked: `done` names the frames and panes in `glass`, as "
-                    f"{self.toolset.title}'s own checks read every pane. {glass_checks.SHAPE}"
+                    f"{self.toolset.title}'s own checks read every pane. {glass_checks.SHAPE}\n"
+                    f"{glass_checks.FLUSH_SHAPE}"
                 )
                 return Judged("done", "failed", reply, "no_glass")
             return glass_checks.load(self.state.glass)
         found = glass_checks.read(given, part, self.work, whole=tool == "done")
         if isinstance(found, str):
             return Judged(tool, "failed", found, "not_glass")
+        return found
+
+    def _glass_borne(
+        self, found: list[glass_checks.Glass], tool: str
+    ) -> list[glass_checks.Glass] | Judged:
+        """A declaration whose shape is right, kept once its files bear it out."""
         # A flush frame's thicknesses, against its files' steps (mqucifer/print-shop#293).
         if any(one.flush for one in found):
             steps = glass_checks.steps(self.box, found, self.work)
@@ -5952,25 +6015,47 @@ def _scratch_refused(key: str, name: Any) -> str:
     )
 
 
+def _variant_files(variants: list[dict[str, Any]]) -> list[str]:
+    """Every file an ask's variants name, once each, in order: what its sheet draws."""
+    found = [
+        str(f)
+        for v in variants
+        for f in (v["files"] if isinstance(v["files"], list) else [v["files"]])
+    ]
+    return list(dict.fromkeys(found))
+
+
 def _plain_name(name: str) -> str:
     return str(Path(name.removeprefix("/work/")).as_posix()).removeprefix("./")
 
 
-def _off_part_refused(off: list[tuple[str, str, str]]) -> str:
-    """`done`'s refusal of a need checked on a file that's neither printed nor given."""
+def _off_part_refused(
+    off: list[tuple[str, str, str]], seated: dict[str, str] | None = None
+) -> str:
+    """`done`'s refusal of a need checked on a file that's neither of the part nor given. A flush
+    pane's file where it sits, by its laid file in `seated`, goes back in `part`, and the whole
+    flush form is shown (mqucifer/print-shop#395)."""
+    seated = seated or {}
     lines = [
-        "Nothing was checked: a need is checked on the files that will be printed, or on the given "
+        "Nothing was checked: a need is checked on the files of the part, or on the given "
         "references, and these aren't:"
     ]
-    lines += [
-        f"- `{need}` reads `{file}`, in `{command}`, which isn't in `part` or `references/`."
-        for need, file, command in off
-    ]
+    for need, file, command in off:
+        plain = _plain_name(file)
+        line = f"- `{need}` reads `{file}`, in `{command}`, which isn't in `part` or `references/`"
+        if plain in seated:
+            line += (
+                f": it's a flush pane where it sits, which stays in `part` and is read as it "
+                f"sits, and prints as its laid file `{seated[plain]}`, so the need stands"
+            )
+        lines.append(line + ".")
     lines.append(
-        "If the file is printed, name it in `part`. Otherwise the need's check has to change, "
+        "If the file is of the part, name it in `part`. Otherwise the need's check has to change, "
         "and the needs are settled: show what you have with `ask`, and the need goes beside your "
         "question, so a person can reopen them."
     )
+    if seated:
+        lines.append(glass_checks.FLUSH_SHAPE)
     return "\n".join(lines)
 
 

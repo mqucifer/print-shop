@@ -272,20 +272,26 @@ def _either(names: tuple[str, ...]) -> str:
     return f"{', '.join(shown[:-1])} or {shown[-1]}"
 
 
-def _glass(toolset: Toolset) -> dict[str, Any]:
-    """`done`'s and `ask`'s `glass`, for a kind whose standing checks need it (`standing.py`)."""
+def _glass(toolset: Toolset, tool: str) -> dict[str, Any]:
+    """`done`'s and `ask`'s `glass`, for a kind whose standing checks need it (`standing.py`).
+    `ask`'s says both forms whole, the flush one too (mqucifer/print-shop#395), and `done`'s
+    points to it: the tool list is held to its size, and `done`'s refusals carry the form."""
     if not toolset.standing:
         return {}
+    if tool == "done":
+        said = "Required: as `ask`'s, with every file of `part`."
+        return {"glass": {"type": "array", "description": said, "items": {"type": "object"}}}
+    # Here, not at the top: `standing` reads `judge`, which reads this module.
+    from print_shop.rounds.standing import FLUSH_SHAPE
+
     return {
         "glass": {
             "type": "array",
-            "description": "Each frame and its panes, for the harness's own "
-            f"{' and '.join(f'`{c}`' for c in toolset.standing)}, which run on every pane "
-            'whatever the needs say: [{"frame": "frame.step", "panes": ["pane_1.step"], "with": '
-            '[], "pocket_z": 2.0, "clearance": 0.25, "pane_thickness": 1.6}]: a height inside the '
-            "pockets, the play round a pane and its thickness, in mm, and `with` any other part "
-            "of the frame. At `done`, every file of `part` is in it. At `ask`, optional: the "
-            "latest one is used.",
+            "description": "Each frame and its panes, for the harness's "
+            f"{', '.join(f'`{c}`' for c in toolset.standing)} on every pane: "
+            '[{"frame": "frame.step", "panes": ["pane_1.step"], "with": [], "pocket_z": 2.0, '
+            '"clearance": 0.25, "pane_thickness": 1.6}], in mm, `pocket_z` a height in the '
+            "pockets, `with` other parts. Optional: else the latest. " + FLUSH_SHAPE,
             "items": {"type": "object"},
         }
     }
@@ -501,7 +507,7 @@ def specs(toolset: Toolset = toolsets.EVERY) -> list[dict[str, Any]]:
                     "items": {"type": "string"},
                 },
                 **LOOKS,
-                **_glass(toolset),
+                **_glass(toolset, "ask"),
                 "cuts": {
                     "type": "string",
                     "description": "Cut-throughs added to each variant's row, by spaces: `z=3` "
@@ -580,7 +586,7 @@ def specs(toolset: Toolset = toolsets.EVERY) -> list[dict[str, Any]]:
             "from, one folder for each of `groups`.",
             {
                 **LOOKS,
-                **_glass(toolset),
+                **_glass(toolset, "done"),
                 **WAYS,
                 "on_bed": {
                     "type": "object",

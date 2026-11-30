@@ -37,6 +37,17 @@ stained-glass
 - no plan
 """
 CAPTURE = "capture references/frame.step pane.step"
+#: The frame given and the model's pane in it: a stained-glass `done` declares them before
+#: anything else of it is read (mqucifer/print-shop#395).
+GLASS = [
+    {
+        "frame": "references/frame.step",
+        "panes": ["pane.step"],
+        "pocket_z": 2,
+        "clearance": 0.2,
+        "pane_thickness": 1.5,
+    }
+]
 
 
 class Answers:
@@ -323,6 +334,7 @@ def test_done_refuses_a_need_checked_on_a_file_neither_printed_nor_given(tmp_pat
             on_bed=flat("pane.step"),
             fix_shape="first",
             closing="Here.",
+            glass=GLASS,
         ),
     )
     settled(run, fit)

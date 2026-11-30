@@ -2106,7 +2106,9 @@ def run_build(args: Any, report: Report) -> None:
             f"--pane-thickness {body_mm:g}`, `light {frame_file} {q}` and `thin` on each file. "
             f"`done`'s `glass` takes this frame as `glass` in the numbers has it, flush: each "
             "pane's file where it sits in `panes`, the one it prints from in `laid`, "
-            f"pane_thickness {body_mm:g}, its body's, and face_thickness {z['face_mm']:g}"
+            f"pane_thickness {body_mm:g}, its body's, and face_thickness {z['face_mm']:g}. "
+            "`part` names both of each pane's files, and `on_bed` a side for each laid file, "
+            "-z as written, and none for a pane where it sits, which prints as its laid file"
         )
     if refitted:
         report.note(
