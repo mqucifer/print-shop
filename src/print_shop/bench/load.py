@@ -2182,9 +2182,10 @@ class _Model:
         try:
             for run in range(1 + CORRECTIONS):
                 job = path if run == 0 else path.with_name(f"{path.stem}_{run}.inp")
-                solving = time.time()
                 if run and own is None and self.unfactored is None:
                     own = self._own_factor(fea, path)
+                # Each solve's own time: the factor's assembly and factorising are its own.
+                solving = time.time()
                 if run and own is not None and self._replayed(fea, job, text, own, left):
                     self._factored(time.time() - solving)
                 else:
