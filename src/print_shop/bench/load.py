@@ -2179,6 +2179,7 @@ class _Model:
         self.own_factor: dict[str, Any] | None = None
         self.factored_at: tuple[np.ndarray, np.ndarray] = (np.zeros(0, int), np.zeros(0, int))
         self.factored_nodes = np.zeros(0, dtype=np.int64)
+        self.factored_reaction: tuple[list[int], factor.Reaction] | None = None
         try:
             for run in range(1 + CORRECTIONS):
                 job = path if run == 0 else path.with_name(f"{path.stem}_{run}.inp")
@@ -2247,6 +2248,8 @@ class _Model:
             if corrected and self.unfactored
             else ""
         )
+        if corrected:
+            how += self._nearly_singular()
         # To three figures, so a residual a hair over its bound doesn't read as on it.
         self.iterated = (
             f"{why} and corrected {corrected} time(s), each time for what was left "
@@ -2337,8 +2340,16 @@ class _Model:
                 raise factor.Unused(
                     f"load's stiffness has {int(free.sum()):,} equations, and CalculiX's "
                     f"{equations:,}")
+            # K's own rows at the held faces' nodes, as CalculiX prints their reaction, kept to
+            # hold K to it at each correction (`_replayed`).
+            held = sorted(self.held_force)
+            checked = np.full(free.shape, -1, dtype=np.int64)
+            checked[[self.row[n] for n in held]] = np.arange(3 * len(held)).reshape(-1, 3)
             with step(f"load's own stiffness, {equations:,} equations, {entries:,} entries"):
-                arrays = self._stiffness(index, entries)
+                stiffness = self._stiffness(index, entries, checked)
+                arrays = stiffness.arrays()
+                reaction = stiffness.reaction()
+            del stiffness
             assembled_s = time.time() - began
             give_back()
             with step(f"load's own factor of its stiffness, {entries:,} entries"):
@@ -2352,20 +2363,22 @@ class _Model:
         node_of[list(self.row.values())] = list(self.row.keys())
         self.factored_at = (at_rows, at_axes)
         self.factored_nodes = node_of[at_rows]
+        self.factored_reaction = (held, reaction)
         self.own_factor = {
             "equations": equations, "entries": entries, "factor_entries": own.nnz,
             "assembled_s": round(assembled_s, 2), "factor_s": own.factor_s,
-            "corrections_s": [],
+            "rcond": float(f"{own.rcond:.3e}"), "nearly_singular": own.rcond < factor.RCOND,
+            "corrections_s": [], "reaction_apart": [],
         }  # fmt: skip
         return own
 
-    def _stiffness(self, index: np.ndarray,
-                   entries: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """K's lower triangle as CSC (`factor.Stiffness`), over `index`'s equations, from each
+    def _stiffness(self, index: np.ndarray, entries: int,
+                   checked: np.ndarray | None = None) -> factor.Stiffness:
+        """K's lower triangle (`factor.Stiffness`), over `index`'s equations, from each
         element's own stiffness and each wedge's, as the balance reads them; held to CalculiX's
-        own count of its `entries`."""
+        own count of its `entries`. With `checked`, its rows there kept too (`Stiffness`)."""
         wired, wedged = self._wired(), self._wedge_wired()
-        stiffness = factor.Stiffness(index, [wired, wedged])
+        stiffness = factor.Stiffness(index, [wired, wedged], checked)
         if len(stiffness.keys) != entries:
             raise factor.Unused(
                 f"load's stiffness has {len(stiffness.keys):,} entries, and CalculiX's "
@@ -2378,7 +2391,20 @@ class _Model:
             rows = wedged[start : start + GROUP]
             stiffness.add(rows, wedges.stiffness(
                 self.points[rows], self.wedge_tensor[start : start + GROUP]))
-        return stiffness.arrays()
+        return stiffness
+
+    def _nearly_singular(self) -> str:
+        """The reply's note, after how the corrections were solved, where load's own K was
+        factorised and is nearly singular (`factor.RCOND`); nothing otherwise."""
+        made = self.own_factor
+        if made is None or not made["nearly_singular"]:
+            return ""
+        return (
+            "; load's stiffness is nearly singular, as a part all but free to move makes it: "
+            f"CHOLMOD's estimate of its reciprocal condition is {made['rcond']:.1e}, under the "
+            f"{factor.RCOND:g} that's said, and each correction is held to the balance all the "
+            "same"
+        )
 
     def _factored(self, took: float) -> None:
         """A correction solved on `load`'s own factor, and how long it and its replay took."""
@@ -2413,10 +2439,40 @@ class _Model:
             if not factor.printed_agrees(printed[rows, axes], moved):
                 raise factor.Unused(
                     "CalculiX's seven figures of the correction aren't the movement it was given")
+            self._reaction_agrees(job, moved)
         except factor.Unused as unused:
             self.unfactored = str(unused)
             return False
         return True
+
+    def _reaction_agrees(self, job: Path, moved: np.ndarray) -> None:
+        """K held to CalculiX's own stiffness where nothing else holds it (mqucifer/print-shop#409's
+        review): the balance K is solved to (`_unbalanced`) reads each element's force by the
+        same formulas K is assembled from, so a K wrong the same way would balance. CalculiX's
+        reaction at each of the held faces' nodes, which it prints from its own elements for the
+        movement it was given (`replay_input`), is held to K·x there, from K's own rows,
+        within `factor.REACTION` of the largest (`factor.reaction_apart`); where it isn't,
+        `factor.Unused` says how far."""
+        if self.factored_reaction is None:
+            raise factor.Unused("load's stiffness kept no rows at the held faces to check it by")
+        held, reaction = self.factored_reaction
+        try:
+            _, printed = _reaction(str(job.with_suffix(".dat")))
+            theirs = np.array([printed[n] for n in held])
+        except (NoAnswer, KeyError) as exc:
+            raise factor.Unused(
+                "CalculiX didn't print the held faces' reaction to the correction's movement"
+            ) from exc
+        # The movement as the replay gives it CalculiX, to thirteen figures.
+        given = np.array([float(f"{v:.12e}") for v in moved.tolist()])
+        apart = factor.reaction_apart(theirs, reaction.times(given))
+        if self.own_factor is not None:
+            self.own_factor["reaction_apart"].append(float(f"{apart:.3e}"))
+        if not apart <= factor.REACTION:
+            raise factor.Unused(
+                f"CalculiX's reaction at the held faces to the correction's movement is "
+                f"{apart:.2e} of the largest from load's stiffness's, more than the "
+                f"{factor.REACTION:g} it's held to, so that stiffness isn't CalculiX's")
 
     def _wired(self) -> np.ndarray:
         """Each element's nodes as rows, its corners first and then `MIDS`' mid-side nodes,
@@ -3768,11 +3824,13 @@ def step(what: str) -> Iterator[None]:
     as it begins, with the container's memory, so a command killed for memory says where it was
     (`progress`, mqucifer/print-shop#336). As it ends, what FreeCAD cached of the faces it read
     is let go (`forget`), and what was freed is given back to the kernel, for the steps after it
-    and the solvers they start (`cae.give_back`)."""
+    and the solvers they start (`cae.give_back`). Why `load`'s own factor isn't used
+    (`factor.Unused`) is a reason it gives itself too, which its caller answers by leaving the
+    corrections to CalculiX (`_own_factor`), not a stop (mqucifer/print-shop#409's review)."""
     try:
         with progress.step(what):
             yield
-    except NoAnswer:
+    except (NoAnswer, factor.Unused):
         raise
     except MemoryError as met:
         # Python's own allocation failed: the whole unread for memory (mqucifer/print-shop#376),

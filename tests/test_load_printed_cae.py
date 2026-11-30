@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from print_shop.bench import as_printed, classify, host, infill, load
+from print_shop.bench import as_printed, classify, factor, host, infill, load
 from print_shop.bench.assembly import MATERIALS
 from print_shop.bench.printed import Settings
 
@@ -379,10 +379,65 @@ def test_the_corrections_on_load_s_own_factor_read_as_calculix_s_own_do(cae: Any
     assert all(s["own_factor"] and len(s["own_factor"]["corrections_s"]) == len(s["residuals"]) - 1
                and s["residuals"][-1] <= load.RESIDUAL for s in steps), steps  # fmt: skip
     assert all(s["own_factor"] is None for s in again.numbers["steps"])
+    # K held to CalculiX's reaction at the held faces at every correction, and not nearly
+    # singular (mqucifer/print-shop#409's review).
+    assert all(0 < a <= factor.REACTION for s in steps for a in s["own_factor"]["reaction_apart"])
+    assert all(len(s["own_factor"]["reaction_apart"]) == len(s["own_factor"]["corrections_s"])
+               and s["own_factor"]["rcond"] >= factor.RCOND
+               and not s["own_factor"]["nearly_singular"] for s in steps), steps  # fmt: skip
+    assert "nearly singular" not in own.text
     for part, theirs in again.numbers["parts"].items():
         for key in ("across_layers_pct", "stretch_pct"):
             assert own.numbers["parts"][part][key] == pytest.approx(theirs[key], rel=1e-9)
     joint, theirs = own.numbers["joints"]["root+tip"], again.numbers["joints"]["root+tip"]
+    for key in ("force_n", "moment_nmm"):
+        assert joint[key] == pytest.approx(theirs[key], abs=SAVED_PLACE), key
+    assert joint["bolt_pull_n"] == pytest.approx(theirs["bolt_pull_n"], rel=1e-6)
+
+
+#: Why CHOLMOD can't factorise a K that isn't positive definite, as the reply says it.
+NOT_DEFINITE = ("its stiffness isn't positive definite, as a held body's is: CHOLMOD found it "
+                "singular or indefinite, so it has no factor")  # fmt: skip
+
+
+@pytest.mark.parametrize("mode", ["indefinite-k", "singular-k", "wrong-k"])
+def test_a_stiffness_that_isn_t_calculix_s_leaves_the_corrections_to_calculix(
+    cae: Any, mode: str
+) -> None:
+    """mqucifer/print-shop#409's review: the halves bolted, with `load`'s own K made indefinite,
+    singular, or wrong by a part in a hundred in every element, the held faces' rows too, as a
+    K wrong the same way as the balance would be (`load_forced.py`). CHOLMOD refuses the first
+    two, and the third is factorised and balances, but CalculiX's reaction at the held faces to
+    the first correction's movement isn't K's. Each pass's corrections are then CalculiX's own,
+    and the reply reads as with CalculiX's own corrections asked for, every figure, but for
+    saying why."""
+    wrong = forced(cae, mode, "load", "load/printed-two.json", *TIP)
+    again = forced(cae, "ccx-corrections", "load", "load/printed-two.json", *TIP)
+    assert wrong.verdict == again.verdict == "OK", wrong.text + again.text
+    steps = wrong.numbers["steps"]
+    assert steps and all(len(s["residuals"]) > 1 for s in steps), steps
+    for one in steps:
+        made = one["own_factor"]
+        if mode == "wrong-k":
+            assert made["corrections_s"] == [], one
+            assert made["reaction_apart"] == [pytest.approx(0.01, rel=0.01)], one
+            assert re.fullmatch(
+                r"CalculiX's reaction at the held faces to the correction's movement is "
+                r"\S+ of the largest from load's stiffness's, more than the \S+ it's held to, "
+                r"so that stiffness isn't CalculiX's", one["unfactored"]), one  # fmt: skip
+        else:
+            assert made is None and one["unfactored"] == NOT_DEFINITE, one
+    text = wrong.text
+    for why in {s["unfactored"] for s in steps}:
+        said = f", each solved by CalculiX again, as {why}"
+        assert said in text, text
+        text = text.replace(said, "")
+    assert "own factor" not in text
+    assert unread(text) == unread(again.text)
+    for part, theirs in again.numbers["parts"].items():
+        for key in ("across_layers_pct", "stretch_pct"):
+            assert wrong.numbers["parts"][part][key] == pytest.approx(theirs[key], rel=1e-9)
+    joint, theirs = wrong.numbers["joints"]["root+tip"], again.numbers["joints"]["root+tip"]
     for key in ("force_n", "moment_nmm"):
         assert joint[key] == pytest.approx(theirs[key], abs=SAVED_PLACE), key
     assert joint["bolt_pull_n"] == pytest.approx(theirs["bolt_pull_n"], rel=1e-6)

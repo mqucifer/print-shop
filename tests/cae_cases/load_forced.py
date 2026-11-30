@@ -42,6 +42,13 @@ Nothing here changes how the bench reads anything else.
   before mqucifer/print-shop#409, not on `load`'s own factor of its stiffness;
 - `stiffness`: `load`'s own K, assembled for its corrections' factor, compared with CalculiX's,
   stored by CalculiX from the same input, at each pass (mqucifer/print-shop#409);
+- `indefinite-k`, `singular-k`: `load`'s own K for its corrections' factor made indefinite,
+  its first equation's diagonal turned negative, or singular, its first equation's column and
+  row nought, so CHOLMOD can't factorise it (mqucifer/print-shop#409's review);
+- `wrong-k`: every element's stiffness in `load`'s own K, its held faces' rows too, a part in a
+  hundred too stiff, as a K wrong the same way as the balance it's solved to would be: CHOLMOD
+  factorises it and each correction balances, and only CalculiX's own reaction at the held
+  faces tells it isn't CalculiX's (mqucifer/print-shop#409's review);
 - `slow`: a second left of the read's limit, so a refined read's direct solve is projected past
   it and solved by the iterative solver instead, corrected (mqucifer/print-shop#363).
 
@@ -152,7 +159,7 @@ elif mode == "stiffness":
             self.element_tensor = written(self.element_tensor, 9)
         if len(self.wedge_tensor):
             self.wedge_tensor = written(self.wedge_tensor, 9)
-        as_written = sp.csc_array(self._stiffness(index, mine.nnz), shape=(n, n))
+        as_written = sp.csc_array(arrays(self._stiffness(index, mine.nnz)), shape=(n, n))
         self.points, self.element_tensor, self.wedge_tensor = kept
         job = path.with_name(f"{path.stem}_k.inp")
         job.write_text(factor.matrix_input(path.read_text()))
@@ -177,6 +184,23 @@ elif mode == "stiffness":
         return own
 
     load._Model._own_factor = compared
+elif mode in ("indefinite-k", "singular-k", "wrong-k"):
+    # `load`'s own K made wrong as it's assembled, where its stiffness is CalculiX's own.
+    assemble = load._Model._stiffness
+
+    def made_wrong(self: Any, *given: Any) -> Any:
+        stiffness = assemble(self, *given)
+        if mode == "wrong-k":
+            stiffness.values *= 1.01
+            stiffness._checked = [(r, c, v * 1.01) for r, c, v in stiffness._checked]
+        elif mode == "indefinite-k":
+            # Its keys are by column, then row: the first is the first equation's diagonal.
+            stiffness.values[0] = -stiffness.values[0]
+        else:
+            stiffness.values[stiffness.keys < stiffness.n] = 0.0
+        return stiffness
+
+    load._Model._stiffness = made_wrong
 elif mode == "unrefined":
     load.refined = lambda fine, coarse, size, rest=False: []
 elif mode == "mitred":

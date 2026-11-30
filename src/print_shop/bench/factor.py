@@ -29,9 +29,16 @@ runs), so the stiffness is factorised once here:
   reading is read from CalculiX's own files, as before; only the movement it's given is solved
   here. Its seven figures are checked against the solve (`printed_agrees`).
 
-Every step that can't be done (K not CalculiX's in size, the factor not fitting, a solve not
-balancing, a replay not printing what it was given) leaves the correction to CalculiX as before,
-and the reply says which solved it.
+- K is held to CalculiX's own stiffness at every correction (`Reaction`, `REACTION`): the
+  balance each correction is solved to reads the elements' forces by the same formulas K is
+  assembled from, so a K wrong the same way would balance. CalculiX's reaction at the held
+  faces' nodes, printed by the replay from its own elements, is held to K·x there, from K's own
+  rows at those nodes.
+
+Every step that can't be done (K not CalculiX's in size, or not positive definite, the factor
+not fitting, a solve not balancing, a replay not printing what it was given, or its reaction
+not K's) leaves the correction to CalculiX as before, and the reply says which solved it and
+why. Where K is factorised and nearly singular (`RCOND`), the reply says so.
 """
 
 from __future__ import annotations
@@ -55,6 +62,18 @@ SOLVED = 1e-9
 #: has left that it keeps back, for CalculiX's run beside it, which solves nothing but holds the
 #: mesh and its results.
 MARGIN = 0.25
+#: K is held to CalculiX's own stiffness at each correction (`load._Model._reaction_agrees`):
+#: CalculiX's reaction at each of the held faces' nodes, printed for the movement it's given,
+#: against K·x there, the furthest by length within this share of the largest
+#: (`reaction_apart`). CalculiX prints each force to seven figures, a part in two million of
+#: each, and the planted halves' four passes agreed to 8e-8 to 3.4e-7; held at 1e-5, thirty
+#: times that, where a K a part in a hundred wrong is a thousand times over it.
+REACTION = 1e-5
+#: K is said to be nearly singular where CHOLMOD's estimate of its reciprocal condition
+#: (`cholmod_rcond`: its factor's least diagonal over its largest, squared) is under this: a
+#: solve on its factor keeps about four of its sixteen figures before it's refined. The planted
+#: halves' passes are 1.6e-4 to 8e-4.
+RCOND = 1e-12
 #: Each factor entry's bytes, CHOLMOD's float64 and its supernodes' integers, held at 9.
 FACTOR_ENTRY = 9
 #: Each of K's entries' bytes as it's assembled in `load`'s own process: its key, its place and
@@ -91,10 +110,15 @@ class Stiffness:
     """K's lower triangle over the movements not held, as CHOLMOD takes it (CSC), assembled from
     each element's stiffness. `index[row, axis]` is each node's movement's equation, or -1 where
     it's held; `wirings` each kind of element's nodes as rows, its pattern made from them before
-    any stiffness is worked out, so each is added in place (`add`)."""
+    any stiffness is worked out, so each is added in place (`add`). `checked[row, axis]`, where
+    it's given, numbers the movements K's own rows are kept for, held or not (`Reaction`): the
+    held faces' nodes', whose force CalculiX prints."""
 
-    def __init__(self, index: np.ndarray, wirings: list[np.ndarray]) -> None:
+    def __init__(self, index: np.ndarray, wirings: list[np.ndarray],
+                 checked: np.ndarray | None = None) -> None:  # fmt: skip
         self.index = index
+        self.checked = checked
+        self._checked: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         self.n = int(index.max()) + 1 if index.size else 0
         # Each pair of nodes in an element together, once, as one key; then each pair's
         # movements not held, the lower triangle's, by column, then row.
@@ -120,12 +144,59 @@ class Stiffness:
         keys = (column.astype(np.int64) * self.n + row)[kept]
         at = np.searchsorted(self.keys, keys)
         np.add.at(self.values, at, stiffness.reshape(count, 3 * many, 3 * many)[kept])
+        if self.checked is None:
+            return
+        mine = self.checked[rows].reshape(count, 3 * many)
+        touching = (mine >= 0).any(axis=1)
+        if not touching.any():
+            return
+        mine, equation = mine[touching], equation[touching]
+        whole = stiffness.reshape(count, 3 * many, 3 * many)[touching]
+        rows_of = np.broadcast_to(mine[:, :, None], whole.shape)
+        columns_of = np.broadcast_to(equation[:, None, :], whole.shape)
+        kept = (rows_of >= 0) & (columns_of >= 0)
+        self._checked.append((rows_of[kept], columns_of[kept], whole[kept]))
+
+    def reaction(self) -> Reaction:
+        """K's rows kept for the `checked` movements, each over every equation."""
+        if not self._checked:
+            raise Unused("no element of the stiffness touches the held faces' nodes")
+        rows, columns, values = (np.concatenate(k) for k in zip(*self._checked, strict=True))
+        assert self.checked is not None
+        return Reaction(rows, columns, values, int(self.checked.max()) + 1)
 
     def arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """K as CSC: its values, each one's row and each column's start."""
         column, row = np.divmod(self.keys, self.n)
         starts = np.searchsorted(column, np.arange(self.n + 1))
         return self.values, row.astype(np.int32), starts.astype(np.int64)
+
+
+class Reaction:
+    """K's own rows at some of the nodes, each axis held or not, over the equations (COO, the
+    same entry summed where it comes again): K·x there is the force the elements put on those
+    nodes for the movement x, which is what CalculiX prints as their reaction."""
+
+    def __init__(self, rows: np.ndarray, columns: np.ndarray, values: np.ndarray,
+                 count: int) -> None:  # fmt: skip
+        self.rows, self.columns, self.values, self.count = rows, columns, values, count
+
+    def times(self, moved: np.ndarray) -> np.ndarray:
+        """K·x at the checked movements, as `[node, axis]`, for `moved`, each equation's."""
+        found = np.bincount(self.rows, weights=self.values * moved[self.columns],
+                            minlength=self.count)  # fmt: skip
+        return found.reshape(-1, 3)
+
+
+def reaction_apart(printed: np.ndarray, ours: np.ndarray) -> float:
+    """How far CalculiX's printed reaction at each node is from K·x there, `[node, axis]` each:
+    the furthest by length, as a share of the largest printed by length; 0 where it's nought and
+    so is ours, and infinite where only CalculiX's is."""
+    largest = float(np.linalg.norm(printed, axis=1).max()) if len(printed) else 0.0
+    apart = float(np.linalg.norm(printed - ours, axis=1).max()) if len(printed) else 0.0
+    if largest == 0:
+        return 0.0 if apart == 0 else float("inf")
+    return apart / largest
 
 
 def _with_densities(head: str) -> str:
@@ -221,7 +292,8 @@ def _rss() -> int:
 class Factor:
     """CHOLMOD's factor of K, in a process of its own, and each correction's load solved on it.
     `stiffness` is K as `Stiffness.arrays` gives it, written to `folder` for the process;
-    `room` what the container has left, in bytes (`cae.room`), or None off it."""
+    `room` what the container has left, in bytes (`cae.room`), or None off it. `rcond` is
+    CHOLMOD's estimate of K's reciprocal condition, from its factor."""
 
     def __init__(self, folder: Path, stiffness: tuple[np.ndarray, np.ndarray, np.ndarray],
                  room: int | None, first_to_go: Any = None) -> None:  # fmt: skip
@@ -240,27 +312,48 @@ class Factor:
                 env={**os.environ, "OMP_NUM_THREADS": THREADS, "OPENBLAS_NUM_THREADS": THREADS},
                 preexec_fn=first_to_go,
             )  # fmt: skip
-        ready = self._answer()
-        for name in ("values", "rows", "starts"):
-            (folder / f"stiffness-{name}.npy").unlink(missing_ok=True)
-        if "refused" in ready:
+        try:
+            ready = self._answer()
+            if "refused" in ready:
+                raise Unused(str(ready["refused"]))
+            self.n, self.nnz = int(ready["n"]), int(ready["nnz"])
+            self.factor_s = float(ready["factor_s"])
+            self.rcond = float(ready["rcond"])
+        except (Unused, KeyError, TypeError, ValueError) as exc:
             self.close()
-            raise Unused(str(ready["refused"]))
-        self.n, self.nnz = int(ready["n"]), int(ready["nnz"])
-        self.factor_s = float(ready["factor_s"])
+            if isinstance(exc, Unused):
+                raise
+            raise Unused(f"the factor's own process answered without its size: {exc!r}") from exc
+        finally:
+            for name in ("values", "rows", "starts"):
+                (folder / f"stiffness-{name}.npy").unlink(missing_ok=True)
 
     def _answer(self) -> dict[str, Any]:
+        """The process's next answer, one JSON object a line; anything else on its line is no
+        answer, and what it said on stderr is said with why."""
         stdout: IO[str] | None = self.process.stdout
         line = stdout.readline() if stdout is not None else ""
         if not line:
             code = self.process.wait()
-            said = self.said.read_text()[-300:] if self.said.exists() else ""
             raise Unused(
                 "the factor's own process ended"
                 + (" as the kernel stopped it for memory" if code == -9 else f" ({code})")
-                + (f": {said.strip()}" if said.strip() else "")
+                + self._said()
             )
-        return dict(json.loads(line))
+        try:
+            answer = json.loads(line)
+        except json.JSONDecodeError:
+            answer = None
+        if not isinstance(answer, dict):
+            raise Unused(f"the factor's own process answered {line.strip()[:200]!r}, which isn't "
+                         "an answer" + self._said())  # fmt: skip
+        return answer
+
+    def _said(self) -> str:
+        """The end of what the process said on stderr, CHOLMOD's own words among it, after a
+        colon; nothing where it said nothing."""
+        said = self.said.read_text()[-300:].strip() if self.said.exists() else ""
+        return f": {said}" if said else ""
 
     def solve(self, load: np.ndarray) -> np.ndarray:
         """The movement of each equation under `load`, each equation's force."""
@@ -294,15 +387,20 @@ class Factor:
             self.process.stdout.close()
 
 
-def _say(**what: Any) -> None:
-    print(json.dumps(what), flush=True)
+def _say(answers: IO[str], **what: Any) -> None:
+    answers.write(json.dumps(what) + "\n")
+    answers.flush()
 
 
 def _main(folder: str, room: int | None) -> None:
     """The factor's own process: K read and factorised, then each load asked for on stdin
-    solved, until stdin closes."""
+    solved, until stdin closes. Its answers go on what was its stdout, and that is its stderr
+    from the start: CHOLMOD's C library prints its warnings to stdout, which `Factor` would
+    read as an answer."""
+    answers = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
     import scipy.sparse as sp
-    from sksparse.cholmod import CholeskyFactor
+    from sksparse.cholmod import CholeskyFactor, CholmodError, CholmodNotPositiveDefiniteError
 
     start = _rss()
     values, rows, starts = (np.load(Path(folder) / f"stiffness-{name}.npy")
@@ -311,20 +409,32 @@ def _main(folder: str, room: int | None) -> None:
     lower = sp.csc_array((values, rows, starts), shape=(n, n))
     diagonal = lower.diagonal()
     began = time.time()
-    # K's lower triangle, as `lower=True` reads it: scikit-sparse 0.5.1, given its upper one
-    # and `lower=False`, factorises its diagonal alone (tried in the image).
-    factor = CholeskyFactor(lower, lower=True, supernodal_mode="supernodal")
-    need = FACTOR_ENTRY * int(factor.nnz)
-    if room is not None:
-        left = (1 - MARGIN) * room - (_rss() - start)
-        if need > left:
-            _say(refused=(
-                f"its factor, {int(factor.nnz):,} entries, takes about {need / 2**30:.2f} GiB, "
-                f"and the container's memory has {max(left, 0) / 2**30:.2f} GiB for it, by its "
-                "own count, less a quarter kept for CalculiX beside it"))
-            return
-    factor.factorize(lower)
-    _say(n=n, nnz=int(factor.nnz), factor_s=round(time.time() - began, 2))
+    try:
+        # K's lower triangle, as `lower=True` reads it: scikit-sparse 0.5.1, given its upper one
+        # and `lower=False`, factorises its diagonal alone (tried in the image).
+        factor = CholeskyFactor(lower, lower=True, supernodal_mode="supernodal")
+        need = FACTOR_ENTRY * int(factor.nnz)
+        if room is not None:
+            left = (1 - MARGIN) * room - (_rss() - start)
+            if need > left:
+                _say(answers, refused=(
+                    f"its factor, {int(factor.nnz):,} entries, takes about {need / 2**30:.2f} "
+                    f"GiB, and the container's memory has {max(left, 0) / 2**30:.2f} GiB for it, "
+                    "by its own count, less a quarter kept for CalculiX beside it"))
+                return
+        factor.factorize(lower)
+        rcond = float(factor.rcond)
+    except CholmodNotPositiveDefiniteError:
+        # Singular or indefinite: CHOLMOD can't tell which. The column it stopped at is in its
+        # own order, not K's, so it isn't named.
+        _say(answers, refused=(
+            "its stiffness isn't positive definite, as a held body's is: CHOLMOD found it "
+            "singular or indefinite, so it has no factor"))
+        return
+    except CholmodError as exc:
+        _say(answers, refused=f"CHOLMOD didn't factorise its stiffness: {exc}")
+        return
+    _say(answers, n=n, nnz=int(factor.nnz), factor_s=round(time.time() - began, 2), rcond=rcond)
 
     def times(x: np.ndarray) -> np.ndarray:
         # K x, from its lower triangle alone.
@@ -338,11 +448,11 @@ def _main(folder: str, room: int | None) -> None:
         size = float(np.linalg.norm(load))
         left = float(np.linalg.norm(load - times(moved))) / size if size else 0.0
         if not np.isfinite(left) or left > SOLVED:
-            _say(refused=f"its solve on the factor left {left:.2e} of its load unbalanced, "
-                         f"more than the {SOLVED:g} it's held to")  # fmt: skip
+            _say(answers, refused=f"its solve on the factor left {left:.2e} of its load "
+                                  f"unbalanced, more than the {SOLVED:g} it's held to")  # fmt: skip
             continue
         np.save(asked["moved"], moved)
-        _say(solved=left)
+        _say(answers, solved=left)
 
 
 if __name__ == "__main__":

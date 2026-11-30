@@ -5,6 +5,8 @@ holds them to, without CalculiX. The factor itself, and a read as printed throug
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -139,7 +141,10 @@ def test_k_is_each_element_s_stiffness_summed_over_the_movements_not_held() -> N
         some = some + some.transpose(0, 2, 1)
         some[0, 0, :] = some[0, :, 0] = 0.0
         blocks.append((wiring, some.reshape(len(wiring), many, 3, many, 3)))
-    stiffness = factor.Stiffness(index, [first, second])
+    # K's own rows kept at nodes 0, held, and 3, held on one axis, as at a held face's.
+    checked = np.full((nodes, 3), -1)
+    checked[[0, 3]] = np.arange(6).reshape(2, 3)
+    stiffness = factor.Stiffness(index, [first, second], checked)
     whole = np.zeros((nodes * 3, nodes * 3))
     pattern = np.zeros_like(whole, dtype=bool)
     for wiring, some in blocks:
@@ -159,6 +164,45 @@ def test_k_is_each_element_s_stiffness_summed_over_the_movements_not_held() -> N
     assert np.allclose(lower, np.tril(reduced), rtol=0, atol=1e-12)
     assert len(values) == int(np.tril(shape).sum())
     assert all((np.diff(rows[starts[c] : starts[c + 1]]) > 0).all() for c in range(n))
+    # K·x at the checked nodes, every axis, held or not, over the movements not held.
+    moved = rng.normal(size=n)
+    at = np.concatenate([np.arange(3), 9 + np.arange(3)])
+    assert np.allclose(stiffness.reaction().times(moved), (whole[np.ix_(at, free)] @ moved)
+                       .reshape(2, 3), rtol=0, atol=1e-12)  # fmt: skip
+    with pytest.raises(factor.Unused, match="touches the held faces"):
+        factor.Stiffness(index, [second], np.where(np.arange(nodes)[:, None] == 0, 0, -1)
+                         * np.ones((1, 3), dtype=int)).reaction()  # fmt: skip
+
+
+def test_calculix_s_reaction_is_held_to_k_s_by_its_largest() -> None:
+    """The furthest node's difference by length, as a share of the largest node's reaction by
+    length: a held node carrying little is held to the largest's scale, not its own."""
+    printed = np.array([[3.0, 4.0, 0.0], [0.0, 0.0, 1e-3]])
+    assert factor.reaction_apart(printed, printed) == 0.0
+    assert factor.reaction_apart(printed, printed + [[0, 0, 0], [0, 0, 5e-5]]) == (
+        pytest.approx(1e-5))
+    assert factor.reaction_apart(printed, printed * 1.01) == pytest.approx(0.01)
+    assert factor.reaction_apart(np.zeros((2, 3)), np.zeros((2, 3))) == 0.0
+    assert factor.reaction_apart(np.zeros((2, 3)), printed) == float("inf")
+
+
+def test_a_line_from_the_factor_s_process_that_isn_t_an_answer_leaves_it_to_calculix(
+    tmp_path: Path,
+) -> None:
+    """mqucifer/print-shop#409's review: CHOLMOD's C library prints its warnings on stdout. A
+    line that isn't a JSON object is no answer, and why says what it was and what the process
+    said on stderr, so CalculiX solves the corrections as before."""
+    said = tmp_path / "factor.said"
+    said.write_text("Traceback: CholmodNotPositiveDefiniteError\n")
+    for line in ("CHOLMOD warning: matrix not positive definite", "[1, 2]", "nan"):
+        own = factor.Factor.__new__(factor.Factor)
+        own.said = said
+        own.process = subprocess.Popen([sys.executable, "-c", f"print({line!r})"],
+                                       stdout=subprocess.PIPE, text=True)  # fmt: skip
+        with pytest.raises(factor.Unused, match="isn't an answer: Traceback") as found:
+            own._answer()
+        assert repr(line) in str(found.value)
+        own.close()
 
 
 def test_each_row_s_node_and_axis_are_read(tmp_path: Path) -> None:
