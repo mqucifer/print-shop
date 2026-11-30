@@ -97,6 +97,9 @@ FRESH_SEND_BACK = "send_back"
 DECIDED = (APPROVED, CLOSED)
 #: Stops, which wait for a person and aren't endings. `met` waits for approval.
 WAITING = ("questions", "ask", MET)
+#: A drafted ask past its limit unsent, in calls or compactions (`Limits.ask_unsent_calls`,
+#: mqucifer/print-shop#410).
+ASK_UNSENT = "ask_unsent"
 #: Who a note is from, unless a person says.
 NOTE_FROM = "the people running this"
 #: Each check's latest tries a conversation started again from the record is given: the rest
@@ -125,6 +128,20 @@ VARIANT = re.compile(r"[A-Za-z0-9_-]{1,24}")
 #: `eval-change-2` ask 4 drew A and B in one picture, and the pick "A" was refused, as a picture's
 #: picks are yes or none (mqucifer/print-shop#66).
 LETTERED = re.compile(r"\b([A-H])\b[^?]*?\bor\s+\(?([A-H])\b")
+#: What `set_aside`'s refusal of a need's or the kind's own check says to do instead
+#: (mqucifer/print-shop#410). On a design run an operator's answer said to set aside one of the
+#: kind's own checks, the refusal said only that it couldn't be, and the model drafted its stop
+#: and went round the check for hours without sending it.
+AT_THE_STOP = (
+    "A held check doesn't hold back a stop: send it with `ask` and `send_ask`, and the check goes "
+    "beside the question as it stands. Whether it's wrong is a person's to rule on there, in the "
+    "pick, and their ruling is shown with it from then on. If you think the check reads the part "
+    "wrongly, say so in the question."
+)
+RULED_ALREADY = (
+    "A person has ruled on it: {said}. It stays shown with that ruling, and needs nothing more "
+    "from you: go on, or send the stop."
+)
 #: A failing need's bench text shown in the reply.
 FAILURE_CHARS = 4000
 #: The default views on an `ask`'s sheet and on the sheet at approval, and each picture's side.
@@ -275,6 +292,17 @@ class State:
     # person at a resume, never by the model (mqucifer/print-shop#400). None reads at
     # `capture`'s own.
     glass_lips: dict[str, Any] | None = None
+    # Each ruling a person made in a pick on a held check (`holding.Ruling`,
+    # mqucifer/print-shop#410): the check as they named it, who, their words and the ask. It
+    # stays shown with the check, and the model is told it needs nothing more.
+    rulings: list[dict[str, Any]] = field(default_factory=list)
+    # Each held check dropped as its files are gone, once a stop has said so: its command, files
+    # and latest try's call (`holding.key_of`).
+    gone_shown: list[list[Any]] = field(default_factory=list)
+    # Since when an ask has stood drafted and unsent: the call and the compactions then. A new
+    # `ask` before it goes doesn't move it; a stop that goes out, or a resume, clears it
+    # (mqucifer/print-shop#410).
+    unsent: dict[str, int] | None = None
 
 
 def repository_version() -> tuple[str, bool]:
@@ -329,6 +357,39 @@ def _who_decides(by: str, path: object) -> None:
             f'{path}: `by` says who picked: "{SPONSOR}" only if they did, or '
             f'"{STAND_IN} <who>" for anyone standing in. Not {by!r}'
         )
+
+
+def _rulings_read(
+    given: Any, asked: dict[str, Any], path: object
+) -> list[tuple[list[str], str]]:
+    """A pick's `rulings`: each a held check the question showed, by its command, and what the
+    person makes of it (mqucifer/print-shop#410). A check the question didn't show is refused, so
+    a ruling can't land on nothing."""
+    if given is None:
+        return []
+    if not isinstance(given, list):
+        raise Refused(f'{path}: `rulings` is a list of {{"check": ..., "ruling": ...}}')
+    shown = [(str(h["command"]), tuple(h["files"])) for h in asked.get("held_checks") or []]
+    found: list[tuple[list[str], str]] = []
+    for one in given:
+        if not isinstance(one, dict) or set(one) != {"check", "ruling"}:
+            raise Refused(f'{path}: each ruling is {{"check": ..., "ruling": ...}}: not {one!r}')
+        words = str(one["ruling"] or "").strip()
+        if not words:
+            raise Refused(f"{path}: the ruling on `{one['check']}` says nothing")
+        try:
+            argv = shlex.split(str(one["check"] or ""))
+        except ValueError as exc:
+            raise Refused(f"{path}: `{one['check']}` can't be read: {exc}") from exc
+        argv = nudge._words(argv)
+        if nudge.check_of(argv) not in shown:
+            named = "; ".join(f"`{c}{''.join(' ' + f for f in fs)}`" for c, fs in shown)
+            raise Refused(
+                f"{path}: `{one['check']}` isn't a held check the question showed, by its command "
+                f"and files. It showed: {named or 'none'}"
+            )
+        found.append((argv, words))
+    return found
 
 
 def _sheet_line(line: str) -> bool:
@@ -447,6 +508,8 @@ class Run:
         # Under the ask-only lock, the stage's own way to a stop stays open
         # (mqucifer/print-shop#192).
         self.session.stage_open = self.stage_open
+        # A drafted ask that isn't sent ends the run, past its limit (mqucifer/print-shop#410).
+        self.session.due = self.ask_due
 
     # Starting and going on
 
@@ -679,6 +742,8 @@ class Run:
                 f"this run is waiting for approval: {self.folder / 'approvals' / str(stop['n'])}. "
                 "It takes `--approve` or `--send-back`, with `--by`"
             )
+        # A drafted ask's count starts again from here: whoever resumed has seen it.
+        self.state.unsent = None
         picked: dict[str, str] | None = None
         fault_told = ""
         # What a person said here, by kind and who, for the facts to be read against.
@@ -1294,9 +1359,12 @@ class Run:
             if given
             else None
         )
-        unknown = set(found) - {"pick", "reason", "by", "fix_first"}
+        unknown = set(found) - {"pick", "reason", "by", "fix_first", "rulings"}
         if unknown:
-            raise Refused(f"{path}: a pick holds pick, reason, by and fix_first: not {unknown}")
+            raise Refused(
+                f"{path}: a pick holds pick, reason, by, fix_first and rulings: not {unknown}"
+            )
+        rulings = _rulings_read(found.get("rulings"), asked, path)
         names = [v["name"] for v in asked["variants"] or asked.get("options") or []] or ["yes"]
         if pick not in [*names, "none"]:
             raise Refused(f"{path}: the pick is one of {', '.join(names)}, or none: not {pick!r}")
@@ -1332,6 +1400,8 @@ class Run:
         said += self._end_picked(asked.get("end_checks"), n, pick, by, reason)
         self.state.said.append(f'On your question "{asked["question"]}": {said}')
         self._relay("pick", by, f"{pick}: {reason}", said)
+        if rulings:
+            self._ruled(rulings, n, by)
         # A fix-first is the faults that stand from this pick on: it takes the place of any
         # before it, and an empty list drops them (mqucifer/print-shop#175).
         dropped: list[faults.Fault] = []
@@ -1362,6 +1432,43 @@ class Run:
         told = [faults.told(named)] if named and isinstance(given, list) else []
         told += [gone] if gone else []
         return {"pick": pick, "by": by, "fix_first": kept, "told": " ".join(told)}
+
+    def _ruled(self, rulings: list[tuple[list[str], str]], ask: int, by: str) -> None:
+        """A pick's rulings on held checks, kept and said to the model: each check stays held and
+        shown, marked with the ruling, and needs nothing more from it (mqucifer/print-shop#410).
+        A later ruling on the same check, at the same figures, takes the place of one before."""
+        who = picked_by_words(by)
+        kept: list[dict[str, Any]] = []
+        for argv, words in rulings:
+            check = nudge.check_of(argv)
+            self.state.rulings = [
+                r
+                for r in self.state.rulings
+                if not (
+                    nudge.check_of(list(r["argv"])) == check
+                    and holding._settings(list(r["argv"])) == holding._settings(argv)
+                )
+            ]
+            ruling = {
+                "argv": argv,
+                "by": from_words(by),
+                "words": words,
+                "ask": ask,
+                "at_call": self.session.requests + 1,
+            }
+            self.state.rulings.append(ruling)
+            kept.append(ruling)
+        lines = [f"{who} ruled on held checks the question showed:"]
+        lines += [f"- `{shlex.join(r['argv'])}`: {r['words']}" for r in kept]
+        lines.append(
+            "Each stays held and shown at every stop, marked with that ruling, so the person "
+            "there sees it: it needs nothing more from you, not a fix, a `set_aside` or a clear, "
+            "and it doesn't hold back a stop. A ruling changes no check and no need: the check "
+            "is still read as it is, and what's asked changes only as a person changes it."
+        )
+        text = "\n".join(f"{shlex.join(r['argv'])}: {r['words']}" for r in kept)
+        self.state.said.append("\n".join(lines))
+        self._relay("rulings", by, text, "\n".join(lines))
 
     def _overlap_picked(
         self, overlap: dict[str, Any] | None, ask: int, pick: str, by: str, reason: str
@@ -1466,6 +1573,11 @@ class Run:
     def _close(self, ending: Ending) -> Ending:
         if ending.name not in WAITING:
             self.state.ending = asdict(ending)
+        elif ending.name != "ask":
+            # Another stop went out instead, so an ask drawn before it is no longer waiting to
+            # go: kept, it would end a later stretch `ask_unsent` (mqucifer/print-shop#410).
+            self.state.draft = None
+            self.state.unsent = None
         self.save()
         # `met` is what the run rests in until a person decides, so the ledger says so.
         resting = ending.name not in WAITING or ending.name == MET
@@ -1496,6 +1608,9 @@ class Run:
         self.session._record("restart", why=why, before_call=before)
         state = f"This is round {self.state.round}." if self.state.round else "This is intake."
         state = f"{state} {self._stops_said()}".strip()
+        drafted = self.drafted_said()
+        if drafted:
+            state = f"{state}\n\n{drafted}"
         needs_json = json.dumps([n.plain() for n in self._needs()], indent=1)
         # A run from before this kept no sender, and those notes come first.
         older = [NOTE_FROM] * (len(self.state.notes) - len(self.state.notes_from))
@@ -1648,6 +1763,8 @@ class Run:
         said = f"Stops passed: {', '.join(passed) or 'none yet'}."
         if open_stop is not None:
             said += f" Open: `{open_stop.id}`, {open_stop.text}."
+            if (self.state.draft or {}).get("stop") == open_stop.id:
+                said += f" `{open_stop.id}` is drafted and not sent: `send_ask` sends it."
         return said
 
     # The tools that belong to the run
@@ -2162,6 +2279,86 @@ class Run:
             return {"call": n, "why": "rerun", "reasoning_tokens": tokens, **again}
         return None
 
+    def ask_due(self) -> Ending | None:
+        """`ask_unsent`, where an ask has stood drafted and unsent since its first draft for
+        `ask_unsent_calls` calls or `ask_unsent_compactions` compactions: a person sees it at
+        once, not hours later (mqucifer/print-shop#410). A new `ask` draws it again, and the
+        count goes on from the first."""
+        draft = self.state.draft
+        if draft is None or (self.state.ending or {}).get("name") in DECIDED:
+            return None
+        if self.state.unsent is None:
+            # A draft from before this, or from before a resume: counted from here.
+            self.state.unsent = {
+                "at_call": self.session.requests,
+                "compactions": self.session.compactions,
+            }
+            self.save()
+        since = self.state.unsent
+        calls = self.session.requests - int(since["at_call"])
+        compactions = self.session.compactions - int(since["compactions"])
+        limits = self.limits
+        if calls < limits.ask_unsent_calls and compactions < limits.ask_unsent_compactions:
+            return None
+        what = f"the stop `{draft['stop']}`" if draft.get("stop") else "an ask"
+        why = (
+            f"{what} was drafted at call {since['at_call']} and not sent with `send_ask` in "
+            f"{calls} calls and {compactions} compactions since"
+        )
+        return Ending(
+            ASK_UNSENT,
+            {
+                "why": why,
+                "drafted_at": int(since["at_call"]),
+                "drawn_at": int(draft.get("at_call") or since["at_call"]),
+                "calls": calls,
+                "compactions": compactions,
+                "limit_calls": limits.ask_unsent_calls,
+                "limit_compactions": limits.ask_unsent_compactions,
+                "stop": draft.get("stop"),
+                "question": str(draft.get("question") or "")[:SAID_CHARS],
+            },
+        )
+
+    def drafted_said(self) -> str:
+        """An ask drawn and not sent, said plainly: what it asks, what it shows and that
+        `send_ask` is next. It leads every compaction's note and a conversation started again
+        from the record (mqucifer/print-shop#410). On a design run each compaction left only the
+        open stop's name, and the model started the stop again from nothing each time."""
+        draft = self.state.draft
+        if not draft:
+            return ""
+        what = f"the stop `{draft['stop']}`" if draft.get("stop") else "an ask"
+        first = int((self.state.unsent or {}).get("at_call") or draft.get("at_call") or 0)
+        drawn = int(draft.get("at_call") or first)
+        again = f", drawn again at call {drawn}" if drawn != first else ""
+        question = " ".join(str(draft.get("question") or "").split())
+        if len(question) > SAID_CHARS:
+            question = f"{question[:SAID_CHARS]}…"
+        shown = [
+            f"variant `{v['name']}` ({', '.join(f'`{f}`' for f in v['files'])})"
+            for v in draft.get("variants") or []
+        ]
+        shown += [f"`{p}`" for p in draft.get("pictures") or []]
+        if draft.get("plan"):
+            shown.append("the plan")
+        held = len(draft.get("held_checks") or [])
+        beside = (
+            f" The {held} held check(s) go beside the question as they stand: they don't hold it "
+            "back."
+            if held
+            else ""
+        )
+        return (
+            f"DRAFTED, NOT SENT: {what} is drawn, and waiting for `send_ask`. Nothing has gone "
+            f"out. It was first drafted at call {first}{again}.\n"
+            f'Its question: "{question}"\n'
+            f"It shows: {', '.join(shown) or 'nothing named'}.\n"
+            "Next: `send_ask`, with `says` saying what each picture shows as drawn." + beside
+            + " If a file on it has changed since it was drawn, `send_ask` says so, and `ask` "
+            "draws it again."
+        )
+
     def compaction_note(self) -> str:
         """The message after every compaction, even when nothing fails (mqucifer/print-shop#78):
         on the pi5 design run two compactions left no note at all, because nothing was failing.
@@ -2169,6 +2366,8 @@ class Run:
         person last asked. Session calls it through `after_compaction`, and keeps only the
         latest whole."""
         parts = [
+            # Led by an ask drawn and not sent, until it goes (mqucifer/print-shop#410).
+            self.drafted_said(),
             # Led by the needs a note reopened, until `needs` is taken (mqucifer/print-shop#79).
             stuck.REOPENED if self.state.reopened else "",
             # Led by the facts listed beside a person's word, until they're marked
@@ -2466,7 +2665,36 @@ class Run:
             self.state.part,
             self.state.part_at,
             asides,
+            self._rulings(),
         )
+
+    def _rulings(self) -> list[holding.Ruling]:
+        return [
+            holding.Ruling(list(r["argv"]), str(r["by"]), str(r["words"]), int(r["ask"]))
+            for r in self.state.rulings
+        ]
+
+    def _gone_held(self) -> list[holding.Held]:
+        """Each held check dropped as its files are gone that no stop has said yet
+        (mqucifer/print-shop#410)."""
+        present = {str(p) for p in paths.walk_plain(self.work, skip_made=True)}
+        asides = [
+            holding.Aside(int(a["at_call"]), (str(a["command"]), tuple(a["files"])), str(a["why"]))
+            for a in self.state.asides
+        ]
+        shown = [list(k) for k in self.state.gone_shown]
+        return [
+            h
+            for h in holding.gone(self._held_tries(), self._wanted(), present, asides)
+            if holding.key_of(h) not in shown
+        ]
+
+    def _gone_shown(self, gone: list[dict[str, Any]]) -> None:
+        """The dropped checks a stop has just said, so the next doesn't say them again."""
+        for one in gone:
+            key = [one["command"], list(one["files"]), one["at_call"]]
+            if key not in self.state.gone_shown:
+                self.state.gone_shown.append(key)
 
     def set_aside(self, args: dict[str, Any]) -> Judged:
         """A failing check the model says doesn't apply, with its reason: out of the list until it
@@ -2484,6 +2712,12 @@ class Run:
         check = nudge.check_of(argv)
         held = self._holding()
         mine = [h for h in held if h.check == check]
+        # A need's own command is the need's; a try at other figures is held apart from it, and
+        # a check named without figures is the part no need runs, where there's one
+        # (mqucifer/print-shop#410).
+        if len(mine) > 1:
+            as_need = holding.own_need(argv, [w for h in mine for w in h.needs])
+            mine = sorted(mine, key=lambda h: bool(h.needs) != as_need)
         if not why:
             reply = "`why` says why the check doesn't apply, for the person at the next stop."
             return Judged("set_aside", "failed", reply, "empty")
@@ -2496,11 +2730,17 @@ class Run:
                 + (f"The checks that fail: {named}." if named else "No check fails now.")
             )
             return Judged("set_aside", "failed", reply, "not_failing")
+        ruled = (
+            RULED_ALREADY.format(said=holding.ruled_said(mine[0].ruled[-1]))
+            if mine[0].ruled
+            else ""
+        )
         if mine[0].needs:
             named = ", ".join(f"`{w.need}`" for w in mine[0].needs)
+            commands = "; ".join(f"`{w.command}`" for w in mine[0].needs)
             reply = (
-                f"{named} runs this check, so `done` decides it, and it can't be set aside. If the "
-                f"need's check is wrong: {prompt.STUCK}"
+                f"{named} runs this check as {commands}, every figure as given, so `done` "
+                f"decides it, and it can't be set aside. {ruled or AT_THE_STOP}"
             )
             return Judged("set_aside", "failed", reply, "a_needs_check")
         own = ", ".join(f"`{c}`" for c in self.toolset.standing)
@@ -2518,8 +2758,8 @@ class Run:
                 f"`{command}` is one of {self.toolset.title}'s own checks, which every piece of "
                 f"this kind passes whatever the request's lines say: {own}. "
                 "The harness runs them on every pane at `done` and at each stop, so they can't be "
-                'set aside. On a given reference the piece doesn\'t print, as the "before" state, '
-                f"one can. If the check reads the part wrongly: {prompt.STUCK}"
+                'set aside, whoever asked you to. On a given reference the piece doesn\'t print, '
+                f'as the "before" state, one can. {ruled or AT_THE_STOP}'
             )
             return Judged("set_aside", "failed", reply, "standing")
         aside = {
@@ -4251,6 +4491,17 @@ class Run:
                 *holding.lines(delivered["held"]),
                 "",
             ]
+        gone = self._gone_held()
+        if gone:
+            lines += [
+                f"## {holding.GONE_HEADING}",
+                "",
+                holding.GONE_ABOUT,
+                "",
+                *holding.lines(gone),
+                "",
+            ]
+            self._gone_shown(holding.plain(gone))
         named_faults = self._faults()
         lines += faults.at_stop(faults.to_show(named_faults), pick=False)
         faults.shown(named_faults, f"approval {n}")
@@ -4638,6 +4889,13 @@ class Run:
             self.state.draft["overlap"] = overlap
         if ends_asked is not None:
             self.state.draft["end_checks"] = ends_asked
+        if self.state.unsent is None:
+            # The first draft since a stop went out: a new `ask` draws it again, and the clock
+            # stays (mqucifer/print-shop#410).
+            self.state.unsent = {
+                "at_call": self.session.requests,
+                "compactions": self.session.compactions,
+            }
         first_tries = self._first_tries()[0] if stop == forms.PLAN else []
         self.state.draft["holds"] = holds.plain(first_tries)
         self.save()
@@ -4702,10 +4960,20 @@ class Run:
         held = self._holding()
         if held:
             lines.append(
-                "Checks whose latest try failed, which go beside the question too:\n"
-                + "\n".join(holding.lines(held))
+                "Checks whose latest try failed, which go beside the question too, as they "
+                "stand: they don't hold it back.\n" + "\n".join(holding.lines(held))
             )
         self.state.draft["held"] = holding.lines(held)
+        # As a pick's `rulings` names them, and as the stop shows them (mqucifer/print-shop#410).
+        self.state.draft["held_checks"] = holding.plain(held)
+        gone = self._gone_held()
+        if gone:
+            lines.append(
+                f"{holding.GONE_HEADING}, which the question says too:\n"
+                + "\n".join(holding.lines(gone))
+            )
+        self.state.draft["gone"] = holding.plain(gone)
+        self.state.draft["gone_lines"] = holding.lines(gone)
         # What's printed is what the sheet shows and the part `done` last named. With neither,
         # as at the plan, each need checked on a file the model made is listed: `done` holds
         # each to the part.
@@ -5077,6 +5345,7 @@ class Run:
             "overlap": draft.get("overlap"),
             "holds": draft.get("holds") or [],
             "end_checks": draft.get("end_checks"),
+            "held_checks": draft.get("held_checks") or [],
         }
         (folder / "asked.json").write_text(json.dumps(asked, indent=1), encoding="utf-8")
         options = draft.get("options") or []
@@ -5174,9 +5443,20 @@ class Run:
                 "## Checks whose latest try failed",
                 "",
                 "The model's own bench checks, or a need's at other settings: each failed and "
-                "hasn't passed since, whatever the question says.",
+                "hasn't passed since, whatever the question says. If one is wrong, say so in "
+                '`"rulings"` in pick.json (below): it stays shown, marked with your ruling.',
                 "",
                 *held,
+                "",
+            ]
+        gone = draft.get("gone") or []
+        if gone:
+            lines += [
+                f"## {holding.GONE_HEADING}",
+                "",
+                holding.GONE_ABOUT,
+                "",
+                *draft.get("gone_lines", []),
                 "",
             ]
         off = draft.get("off_part") or []
@@ -5251,6 +5531,18 @@ class Run:
             "it passes. A suggestion is said once, as the model's to take or leave: any fix "
             "that meets every rule will do.",
             "",
+            *(
+                [
+                    'A ruling on a check above goes in `"rulings"`, a list of `{"check": the '
+                    'command as it\'s shown, "ruling": what you make of it}`. The check stays '
+                    "held and shown at every stop, marked with your ruling, and the model is told "
+                    "it needs nothing more from it. To have it fixed instead, it's a fault in "
+                    '`"fix_first"`.',
+                    "",
+                ]
+                if held
+                else []
+            ),
         ]
         (folder / "question.md").write_text("\n".join(lines), encoding="utf-8")
         self.ledger.asked(
@@ -5273,6 +5565,7 @@ class Run:
             self.ledger.swaps_shown(self.state.name, f"ask {n}")
             self.state.swaps = []
         self._asides_shown(f"ask {n}")
+        self._gone_shown(gone)
         self._restated_shown(f"ask {n}")
         if stale:
             self.ledger.stale_found(self.state.name, self.session.requests, f"ask {n}", stale)
@@ -5284,6 +5577,7 @@ class Run:
             self.state.faults = faults.dump(named_faults)
         self.state.needs_refused = []
         self.state.draft = None
+        self.state.unsent = None
         self.state.stop = {"kind": "ask", "n": n}
         self.save()
         reply = (
@@ -5882,6 +6176,13 @@ def what_next(run: Run, ending: Ending) -> str:
             f"{folder / 'stop.md'} and its sheet. The model's closing words:\n\n{closing}\n\n"
             f'Then: scripts/rounds.py resume {name} --approve --by "{SPONSOR}", or --send-back '
             f'--by "{SPONSOR}" --note FILE. Someone else is --by "{STAND_IN} <who>".'
+        )
+    if ending.name == ASK_UNSENT:
+        return (
+            f"ended: {ASK_UNSENT}: {ending.said['why']}. Its question: "
+            f'"{ending.said["question"]}". The draft is in {run.folder / "state.json"}, and '
+            f"nothing went out. Then: scripts/rounds.py resume {name} --note FILE, saying what "
+            "to do with it; the count starts again from the resume"
         )
     said = json.dumps(ending.said)
     return f"ended: {ending.name} {said}. The ledger and records are in {run.folder}"
