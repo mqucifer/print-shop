@@ -4,13 +4,17 @@
 scripts/rounds.py start NAME --request FILE [--reference FILE]... [--right FILE]
                   [--trim-reasoning] [--start-lessons-chars N]    intake, then rounds; a right
                   [--assembly-run]                                answer is the scenario's ranges;
-                                                                  the trim is an eval arm's, off;
+                  [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     the trim is an eval arm's, off;
                                                                   the start's lessons fit N
                                                                   characters, 6000 unless given;
                                                                   an assembly run puts the given
-                                                                  parts together, making none
+                                                                  parts together, making none;
+                                                                  glass lips are the request's
+                                                                  rims by share, for `capture`,
+                                                                  bare for every frame, or one
+                                                                  frame's as FRAME=...
 scripts/rounds.py resume NAME [--note FILE] [--from WHO] [--reopen-needs] [--assembly-run]
-                                                                  go on after a stop
+                  [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     go on after a stop
 scripts/rounds.py resume NAME --approve --by WHO [--note FILE] [--study-limits FILE]
                                                                   a person's yes, a settings
                                                                   study queued of each part
@@ -70,7 +74,7 @@ from types import FrameType
 
 import httpx
 
-from print_shop.rounds import after_action, lessons, records, replays, scores
+from print_shop.rounds import after_action, lessons, records, replays, scores, standing
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.run import (
     APPROVED,
@@ -99,6 +103,25 @@ ASSEMBLY_RUN = (
     "takes its assembly file in `part`, placing two or more given parts, each unchanged. "
     "Whoever starts the run or resumes it says so, never the model"
 )
+GLASS_LIPS = (
+    "the request's lip rule for stained glass, as its rims are sized to the share left visible: "
+    "the full rim and the least, in mm before play, and the share of each pane, in percent, "
+    "such as 1.2,0.55,60. Given bare, it's every frame's; as FRAME=1.2,0.55,70, as `glass` names "
+    "the frame, that frame's, over the bare one. Give it once for each frame built at a share "
+    "of its own. The harness's own `capture` reads each frame at its rule, and at capture's own "
+    "least lip where it has none. Whoever starts the run or resumes it gives them, never the "
+    "model; a resume's replace the ones before"
+)
+
+
+def _glass_lip(given: str) -> str:
+    """One `--glass-lips`, read as it's given, so a mistake is said at once."""
+    try:
+        standing.lips_from([given])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return given
+
 
 def _interrupted(_signal: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
@@ -447,10 +470,24 @@ def main() -> int:
     )
     start.add_argument("--assembly-run", action="store_true", help=ASSEMBLY_RUN)
     start.add_argument("--offer-memory", action="store_true", help=OFFER_MEMORY)
+    start.add_argument(
+        "--glass-lips",
+        type=_glass_lip,
+        action="append",
+        metavar=standing.LIPS_FORM,
+        help=GLASS_LIPS,
+    )
     resume = sub.add_parser("resume")
     resume.add_argument("name")
     resume.add_argument("--assembly-run", action="store_true", help=ASSEMBLY_RUN)
     resume.add_argument("--offer-memory", action="store_true", help=OFFER_MEMORY)
+    resume.add_argument(
+        "--glass-lips",
+        type=_glass_lip,
+        action="append",
+        metavar=standing.LIPS_FORM,
+        help=GLASS_LIPS,
+    )
     resume.add_argument("--note", type=Path)
     resume.add_argument(
         "--from",
@@ -545,6 +582,11 @@ def main() -> int:
     taught.add_argument("--score", choices=tuple(lessons.SCORES))
     taught.add_argument("--calls", help="the calls that show it, by commas")
     args = top.parse_args()
+    if getattr(args, "glass_lips", None):
+        try:
+            args.glass_lips = standing.lips_from(args.glass_lips)
+        except ValueError as exc:
+            top.error(str(exc))
     root = args.root.expanduser().resolve()
     folder = root / str(getattr(args, "name", ""))
     signal.signal(signal.SIGTERM, _interrupted)
@@ -623,6 +665,7 @@ def main() -> int:
                     send,
                     limits,
                     assembly_run=args.assembly_run,
+                    glass_lips=args.glass_lips,
                 )
                 if args.right:
                     scores.keep_right(run.folder, args.right, run.ledger)
@@ -634,6 +677,8 @@ def main() -> int:
                     raise Refused("--fresh goes with --send-back: it starts its conversation again")
                 if args.assembly_run:
                     run.mark_assembly_run(args.by or args.note_from)
+                if args.glass_lips:
+                    run.set_glass_lips(args.glass_lips, args.by or args.note_from)
                 if args.send_back:
                     told = run.send_back(args.by, note, args.reopen_needs, args.fresh)
                 else:

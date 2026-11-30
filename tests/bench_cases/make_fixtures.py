@@ -708,6 +708,14 @@ def glass() -> None:
         rims = rims.cut(box(x0, x1, 1.0, 4.21, 1.5, 2.5))
         rims = rims.cut(box(x0 + rim, x1 - rim, 1.0 + rim, 4.21 - rim, 0, 4))
     save(rims, "rims/thousandth")
+    # A rim of 0.56 mm before play round a pane 10 mm square in a 10.5 mm pocket
+    # (mqucifer/print-shop#400). At capture's own lip, 0.4 mm after play, it's short. At a full
+    # rim of 1.2 mm, a least of 0.55 and 88% visible it needs the rim whose overlap w leaves
+    # (10 - 2w)² = 88 mm², w = 0.3096, so 0.5596 mm: it has it.
+    rims = box(0, 14.5, 0, 14.5, 0, 4).cut(box(2, 12.5, 2, 12.5, 1.5, 2.5))
+    rims = rims.cut(box(2.56, 11.94, 2.56, 11.94, 0, 4))
+    save(rims, "rims/lip-0p56")
+    save(box(2.25, 12.25, 2.25, 12.25, 1.5, 2.5), "rims/pane-10")
     # A pane twice as thick, and one with a ridge 0.5 mm higher along one edge.
     save(box(0, 10, 0, 10, 0, 2), "glass/pane_thick")
     save(box(0, 10, 0, 10, 0, 1).union(box(0, 10, 9.5, 10, 1, 1.5)), "glass/pane_ridge")

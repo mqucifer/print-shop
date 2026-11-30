@@ -178,6 +178,23 @@ def test_a_flush_pane_declared_flat_is_refused_not_passed(
     assert "raised face 0.800 mm, where `glass` says `pane_thickness` 1" in said_wrong
 
 
+def test_a_flush_frame_at_a_set_lip_rule_passes_its_raised_faces_and_rims(
+    work: Path, tmp_path: Path
+) -> None:
+    """Built with its lips sized to 85% visible, and read at the same rule set with
+    `--glass-lips`, the harness's `capture` reads the raised faces and each pane's rim at the
+    request's figures, and passes (mqucifer/print-shop#400)."""
+    entry = _build(work, "fl-share", "--flush", "--lip", "1.2,0.6", "--min-visible", "85")["glass"]
+    lips = standing.lips_from(["1.2,0.6,85"])
+    glass = _declared(work, entry)
+    read = standing.check(Box(work), glass, work, tmp_path / "standing", lips=lips)
+    (hold,) = [r for r in read if r.check == standing.HOLD]
+    assert hold.passed, hold.why
+    assert "--full-rim 1.2 --least-rim 0.6 --min-visible 85 --raised-faces" in hold.command
+    assert hold.numbers["faces"] == 3 and len(hold.numbers["panes"]) == 3
+    assert all("needs_mm" in p["rim"] for p in hold.numbers["panes"]), "each rim by share"
+
+
 def _readings(src: Path, work: Path, kept: Path, entry: dict[str, Any]) -> dict[str, Any]:
     kept.mkdir(parents=True)
     script = kept.parent / "readings.py"

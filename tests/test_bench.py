@@ -22,7 +22,7 @@ import pytest
 import trimesh
 
 from print_shop.bench import host
-from print_shop.rounds import downward, needs, reports, skills
+from print_shop.rounds import downward, needs, reports, skills, standing
 from print_shop.rounds.box import Box
 from print_shop.rounds.needs import Need
 from print_shop.setup import features
@@ -2090,6 +2090,66 @@ def test_the_rim_a_reply_names_passes_when_its_set(bench: Any) -> None:
     assert held[0]["rim"]["set_mm"] == 0.555 and held[0]["rim"]["visible_pct"] >= 60.0
     assert "set this pane's rim to 0.555 mm before play. It has 0.6 mm" in answer.record["why"]
     assert answer.record["why"].count("set this pane's rim") == 1
+
+
+def _hold(bench: Any, entry: dict[str, Any], lips: dict[str, Any] | None = None) -> Any:
+    """The harness's own `capture` on a frame `glass` declares, as `done` reads it, at the
+    person's lip rule where one is set."""
+    part = [entry["frame"], *entry["panes"]]
+    glass = standing.read([entry], part, bench.work)
+    assert isinstance(glass, list), glass
+    kept = bench.work / "standing-400"
+    read = standing.check(Box(bench.work), glass, bench.work, kept, lips=lips)
+    return next(one for one in read if one.check == standing.HOLD)
+
+
+def test_a_lip_rule_set_by_glass_lips_passes_a_lip_capture_s_own_refuses(bench: Any) -> None:
+    """A 0.56 mm rim before play is short at `capture`'s own least lip, 0.4 mm after play; at
+    the rule set with `--glass-lips 1.2,0.55,88`, a least rim of 0.55 mm, the same pane passes at
+    the rim its share needs (mqucifer/print-shop#400)."""
+    entry = {"frame": "rims/lip-0p56.step", "panes": ["rims/pane-10.step"], "pocket_z": 2,
+             "clearance": 0.25, "pane_thickness": 1}  # fmt: skip
+    own = _hold(bench, entry)
+    assert not own.passed and not own.unsure, own.why
+    assert own.command == (
+        "capture rims/lip-0p56.step --pocket-z 2 --clearance 0.25 --pane-thickness 1 --panes 1"
+    ), "read as before"
+    assert "under 0.4 mm after 0.25 mm of play" in own.why, own.why
+    assert "`rims/lip-0p56.step` at its own lip rule, 0.4 mm after" in standing.said([own])[-1]
+    lips = {**standing.lips_from(["1.2,0.55,88"]), "by": "sponsor"}
+    held = _hold(bench, entry, lips)
+    assert held.command.endswith("--full-rim 1.2 --least-rim 0.55 --min-visible 88")
+    assert held.passed, held.why
+    (pane,) = held.numbers["panes"]
+    assert pane["rim"]["needs_mm"] == pytest.approx(0.5596, abs=0.001)
+    assert pane["rim"]["has_mm"] == pytest.approx(0.56, abs=0.005)
+    assert "the request's lip rule, set by sponsor" in standing.said([held], lips)[-1]
+
+
+def test_two_frames_built_at_two_shares_are_each_read_at_their_own(bench: Any) -> None:
+    """One run's frames built at different shares: each named with its own rule, each passes
+    at it, and swapped, each fails, so one rule for the run couldn't hold both
+    (mqucifer/print-shop#400). `rims/held` has rims sized to 60%; the 0.56 mm frame's to 88%."""
+    small = {"frame": "rims/lip-0p56.step", "panes": ["rims/pane-10.step"], "pocket_z": 2,
+             "clearance": 0.25, "pane_thickness": 1}  # fmt: skip
+    big = {**small, "frame": "rims/held.step", "panes": ["glass/pane_a.step", "glass/pane_c.step"]}
+
+    def held(entry: dict[str, Any], lips: dict[str, Any]) -> Any:
+        return _hold(bench, entry, lips)
+
+    each = standing.lips_from(["rims/lip-0p56.step=1.2,0.55,88", "rims/held.step=1.2,0.55,60"])
+    at_88, at_60 = held(small, each), held(big, each)
+    assert at_88.passed and at_88.command.endswith("--min-visible 88"), at_88.why
+    assert at_60.passed and at_60.command.endswith("--min-visible 60"), at_60.why
+    swapped = standing.lips_from(["rims/lip-0p56.step=1.2,0.55,60", "rims/held.step=1.2,0.55,88"])
+    for entry in (small, big):
+        wrong = held(entry, swapped)
+        assert not wrong.passed and not wrong.unsure, (entry["frame"], wrong.why)
+    said = standing.said([at_88, at_60], each)
+    assert "reads `rims/lip-0p56.step` at the request's lip rule" in said[-2]
+    assert "with 88% of each pane visible" in said[-2]
+    assert "reads `rims/held.step` at the request's lip rule" in said[-1]
+    assert "with 60% of each pane visible" in said[-1]
 
 
 # The enclosure (mqucifer/print-shop#60)
