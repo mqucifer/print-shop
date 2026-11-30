@@ -38,6 +38,10 @@ Nothing here changes how the bench reads anything else.
   stress where the mitre stands, as at `load`'s own mesh;
 - `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
   the operator's (a1): a read held to its formula at every mesh, refined or not);
+- `ccx-corrections`: a direct solve's corrections each solved by CalculiX from scratch, as
+  before mqucifer/print-shop#409, not on `load`'s own factor of its stiffness;
+- `stiffness`: `load`'s own K, assembled for its corrections' factor, compared with CalculiX's,
+  stored by CalculiX from the same input, at each pass (mqucifer/print-shop#409);
 - `slow`: a second left of the read's limit, so a refined read's direct solve is projected past
   it and solved by the iterative solver instead, corrected (mqucifer/print-shop#363).
 
@@ -104,6 +108,61 @@ elif mode == "iterative":
     # A part read as printed solved by CalculiX's iterative solver from the start, corrected to
     # the nodes' balance (mqucifer/print-shop#363).
     load.ITERATE_PRINTED = True
+elif mode == "ccx-corrections":
+    # A direct solve's corrections each solved by CalculiX again, as before
+    # mqucifer/print-shop#409, where they're solved on `load`'s own factor of its stiffness.
+    load.OWN_FACTOR = False
+elif mode == "stiffness":
+    # `load`'s own K, assembled for its corrections' factor, beside CalculiX's own, stored by
+    # CalculiX from the first solve's input (`factor.matrix_input`, mqucifer/print-shop#409):
+    # each pass says how far apart they are, as a share of K's largest entry.
+    import numpy as np
+    import scipy.sparse as sp
+
+    factor = importlib.import_module("bench.factor")
+    assembled: list[Any] = []
+    arrays = factor.Stiffness.arrays
+
+    def kept_arrays(self: Any) -> Any:
+        assembled.append(arrays(self))
+        return assembled[-1]
+
+    factor.Stiffness.arrays = kept_arrays
+    own_factor = load._Model._own_factor
+
+    def compared(self: Any, fea: Any, path: Any) -> Any:
+        own = own_factor(self, fea, path)
+        if own is None or not assembled:
+            with open("/work/stiffness.txt", "a") as said:
+                said.write(f"stiffness: none assembled: {self.unfactored}\n")
+            return own
+        values, rows, starts = assembled.pop()
+        n = len(starts) - 1
+        mine = sp.csc_array((values, rows, starts), shape=(n, n))
+        job = path.with_name(f"{path.stem}_k.inp")
+        job.write_text(factor.matrix_input(path.read_text()))
+        said = fea.ccx_stdout
+        fea.inp_file_name = str(job)
+        load.ccx_one_thread(fea)
+        fea.ccx_stdout = said
+        nodes, axes = factor.read_dofs(job.with_suffix(".dof"))
+        index = np.full((len(self.points), 3), -1, dtype=np.int64)
+        index[self.factored_at] = np.arange(n)
+        ours = index[[self.row[int(k)] for k in nodes], axes - 1]
+        raw = np.loadtxt(job.with_suffix(".sti"), ndmin=2)
+        a, b = ours[raw[:, 0].astype(int) - 1], ours[raw[:, 1].astype(int) - 1]
+        theirs = sp.csc_array((raw[:, 2], (np.maximum(a, b), np.minimum(a, b))), shape=(n, n))
+        apart = abs(mine - theirs).max() / abs(theirs).max()
+        # To a file: `load` quiets what's printed as it reads.
+        with open("/work/stiffness.txt", "a") as said:
+            said.write(f"stiffness: {n} equations, {mine.nnz} entries and CalculiX's "
+                       f"{theirs.nnz}, apart by {apart:.3e} of the largest, unmapped "
+                       f"{int((ours < 0).sum())}\n")
+        for name in (".sti", ".mas", ".dof"):
+            job.with_suffix(name).unlink(missing_ok=True)
+        return own
+
+    load._Model._own_factor = compared
 elif mode == "unrefined":
     load.refined = lambda fine, coarse, size, rest=False: []
 elif mode == "mitred":

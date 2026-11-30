@@ -133,6 +133,7 @@ from . import (
     classify,
     close_faces,
     dovetail,
+    factor,
     infill,
     load_dovetail,
     load_through,
@@ -2168,57 +2169,46 @@ class _Model:
             text = text[: static.start()] + ITERATIVE + text[static.end() :]
         loaded = sum(float(np.linalg.norm(p)) for p in self.pushed.values())
         runs: list[float] = []
-        for run in range(1 + CORRECTIONS):
-            job = path if run == 0 else path.with_name(f"{path.stem}_{run}.inp")
-            job.write_text(text)
-            fea.inp_file_name = str(job)
-            solving = time.time()
-            ccx_one_thread(fea)
-            self.tries.append(("iterative" if not direct else "direct", time.time() - solving))
-            if run == 0 and "nonpositive jacobian" in str(getattr(fea, "ccx_stdout", "")):
-                return True
-            self._results_back(fea)
-            results = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject")]
-            if not results or not results[-1].NodeStrainXX:
-                if direct and run == 0:
-                    return False
-                if printed and limit == 0:
-                    raise NoAnswer(
-                        f"CalculiX's iterative solver gave no result for the "
-                        f"{self.fem.VolumeCount} elements, at a mesh of at most {self.size:g} mm"
-                    )
-                raise self._too_big(limit)
-            row, strain, stress, moved = _arrays(results[-1])
-            reaction, held = _reaction(str(job.with_suffix(".dat")))
-            # A part read as printed's seven figures, its joints read from them; any other
-            # read's joints from its movement summed whole, as main reads a glass band's.
-            seven = (_printed(str(job.with_suffix(".dat")), row)
-                     if (printed or direct) and not self.two_pass else None)  # fmt: skip
-            if run == 0:
-                self.row, self.strain, self.stress, self.moved = row, strain, stress, moved
-                self.points = np.array([self.nodes[n] for n in results[-1].NodeNumbers])
-                self.reaction, self.held_force = reaction, held
-                self.printed = seven
-            else:
-                # The same mesh, its nodes taken in the first solve's order.
-                same = [row[n] for n in self.row]
-                self.strain += strain[same]
-                self.stress += stress[same]
-                self.moved += moved[same]
-                if seven is not None and self.printed is not None:
-                    self.printed = self.printed + seven[same]
-                self.reaction = self.reaction + reaction
-                for node, force in held.items():
-                    self.held_force[node] = self.held_force.get(node, 0) + force
-            for result in results:
-                analysis.Document.removeObject(result.Name)
-            left = self._unbalanced()
-            runs.append(float(np.abs(left).sum()) / loaded if loaded else 0.0)
-            if direct and least == 0:
-                break  # the direct solve, with no joint to read: its seven figures will do
-            if runs[-1] <= RESIDUAL and (not direct or run >= least):
-                break
-            text = _cload(text, left, self.row)
+        left = np.zeros((0, 3))
+        # A direct solve's corrections on `load`'s own factor of the stiffness, factorised
+        # once (mqucifer/print-shop#409); where it can't be, by CalculiX's own solve, as before.
+        own: factor.Factor | None = None
+        #: Why a correction wasn't solved on the factor, in the reply's words; None while it may
+        #: be, and "" where it isn't asked for: an iterative solve, or CalculiX's own asked for.
+        self.unfactored: str | None = None if direct and OWN_FACTOR else ""
+        self.own_factor: dict[str, Any] | None = None
+        self.factored_at: tuple[np.ndarray, np.ndarray] = (np.zeros(0, int), np.zeros(0, int))
+        self.factored_nodes = np.zeros(0, dtype=np.int64)
+        try:
+            for run in range(1 + CORRECTIONS):
+                job = path if run == 0 else path.with_name(f"{path.stem}_{run}.inp")
+                solving = time.time()
+                if run and own is None and self.unfactored is None:
+                    own = self._own_factor(fea, path)
+                if run and own is not None and self._replayed(fea, job, text, own, left):
+                    self._factored(time.time() - solving)
+                else:
+                    if own is not None:
+                        own.close()
+                        own = None
+                    job.write_text(text)
+                    fea.inp_file_name = str(job)
+                    ccx_one_thread(fea)
+                    self.tries.append(("iterative" if not direct else "direct",
+                                       time.time() - solving))  # fmt: skip
+                read = self._read_run(fea, analysis, limit, printed, direct, run, job)
+                if isinstance(read, bool):
+                    return read
+                left = read
+                runs.append(float(np.abs(left).sum()) / loaded if loaded else 0.0)
+                if direct and least == 0:
+                    break  # the direct solve, with no joint to read: its seven figures will do
+                if runs[-1] <= RESIDUAL and (not direct or run >= least):
+                    break
+                text = _cload(text, left, self.row)
+        finally:
+            if own is not None:
+                own.close()
         self.residuals = runs
         # Why the iterative solver: a projected slow solve; asked for; the direct solver
         # meeting the memory, by the container's own count; or giving no result (the operator,
@@ -2243,10 +2233,23 @@ class _Model:
             "as the container's own count of what it stopped for memory says, so it's solved by "
             "its iterative solver"
         )
+        # How the corrections were solved: on `load`'s own factor, or by CalculiX again, and why.
+        corrected = len(runs) - 1
+        mine = len(self.own_factor["corrections_s"]) if self.own_factor else 0
+        how = (
+            ", each solved on load's own factor of the stiffness, factorised once"
+            if corrected and mine == corrected
+            else f", the first {mine} solved on load's own factor of the stiffness and "
+            f"the rest by CalculiX again, as {self.unfactored}"
+            if corrected and mine
+            else f", each solved by CalculiX again, as {self.unfactored}"
+            if corrected and self.unfactored
+            else ""
+        )
         # To three figures, so a residual a hair over its bound doesn't read as on it.
         self.iterated = (
-            f"{why} and corrected {len(runs) - 1} time(s), each time for what was left "
-            f"unbalanced, to {runs[-1]:.2e} of the load"
+            f"{why} and corrected {corrected} time(s), each time for what was left "
+            f"unbalanced{how}, to {runs[-1]:.2e} of the load"
         )
         if direct and least == 0:
             self.iterated = None
@@ -2255,6 +2258,156 @@ class _Model:
             raise NoAnswer(
                 f"{self.iterated}: more than the {RESIDUAL:g} it's held to, so nothing is read"
             )
+        return True
+
+    def _read_run(self, fea: Any, analysis: Any, limit: int, printed: bool, direct: bool,
+                  run: int, job: Path) -> np.ndarray | bool:
+        """A solve or correction's results read back and added to the rest (`_iterated`), and
+        what's left unbalanced at each node; or what `_iterated` answers where its reading ends
+        there: True where an element is turned inside out, False where the direct solver gave
+        no result."""
+        if run == 0 and "nonpositive jacobian" in str(getattr(fea, "ccx_stdout", "")):
+            return True
+        self._results_back(fea)
+        results = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject")]
+        if not results or not results[-1].NodeStrainXX:
+            if direct and run == 0:
+                return False
+            if printed and limit == 0:
+                raise NoAnswer(
+                    f"CalculiX's iterative solver gave no result for the "
+                    f"{self.fem.VolumeCount} elements, at a mesh of at most {self.size:g} mm"
+                )
+            raise self._too_big(limit)
+        row, strain, stress, moved = _arrays(results[-1])
+        reaction, held = _reaction(str(job.with_suffix(".dat")))
+        # A part read as printed's seven figures, its joints read from them; any other
+        # read's joints from its movement summed whole, as main reads a glass band's.
+        seven = (_printed(str(job.with_suffix(".dat")), row)
+                 if (printed or direct) and not self.two_pass else None)  # fmt: skip
+        if run == 0:
+            self.row, self.strain, self.stress, self.moved = row, strain, stress, moved
+            self.points = np.array([self.nodes[n] for n in results[-1].NodeNumbers])
+            self.reaction, self.held_force = reaction, held
+            self.printed = seven
+        else:
+            # The same mesh, its nodes taken in the first solve's order.
+            same = [row[n] for n in self.row]
+            self.strain += strain[same]
+            self.stress += stress[same]
+            self.moved += moved[same]
+            if seven is not None and self.printed is not None:
+                self.printed = self.printed + seven[same]
+            self.reaction = self.reaction + reaction
+            for node, force in held.items():
+                self.held_force[node] = self.held_force.get(node, 0) + force
+        for result in results:
+            analysis.Document.removeObject(result.Name)
+        return self._unbalanced()
+
+    def _own_factor(self, fea: Any, path: Path) -> factor.Factor | None:
+        """K, the stiffness of the first solve, assembled from each element's own as the balance
+        reads it (`factor.Stiffness`), held to CalculiX's own count of its equations and entries,
+        and factorised once in a process of its own, for the corrections
+        (mqucifer/print-shop#409); None where it can't be, and why in `unfactored`, so CalculiX
+        solves them as before."""
+        try:
+            equations, entries = factor.stored_size(str(getattr(fea, "ccx_stdout", "")))
+            give_back()
+            room = cae.room()
+            need = entries * factor.ASSEMBLY_ENTRY
+            if room is not None and need > room:
+                raise factor.Unused(
+                    f"its stiffness, {entries:,} entries, takes about {need / 2**30:.2f} GiB to "
+                    f"assemble, and the container's memory has {max(room, 0) / 2**30:.2f} GiB "
+                    "left, by its own count")
+            began = time.time()
+            wired, wedged = self._wired(), self._wedge_wired()
+            free = np.ones((len(self.points), 3), dtype=bool)
+            for node, axes in self.constrained.items():
+                free[self.row[node], sorted(axes)] = False
+            used = np.zeros(len(self.points), dtype=bool)
+            used[wired.ravel()] = True
+            used[wedged.ravel()] = True
+            free &= used[:, None]
+            index = np.full(free.shape, -1, dtype=np.int64)
+            index[free] = np.arange(int(free.sum()))
+            if int(free.sum()) != equations:
+                raise factor.Unused(
+                    f"load's stiffness has {int(free.sum()):,} equations, and CalculiX's "
+                    f"{equations:,}")
+            with step(f"load's own stiffness, {equations:,} equations, {entries:,} entries"):
+                stiffness = factor.Stiffness(index, [wired, wedged])
+                if len(stiffness.keys) != entries:
+                    raise factor.Unused(
+                        f"load's stiffness has {len(stiffness.keys):,} entries, and CalculiX's "
+                        f"{entries:,}")
+                for start in range(0, len(wired), GROUP):
+                    rows = wired[start : start + GROUP]
+                    stiffness.add(rows, element_stiffness(
+                        self.points[rows], *self._stiff(slice(start, start + GROUP))))
+                for start in range(0, len(wedged), GROUP):
+                    rows = wedged[start : start + GROUP]
+                    stiffness.add(rows, wedges.stiffness(
+                        self.points[rows], self.wedge_tensor[start : start + GROUP]))
+                arrays = stiffness.arrays()
+            del stiffness
+            assembled_s = time.time() - began
+            give_back()
+            with step(f"load's own factor of its stiffness, {entries:,} entries"):
+                own = factor.Factor(path.parent, arrays, cae.room(), cae.first_to_go)
+            del arrays
+        except factor.Unused as unused:
+            self.unfactored = str(unused)
+            return None
+        at_rows, at_axes = np.nonzero(free)
+        node_of = np.zeros(len(self.points), dtype=np.int64)
+        node_of[list(self.row.values())] = list(self.row.keys())
+        self.factored_at = (at_rows, at_axes)
+        self.factored_nodes = node_of[at_rows]
+        self.own_factor = {
+            "equations": equations, "entries": entries, "factor_entries": own.nnz,
+            "assembled_s": round(assembled_s, 2), "factor_s": own.factor_s,
+            "corrections_s": [],
+        }  # fmt: skip
+        return own
+
+    def _factored(self, took: float) -> None:
+        """A correction solved on `load`'s own factor, and how long it and its replay took."""
+        if self.own_factor is not None:
+            self.own_factor["corrections_s"].append(round(took, 2))
+
+    def _replayed(self, fea: Any, job: Path, text: str, own: factor.Factor,
+                  left: np.ndarray) -> bool:
+        """A correction, what's `left` unbalanced, solved on `load`'s own factor, and CalculiX's
+        files of it written by CalculiX from that movement (`factor.replay_input`), where its
+        own solve wrote them before (mqucifer/print-shop#409). False where it can't be, and why
+        in `unfactored`: CalculiX solves it, and the rest, as before."""
+        rows, axes = self.factored_at
+        try:
+            stored = np.zeros(left.shape, dtype=bool)
+            stored[rows, axes] = True
+            if np.any(left[~stored] != 0):
+                raise factor.Unused("a correction's load falls on a movement that's held")
+            # Each load as the correction's input gives it CalculiX (`_cload`).
+            load = np.array([float(f"{v:.12g}") for v in left[rows, axes].tolist()])
+            moved = own.solve(load)
+            job.write_text(factor.replay_input(text, self.factored_nodes, axes + 1, moved))
+            fea.inp_file_name = str(job)
+            ccx_one_thread(fea)
+            said = str(getattr(fea, "ccx_stdout", ""))
+            wrong = [w.strip() for w in said.splitlines() if "*ERROR" in w]
+            if wrong or not job.with_suffix(".frd").exists():
+                raise factor.Unused(
+                    "CalculiX didn't write the correction from its movement"
+                    + (f": {wrong[0]}" if wrong else ""))
+            printed = _printed(str(job.with_suffix(".dat")), self.row)
+            if not factor.printed_agrees(printed[rows, axes], moved):
+                raise factor.Unused(
+                    "CalculiX's seven figures of the correction aren't the movement it was given")
+        except factor.Unused as unused:
+            self.unfactored = str(unused)
+            return False
         return True
 
     def _wired(self) -> np.ndarray:
@@ -3715,6 +3868,11 @@ REFINE_SAID = 6
 #: faster, and the iterative one solves it where the direct one meets the container's memory.
 #: `tests/cae_cases/load_forced.py` turns it on to hold its figures to the direct solver's.
 ITERATE_PRINTED = False
+#: Whether a direct solve's corrections are solved on `load`'s own factor of the stiffness,
+#: factorised once (`bench/factor.py`, mqucifer/print-shop#409), where each was CalculiX's own
+#: solve, which factorised it again. `tests/cae_cases/load_forced.py` turns it off to hold every
+#: figure to CalculiX's own corrections.
+OWN_FACTOR = True
 #: CalculiX's words for each element it finds turned inside out, with its number.
 INVERTED = re.compile(r"determinant in element\s+(\d+)")
 #: How many times the parts are meshed again finer where gmsh's triangles cross, each time
@@ -4592,6 +4750,10 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
             "solves": [{"solver": kind, "took_s": round(float(took), 2)}
                        for kind, took in getattr(model, "tries", []) or []],
             "residuals": [float(f"{r:.3e}") for r in getattr(model, "residuals", None) or []],
+            # The corrections' own factor of the stiffness, and its times, or why there
+            # was none (mqucifer/print-shop#409).
+            "own_factor": getattr(model, "own_factor", None),
+            "unfactored": getattr(model, "unfactored", None) or None,
             "read_s": round(time.time() - reading, 2) if reading is not None else None,
             "total_s": round(time.time() - began, 2),
         })
@@ -5694,10 +5856,15 @@ def _joint(
         "coarse_force_n": _list(other["force"]),
         "coarse_moment_nmm": _list(other["moment"]),
     }
+    # A force square to the faces too small to print isn't a pull or a push: its sign is the
+    # solve's last figures, which two ways of solving the same K differ in
+    # (mqucifer/print-shop#409).
+    square = ("" if f"{abs(along):.2f}" == "0.00" else
+              "a pull " if along > 0 else "a push ")  # fmt: skip
     report.line(
         f"the joint {joint.name}, {joint.kind}, over {read['area_mm2']:.1f} mm² round "
         f"{_xyz(read['at'])}: it carries {np.linalg.norm(read['force']):.2f} N, "
-        f"{abs(along):.2f} N of it a {'pull' if along > 0 else 'push'} square to the faces "
+        f"{abs(along):.2f} N of it {square}square to the faces "
         f"and {shear:.2f} N along them, with a bending moment of "
         f"{one['bending_nmm']:.1f} N·mm and a twist of {abs(one['twist_nmm']):.1f} N·mm, as "
         f"joints.{joint.name}"

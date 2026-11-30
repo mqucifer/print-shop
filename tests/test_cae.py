@@ -2159,6 +2159,7 @@ def test_two_passes_stand_in_only_a_bolt_s_bore_by_a_square_no_narrower_than_it(
 
 
 @pytest.mark.assembly
+@pytest.mark.glass
 def test_two_passes_that_can_t_end_in_time_leave_a_glass_band_its_lower_bound(
     cae: Any, glass: Path
 ) -> None:
@@ -2192,6 +2193,7 @@ def test_two_passes_that_can_t_end_in_time_leave_a_glass_band_its_lower_bound(
 
 
 @pytest.mark.assembly
+@pytest.mark.xdist_group("stool")
 def test_an_assembly_s_one_pass_that_can_t_end_in_its_time_goes_on_to_two_passes(
     cae: Any, stool: dict[str, Answer]
 ) -> None:
@@ -2243,6 +2245,7 @@ def stool(cae: Any) -> dict[str, Answer]:
 
 
 @pytest.mark.assembly
+@pytest.mark.xdist_group("stool")
 def test_a_bolt_left_out_gives_first_and_two_passes_read_no_lower_than_one(
     stool: dict[str, Answer],
 ) -> None:
@@ -2403,6 +2406,7 @@ def glass(cae: Any) -> Path:
 
 
 @pytest.mark.assembly
+@pytest.mark.glass
 def test_a_traced_glass_frame_reads_alone_with_its_elements_straight(
     cae: Any, glass: Path
 ) -> None:
@@ -2441,6 +2445,7 @@ def test_a_traced_glass_frame_reads_alone_with_its_elements_straight(
 
 
 @pytest.mark.assembly
+@pytest.mark.glass
 def test_a_glass_frame_bolted_to_a_block_reads_as_a_lower_bound_with_its_band_left_out(
     cae: Any, glass: Path
 ) -> None:
