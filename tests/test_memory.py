@@ -139,7 +139,7 @@ def test_the_record_keeps_each_checks_tries_against_the_needs_command(tmp_path: 
         f"{nudge.CHECKS_HEADING}\n\n{nudge.CHECKS_ABOUT}\n\n"
         "## `capture` on `frame.step`\n"
         f"The needs: `held` runs it as `{NEED}`.\n"
-        "- call 1, `--layer 0.3` (the need: none): FAIL: try 1, frame.step --min-lip 1.2 "
+        "- call 1, `--layer 0.3` (the need: `--layer 0.2`): FAIL: try 1, frame.step --min-lip 1.2 "
         "--layer 0.3\n"
         "- call 2, `--min-lip 0.35` (the need: `--min-lip 1.2`): FAIL: try 2, frame.step "
         "--min-lip 0.35\n"
@@ -148,7 +148,8 @@ def test_the_record_keeps_each_checks_tries_against_the_needs_command(tmp_path: 
         "## `thin` on `frame.step`\n"
         "No need runs it: each try is against its first.\n"
         "- call 3, the first try, no options: OK: try 3, frame.step\n"
-        "- call 4, `--nozzle 0.6` (first try: none): FAIL: try 4, frame.step --nozzle 0.6\n"
+        "- call 4, `--nozzle 0.6` (first try: `--nozzle 0.4`): FAIL: try 4, frame.step "
+        "--nozzle 0.6\n"
     )
     shorter = nudge.record(run._bench_tries(), run._wanted(), last=1)
     assert "- (2 earlier tries: `record/CHECKS.md`)" in shorter

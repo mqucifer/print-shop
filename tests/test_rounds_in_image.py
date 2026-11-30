@@ -2299,7 +2299,7 @@ def test_a_fault_to_fix_first_goes_back_apart_from_the_pick(tmp_path: Path) -> N
         json.dumps({"pick": "A", "reason": "It reads.", "by": "sponsor", "fix": "x"})
     )
     run, model = again(run, [tool("blocked", reason="stop")])
-    with pytest.raises(Refused, match="holds pick, reason, by and fix_first"):
+    with pytest.raises(Refused, match="holds pick, reason, by, fix_first and rulings"):
         run.resume()
     (folder / "pick.json").write_text(
         json.dumps(

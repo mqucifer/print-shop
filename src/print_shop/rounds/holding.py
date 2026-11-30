@@ -130,10 +130,14 @@ class Ruling:
         return nudge.check_of(self.argv)
 
     def of(self, held: Held) -> bool:
-        if held.check != self.check:
+        """Whether it's of this held check. Never of a need's own: `done` reads the need
+        whatever anyone rules, so a check marked as needing nothing more would say the opposite
+        of `done`'s next refusal."""
+        if held.check != self.check or held.needs:
             return False
-        mine = _settings(self.argv)
-        return not mine or any(_settings(one.argv) == mine for one in held.tries)
+        return not nudge.options(self.argv) or any(
+            _settings(one.argv) == _settings(self.argv) for one in held.tries
+        )
 
 
 @dataclass
@@ -156,7 +160,7 @@ class Held:
 def _settings(argv: list[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """A try's settings, so two tries that differ only in how a number is written are one."""
     found = []
-    for name, values in sorted(nudge.options(argv).items()):
+    for name, values in sorted(nudge.settled(argv).items()):
         shown = []
         for value in values:
             try:

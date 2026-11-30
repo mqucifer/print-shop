@@ -369,7 +369,8 @@ def _rulings_read(
         return []
     if not isinstance(given, list):
         raise Refused(f'{path}: `rulings` is a list of {{"check": ..., "ruling": ...}}')
-    shown = [(str(h["command"]), tuple(h["files"])) for h in asked.get("held_checks") or []]
+    held = asked.get("held_checks") or []
+    shown = [(str(h["command"]), tuple(h["files"])) for h in held]
     found: list[tuple[list[str], str]] = []
     for one in given:
         if not isinstance(one, dict) or set(one) != {"check", "ruling"}:
@@ -387,6 +388,29 @@ def _rulings_read(
             raise Refused(
                 f"{path}: `{one['check']}` isn't a held check the question showed, by its command "
                 f"and files. It showed: {named or 'none'}"
+            )
+        of = [h for h in held if (str(h["command"]), tuple(h["files"])) == nudge.check_of(argv)]
+        apart = [h for h in of if not h.get("needs")]
+        if not apart:
+            # A need's own check: `done` reads it whatever's ruled, so a ruling would tell the
+            # model the opposite of `done`'s next refusal.
+            needs_named = ", ".join(f"`{n}`" for h in of for n in h.get("needs") or [])
+            raise Refused(
+                f"{path}: `{one['check']}` is {needs_named}'s own check, which `done` reads "
+                "whatever is ruled. To change what it asks, reopen the needs with a note "
+                "(`resume --reopen-needs --note FILE`), or name it in `fix_first` to have it "
+                "fixed."
+            )
+        if nudge.options(argv) and not any(
+            holding._settings(list(t["argv"])) == holding._settings(argv)
+            for h in apart
+            for t in h["tries"]
+        ):
+            tried = "; ".join(f"`{shlex.join(t['argv'])}`" for h in apart for t in h["tries"])
+            raise Refused(
+                f"{path}: `{one['check']}` names figures no held try of it was at, so it would "
+                f"mark nothing. The question showed: {tried}. Name one of those, or the check "
+                "without figures for every try of it."
             )
         found.append((argv, words))
     return found
@@ -2651,9 +2675,14 @@ class Run:
                 return str((entry.get("check") or {}).get("command") or entry.get("command") or "")
         return ""
 
+    def _present(self) -> set[str]:
+        """Every file in `work/`, made folders and all: a check on `panes/` reads files that are
+        there (mqucifer/print-shop#410)."""
+        return {str(p) for p in paths.walk_plain(self.work)}
+
     def _holding(self) -> list[holding.Held]:
         """Each check whose failure is still open (`holding.py`)."""
-        present = {str(p) for p in paths.walk_plain(self.work, skip_made=True)}
+        present = self._present()
         asides = [
             holding.Aside(int(a["at_call"]), (str(a["command"]), tuple(a["files"])), str(a["why"]))
             for a in self.state.asides
@@ -2677,7 +2706,7 @@ class Run:
     def _gone_held(self) -> list[holding.Held]:
         """Each held check dropped as its files are gone that no stop has said yet
         (mqucifer/print-shop#410)."""
-        present = {str(p) for p in paths.walk_plain(self.work, skip_made=True)}
+        present = self._present()
         asides = [
             holding.Aside(int(a["at_call"]), (str(a["command"]), tuple(a["files"])), str(a["why"]))
             for a in self.state.asides

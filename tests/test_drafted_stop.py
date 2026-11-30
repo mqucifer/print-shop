@@ -355,3 +355,69 @@ def test_a_ruling_names_its_figures_or_none() -> None:
     assert Ruling(OFF.split(), "the Sponsor", "x", 1).of(held)
     assert Ruling(f"capture {FRAME} pane.step".split(), "the Sponsor", "x", 1).of(held)
     assert not Ruling(LIPS.split(), "the Sponsor", "x", 1).of(held)
+
+
+# The cold review of mqucifer/print-shop#412
+
+
+def test_a_check_on_files_in_a_made_folder_is_held_while_they_are_there(tmp_path: Path) -> None:
+    """`panes/` is a folder runs make, which a clean run leaves out: its files are still there."""
+    light = f"light panes/a.stl {FRAME}"
+    run = planted(tmp_path, tool("bench", command=light), answers=("FAIL",))
+    (run.work / "panes").mkdir()
+    (run.work / "panes" / "a.stl").write_text("x")
+    assert run.drive().name == "blocked"
+    assert [h.check[0] for h in run._holding()] == ["light"]
+    assert run._gone_held() == []
+    (run.work / "panes" / "a.stl").unlink()
+    assert run._holding() == [] and [h.check[0] for h in run._gone_held()] == ["light"]
+
+
+def test_a_ruling_without_figures_never_marks_the_needs_own_check() -> None:
+    wanted = [Wanted("lips", LIPS, LIPS.split())]
+    present = {FRAME, "pane.step"}
+    tries = [Tried(1, OFF.split(), False, "FAIL"), Tried(2, LIPS.split(), False, "FAIL")]
+    bare = Ruling(f"capture {FRAME} pane.step".split(), "the Sponsor", "Fine as it is.", 1)
+    found = holding.failing(tries, wanted, present, None, None, rulings=[bare])
+    assert [(bool(h.needs), bool(h.ruled)) for h in found] == [(False, True), (True, False)]
+    said = holding.said(found)
+    assert said.count("ruled by the Sponsor") == 1
+    assert "`lips` runs it as" in said and "which `done` checks" in said
+
+
+def test_a_ruling_on_a_needs_own_check_or_at_figures_no_try_was_at_is_refused(
+    tmp_path: Path,
+) -> None:
+    run = planted(tmp_path, tool("bench", command=LIPS), ASK, SEND, answers=("FAIL", "FAIL"))
+    assert run.drive().name == "ask"
+    ask = run.folder / "asks" / "1" / "pick.json"
+    base = {"pick": "A", "reason": "Reads right.", "by": "sponsor"}
+    ask.write_text(json.dumps({**base, "rulings": [{"check": LIPS, "ruling": "It's fine."}]}))
+    with pytest.raises(Refused, match="is `lips`'s own check, which `done` reads"):
+        loaded(run).resume()
+
+    other = planted(
+        tmp_path / "other", tool("bench", command=OFF), ASK, SEND, answers=("FAIL", "FAIL")
+    )
+    assert other.drive().name == "ask"
+    missed = f"capture {FRAME} pane.step --min-visible 40"
+    (other.folder / "asks" / "1" / "pick.json").write_text(
+        json.dumps({**base, "rulings": [{"check": missed, "ruling": "It's fine."}]})
+    )
+    with pytest.raises(Refused, match="names figures no held try of it was at"):
+        loaded(other).resume()
+
+
+def argv(command: str) -> list[str]:
+    return command.split()
+
+
+def test_a_needs_own_command_with_its_views_in_another_order_or_a_default_written_out() -> None:
+    need = "render pane.step --views top side"
+    wanted = [Wanted("look", need, need.split())]
+    assert holding.own_need(argv("render pane.step --views side top"), wanted)
+    assert holding.own_need(argv("render pane.step --views side top --size 768"), wanted)
+    assert not holding.own_need(argv("render pane.step --views side"), wanted)
+    lights = [Wanted("lit", "light pane.step", ["light", "pane.step"])]
+    assert holding.own_need(argv("light pane.step --rays 4000 --layer 0.20"), lights)
+    assert not holding.own_need(argv("light pane.step --rays 2000"), lights)
