@@ -62,7 +62,9 @@ THICK = Need(
 
 
 def test_done_names_each_part_file_no_need_reads_and_checks_nothing(tmp_path: Path) -> None:
-    run = started(tmp_path, tool("done", part=["pane.step"], on_bed=flat("pane.step"), **DONE))
+    run = started(
+        tmp_path, tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=GLASS, **DONE)
+    )
     settled(run, FROM_THE_FRAME)
     assert run.drive().name == "blocked"
     refused = replies(run)[0]
@@ -111,7 +113,7 @@ def test_a_part_file_set_aside_with_its_reason_lets_done_on_and_is_shown_at_the_
 ) -> None:
     run = started(
         tmp_path,
-        tool("done", part=["pane.step"], on_bed=flat("pane.step"), **DONE),
+        tool("done", part=["pane.step"], on_bed=flat("pane.step"), glass=GLASS, **DONE),
         tool("set_aside", file="frame.step", why="Not mine."),
         tool("set_aside", file="pane.step", why=""),
         tool(
@@ -159,6 +161,7 @@ def test_done_refuses_a_need_on_a_reference_the_part_replaces(tmp_path: Path) ->
         "done",
         part=["frame.step", "pane.step"],
         on_bed=flat("frame.step", "pane.step"),
+        glass=[{**GLASS[0], "frame": "frame.step"}],
         **DONE,
     ))
     (run.work / "frame.step").write_text("x")

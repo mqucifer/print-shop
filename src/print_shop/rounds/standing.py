@@ -36,6 +36,14 @@ refinement pass's plates). A declaration's thicknesses are read against its file
 taken (`borne_out`), and a stepped pane declared flat fails `light`: read alone, a flush pane as
 it sits needs support, and the way out of that isn't to weaken the check.
 
+**The flush form whole** (mqucifer/print-shop#395). Both of a flush pane's files are of the part:
+the one where it sits is checked as it is, and a need that reads it stands, and it prints as its
+laid file, so `done`'s `on_bed` gives a side for the laid file and none for it. On a design run
+`done` showed the form a piece at a time, a side for each pane where it sits, a need off the part
+once they were taken out, and `glass` wanting the laid files, and the run went round between
+them. So a declaration is refused for every fault in it at once, before `done` asks for any side
+and before `ask` draws its sheet, and each refusal shows the whole form (`FLUSH_SHAPE`).
+
 **The request's lip rule is the person's** (mqucifer/print-shop#400). A request that sizes
 each pane's rim by the share left visible gives three figures: the full rim and the least, in mm
 before play, and the share, in percent. Whoever starts or resumes the run gives them, with
@@ -82,15 +90,19 @@ SHAPE = (
     "`part` is a frame, a pane or `with`; a given file may be one too, as "
     "`references/frame.step`."
 )
+#: A flush frame's whole form, `part`, `glass` and `on_bed` together (mqucifer/print-shop#395): on
+#: a design run each refusal showed one of them, and the run went round between them.
 FLUSH_SHAPE = (
-    "A flush frame, as `pieces build --flush` writes it, declares each pane twice: where it sits "
-    "in `panes`, and the file it prints from in `laid`, with its raised face's thickness: "
-    '{"frame": "frame.step", "panes": ["pane_blue.step"], "laid": {"pane_blue.step": '
-    '"pane_blue-laid.step"}, "pocket_z": 1.3, "clearance": 0.25, "pane_thickness": 1.0, '
-    '"face_thickness": 0.8, "face_clearance": 0.25}. `pane_thickness` is then the body\'s, and '
-    "`face_clearance` the play round the raised face, `clearance` unless given: `pieces build "
-    "--flush` gives the whole of it as `glass` in its numbers."
+    "Flush, as `pieces build --flush` gives it in `glass`, whole: "
+    '"part": ["frame.step", "pane.step", "pane-laid.step"], "glass": [{"frame": "frame.step", '
+    '"panes": ["pane.step"], "laid": {"pane.step": "pane-laid.step"}, "pocket_z": 1.3, '
+    '"clearance": 0.25, "pane_thickness": 1.0, "face_thickness": 0.8, "face_clearance": 0.25}], '
+    '"on_bed": {"frame.step": "-z", "pane-laid.step": "-z"}. A pane where it sits is checked, '
+    "needs on it too, but prints as its laid file, which `on_bed` names. `pane_thickness` is "
+    "the body's. A variant's `files` hold both."
 )
+#: The ending `pieces build --flush` gives a pane's laid file, beside the file where it sits.
+LAID_ENDING = "-laid"
 HEADING = "Every pane, by `light`, `capture` and `pause`, whatever the needs say:"
 #: The lip rule's figures, as `capture` takes them and the run keeps them (mqucifer/print-shop#400).
 LIPS = ("full_rim", "least_rim", "min_visible")
@@ -275,49 +287,111 @@ def _figure(entry: dict[str, Any], key: str, positive: bool = True) -> float | N
     return float(value)
 
 
+def refused(faults: list[str], lips: bool = False) -> str:
+    """`glass` refused for every fault found in it at once, with both forms whole: on a design
+    run a flush declaration was refused three times, a fault at a time (mqucifer/print-shop#395)."""
+    head = LIPS_REFUSED if lips else ""
+    if not faults:
+        return f"{head}{SHAPE}\n{FLUSH_SHAPE}"
+    listed = "\n".join(f"- {fault}" for fault in faults)
+    return (
+        f"{head}`glass` isn't taken, for each of these at once:\n{listed}\n{SHAPE}\n{FLUSH_SHAPE}"
+    )
+
+
+def laid_beside(name: str) -> str:
+    """The laid file `pieces build --flush` writes beside a pane's file where it sits."""
+    path = Path(name)
+    return str(path.with_name(f"{path.stem}{LAID_ENDING}{path.suffix}"))
+
+
+def is_laid(name: str) -> bool:
+    """Whether a file is named as `pieces build --flush` names a pane's laid file."""
+    return Path(name).stem.endswith(LAID_ENDING)
+
+
 def read(given: Any, part: list[str], work: Path, whole: bool = True) -> list[Glass] | str:
-    """The declaration, or what's wrong with it. Each file is of `part` or under `references/`,
-    and with `whole`, as at `done`, every file of `part` is in it."""
+    """The declaration, or every fault in it at once. Each file is of `part` or under
+    `references/`, and with `whole`, as at `done`, every file of `part` is in it. A flush pane's
+    file where it sits and its laid file are both of `part` (mqucifer/print-shop#395)."""
     if not isinstance(given, list) or not given:
-        return SHAPE
+        return refused(["`glass` is a list with an entry for each frame."])
     found: list[Glass] = []
     named: list[str] = []
-    for entry in given:
-        if isinstance(entry, dict) and set(LIPS) & set(entry):
-            return LIPS_REFUSED + SHAPE
-        if not isinstance(entry, dict) or not {"frame", "panes"} <= set(entry) <= KEYS | FLUSH_KEYS:
-            return SHAPE
-        frame, panes, others = entry["frame"], entry["panes"], entry.get("with") or []
-        if not isinstance(frame, str) or not frame.strip():
-            return SHAPE
+    faults: list[str] = []
+    lips = False
+    for k, entry in enumerate(given, 1):
+        if not isinstance(entry, dict):
+            faults.append(f"entry {k} isn't a frame's entry, `{{...}}`")
+            continue
+        lips = lips or bool(set(LIPS) & set(entry))
+        before = len(faults)
+        named_frame = entry.get("frame")
+        files: list[str] = (
+            [named_frame] if isinstance(named_frame, str) and named_frame.strip() else []
+        )
+        frame = files[0] if files else f"entry {k}"
+        if not files:
+            faults.append(f"entry {k} names no `frame`, its frame's file")
+        unknown = sorted(set(entry) - KEYS - FLUSH_KEYS - set(LIPS))
+        if unknown:
+            said = ", ".join(f"`{u}`" for u in unknown)
+            faults.append(f"`{frame}` gives {said}, which `glass` doesn't take")
+        panes, others = entry.get("panes"), entry.get("with") or []
         if not (isinstance(panes, list) and panes and all(isinstance(p, str) for p in panes)):
-            return f"Each frame's `panes` is the list of its pane files. {SHAPE}"
+            faults.append(f"`{frame}`'s `panes` isn't the list of its pane files")
+            panes = []
         if not (isinstance(others, list) and all(isinstance(o, str) for o in others)):
-            return SHAPE
+            faults.append(f"`{frame}`'s `with` isn't a list of files")
+            others = []
         figures = {
             "pocket_z": _figure(entry, "pocket_z", positive=False),
             "clearance": _figure(entry, "clearance"),
             "pane_thickness": _figure(entry, "pane_thickness"),
         }
-        missing = [k for k, v in figures.items() if v is None]
+        missing = [key for key, v in figures.items() if v is None]
         if missing:
-            said = ", ".join(f"`{k}`" for k in missing)
-            return (
-                f"`{frame}`: {said} is a number in mm, and the play and thickness more than 0. "
-                + SHAPE
+            said = ", ".join(f"`{key}`" for key in missing)
+            faults.append(
+                f"`{frame}`: {said} is a number in mm, and the play and thickness more than 0"
             )
-        flush = _flush_of(entry, frame, panes, figures["clearance"] or 0.0)
-        if isinstance(flush, str):
-            return flush
-        laid, face, face_play = flush
-        for name in [frame, *panes, *others, *(one for _, one in laid)]:
+        laid, face, face_play, flush_faults = _flush_of(
+            entry, frame, panes, figures["clearance"] or 0.0
+        )
+        faults += flush_faults
+        # Each pane's laid file as given, though the rest of its declaration is wrong: what's
+        # wrong with where each file is goes with it.
+        given_laid = entry.get("laid")
+        sits = {
+            p: v
+            for p, v in (given_laid.items() if isinstance(given_laid, dict) else [])
+            if isinstance(p, str) and isinstance(v, str)
+        }
+        laid_of = {v: p for p, v in sits.items() if p in panes and v not in panes}
+        for name in [*files, *panes, *others, *laid_of]:
             if name in named:
-                return f"`{name}` is named twice in `glass`: each file is one frame, pane or `with`"
-            if name not in part and not (
-                name.startswith("references/") and (work / name).is_file()
-            ):
-                return f"`{name}` in `glass` isn't a file of `part` or a given reference. {SHAPE}"
+                faults.append(
+                    f"`{name}` is named twice in `glass`: each file is one frame, pane, laid "
+                    "file or `with`"
+                )
+                continue
             named.append(name)
+            if name in part or (name.startswith("references/") and (work / name).is_file()):
+                continue
+            if name in sits and name in panes:
+                faults.append(
+                    f"`{name}` isn't in `part`: a flush pane's file where it sits stays in "
+                    f"`part`, read as it sits, and prints as its laid file `{sits[name]}`"
+                )
+            elif name in laid_of:
+                faults.append(
+                    f"`{name}`, the laid file `{laid_of[name]}` prints from, isn't in `part`: "
+                    "it's what prints, so it's in `part` too"
+                )
+            else:
+                faults.append(f"`{name}` in `glass` isn't a file of `part` or a given reference")
+        if len(faults) > before or lips:
+            continue
         found.append(
             Glass(
                 frame,
@@ -335,74 +409,86 @@ def read(given: Any, part: list[str], work: Path, whole: bool = True) -> list[Gl
     left = [name for name in part if name not in named]
     if whole and left:
         said = ", ".join(f"`{name}`" for name in left)
-        return (
-            f"`glass` leaves out {said}: every file of `part` is a frame, a pane or `with`, so "
-            f"`light`, `capture` and `pause` read every pane. {SHAPE}"
+        laid_left = [name for name in left if is_laid(name)]
+        faults.append(
+            f"`glass` leaves out {said}: every file of `part` is a frame, a pane, a laid file or "
+            "`with`, so `light`, `capture` and `pause` read every pane"
+            + (
+                f"; {', '.join(f'`{n}`' for n in laid_left)} "
+                + ("is" if len(laid_left) == 1 else "are")
+                + " named as a flush pane's laid file, which goes in its frame's `laid`, by the "
+                "pane where it sits"
+                if laid_left
+                else ""
+            )
         )
+    if faults or lips:
+        return refused(faults, lips)
     return found
 
 
 def _flush_of(
     entry: dict[str, Any], frame: str, panes: list[str], clearance: float
-) -> tuple[tuple[tuple[str, str], ...], float | None, float | None] | str:
-    """A flush frame's own figures, or what's wrong with them: every pane with its laid file,
-    and the raised face's thickness. Nothing for a flat frame, which has none of them."""
+) -> tuple[tuple[tuple[str, str], ...], float | None, float | None, list[str]]:
+    """A flush frame's own figures, and every fault in them: every pane with its laid file, and
+    the raised face's thickness. Nothing for a flat frame, which has none of them."""
     if not FLUSH_KEYS & set(entry):
-        return (), None, None
+        return (), None, None, []
+    faults: list[str] = []
     laid = entry.get("laid")
     if not isinstance(laid, dict) or not all(
         isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in laid.items()
     ):
-        return (
+        faults.append(
             f"`{frame}` is declared flush, and its `laid` isn't each pane's file with the file "
-            f"it prints from. {FLUSH_SHAPE}"
+            "it prints from"
         )
+        laid = {}
     missing = [p for p in panes if p not in laid]
     if missing:
         said = ", ".join(f"`{p}`" for p in missing)
-        return (
+        beside = [laid_beside(p) for p in missing]
+        faults.append(
             f"`{frame}` is declared flush, and `laid` names no file to print {said} from: a "
-            f"flush pane prints from its laid file, body down, and every pane has one. "
-            f"{FLUSH_SHAPE}"
+            "flush pane prints from its laid file, body down, and every pane has one "
+            f"(`pieces build --flush` writes {', '.join(f'`{b}`' for b in beside)})"
         )
     stray = [p for p in laid if p not in panes]
     if stray:
         said = ", ".join(f"`{p}`" for p in stray)
-        return f"`{frame}`'s `laid` names {said}, which isn't one of its `panes`. {FLUSH_SHAPE}"
-    twice = [v for v in laid.values() if list(laid.values()).count(v) > 1 or v in panes]
-    if twice:
-        return (
-            f"`{frame}`'s `laid` names `{twice[0]}` for more than one pane, or as a pane: each "
-            f"pane prints from a file of its own. {FLUSH_SHAPE}"
+        faults.append(f"`{frame}`'s `laid` names {said}, which isn't one of its `panes`")
+    twice = list(
+        dict.fromkeys(v for v in laid.values() if list(laid.values()).count(v) > 1 or v in panes)
+    )
+    for one in twice:
+        faults.append(
+            f"`{frame}`'s `laid` names `{one}` for more than one pane, or as a pane: each pane "
+            "prints from a file of its own"
         )
-    given = [v for v in laid.values() if v.startswith("references/")]
-    if given:
-        return (
-            f"`{frame}`'s `laid` names `{given[0]}`, a given file: a laid file is what prints, "
-            f"so it's a file of `part`. {FLUSH_SHAPE}"
+    for one in [v for v in laid.values() if v.startswith("references/")]:
+        faults.append(
+            f"`{frame}`'s `laid` names `{one}`, a given file: a laid file is what prints, so "
+            "it's a file of `part`"
         )
     face = _figure(entry, "face_thickness")
     if face is None:
-        return (
+        faults.append(
             f"`{frame}` is declared flush, and `face_thickness` isn't its raised face's "
-            f"thickness, a number in mm over 0. {FLUSH_SHAPE}"
+            "thickness, a number in mm over 0"
         )
     play = _figure(entry, "face_clearance") if "face_clearance" in entry else clearance
     if play is None:
-        return f"`{frame}`'s `face_clearance` is the play round each raised face, in mm over 0"
-    return tuple((p, laid[p]) for p in panes), face, play
+        faults.append(
+            f"`{frame}`'s `face_clearance` isn't the play round each raised face, in mm over 0"
+        )
+    if faults:
+        return (), None, None, faults
+    return tuple((p, laid[p]) for p in panes), face, play, []
 
 
-def placed_panes(given: Any) -> set[str]:
-    """The flush panes a `glass` as given names where they sit, by its `laid`, read before the
-    declaration is: a flush pane where it sits isn't printed, its laid file is. Nothing where
-    it isn't one."""
-    found: set[str] = set()
-    for entry in given if isinstance(given, list) else []:
-        laid = entry.get("laid") if isinstance(entry, dict) else None
-        if isinstance(laid, dict):
-            found |= {name for name in laid if isinstance(name, str)}
-    return found
+def prints_as(glass: list[Glass]) -> dict[str, str]:
+    """Each flush pane's file where it sits, by the laid file it prints as."""
+    return {pane: laid for one in glass for pane, laid in one.laid}
 
 
 def steps_wanted(glass: list[Glass]) -> list[str]:
