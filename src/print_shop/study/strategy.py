@@ -61,6 +61,7 @@ __all__ = [
     "Step",
     "Strategy",
     "gives_first",
+    "joint_of",
     "reaches",
 ]
 
@@ -132,6 +133,10 @@ class GivesFirst:
     depth_mm: float | None = None
     face: str = ""
     skin_mm: float | None = None
+    #: The as-printed read whose kind it takes, where that read's worst lay at this place of
+    #: the solid pass's but of the other kind, skin for core or core for skin (`solid.
+    #: disagreement`): the as-printed kind chooses what targets it there.
+    printed_as: str = ""
 
     @property
     def settings(self) -> tuple[str, ...]:
@@ -203,9 +208,13 @@ class GivesFirst:
         face = f"its {self.face} face" if self.face else "its nearest face"
         skin = f"the defaults' skin there, {self.skin_mm:.2f} mm" if self.skin_mm is not None \
             else "the defaults' skin"
-        near = "within" if self.what == "skin" else "past"
-        return (f"{self.depth_mm:.2f} mm under {face}, {near} {skin}: "
-                + ("near its surface" if self.what == "skin" else "deep"))
+        shallow = self.skin_mm is not None and self.depth_mm <= self.skin_mm
+        said = (f"{self.depth_mm:.2f} mm under {face}, {'within' if shallow else 'past'} "
+                f"{skin}: " + ("near its surface" if shallow else "deep"))
+        if self.printed_as:
+            said += (f", but as printed in {self.printed_as} {self.what_said()} gives first "
+                     "there, so its settings target it")
+        return said
 
     def place_said(self) -> str:
         if self.solid:
@@ -262,10 +271,10 @@ class GivesFirst:
                 "place": self.place, "at": list(self.at) if self.at else None,
                 "joint": self.joint, "cell": self.cell, "part": self.part,
                 "solid": self.solid, "depth_mm": self.depth_mm, "face": self.face,
-                "skin_mm": self.skin_mm, "said": self.said()}
+                "skin_mm": self.skin_mm, "printed_as": self.printed_as, "said": self.said()}
 
 
-def _joint_of(name: str) -> str:
+def joint_of(name: str) -> str:
     """A joint's region's name, as the joint's own: `bar+post-bolt-1` is `bar+post`'s
     (`slicer.joints.round_joints`)."""
     for mark in ("-bolt-", "-latch"):

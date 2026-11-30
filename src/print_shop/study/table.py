@@ -225,7 +225,7 @@ def _strategy(result: StudyResult) -> list[str]:
            "strength read; and each made stronger only what gave first."]
     out += _solid(result)
     # The solid pass's places are said with it: here, what else gave first, as printed.
-    firsts = [g for g in result.gives_first if not g.get("solid")]
+    firsts = [g for g in result.gives_first if not g.get("solid") or g.get("printed_as")]
     if firsts:
         out += ["", "What gave first as printed, and where, which the candidates targeted "
                 "too:" if result.solid.get("places") else "What gave first, and where:", ""]
@@ -272,8 +272,8 @@ def _solid(result: StudyResult) -> list[str]:
         out += ["", "Each is evidence of which way of finding places is right: the solid "
                 "pass's, or the as-printed read's."]
     elif result.solid.get("places"):
-        out.append(f"Every as-printed read's worst lay within {FAR_MM:g} mm of a place the "
-                   "solid pass named, or had no place to compare.")
+        out.append(f"Every as-printed read's worst lay within {FAR_MM:g} mm of a place of its "
+                   "kind the solid pass named, or had no place to compare.")
     else:
         out.append("The solid pass named no place, so what gave first was read from the "
                    "defaults' as-printed read, as before it.")

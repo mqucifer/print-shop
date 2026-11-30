@@ -77,6 +77,16 @@ class SolidLoad:
         return {"verdict": "OK", "why": "made up", "numbers": {"parts": {"bar": bar}}}
 
 
+class JointSolidLoad(SolidLoad):
+    """`SolidLoad`, with the bolt between the bar and the post at 70% of what it holds."""
+
+    def __call__(self, case: Case, up: str, out: Path) -> dict[str, Any]:
+        record = super().__call__(case, up, out)
+        record["numbers"]["joints"] = {"bar+post": {"nearest_share": 0.7,
+                                                    "gives_first": "the bolt"}}
+        return record
+
+
 @pytest.fixture
 def part(tmp_path: Path) -> StudyPart:
     stl = bar(tmp_path)
@@ -161,8 +171,8 @@ def test_a_solid_place_at_a_hole_is_at_its_joint(part: StudyPart) -> None:
 def test_an_as_printed_worst_far_from_every_solid_place_disagrees() -> None:
     near = GivesFirst(SOLID, "skin", "across", "standing", 0.8, "one", UNDERSIDE, solid=True)
     joint = GivesFirst(SOLID, "joint", "", "lifted", 0.7, "one", joint="bar+post", solid=True)
-    close = GivesFirst(DEFAULTS, "core", "across", "standing", 1.3, "one", CORE_AT[0])
-    assert disagreement(close, [near]) is None, "7 mm away: within one place's reach"
+    close = GivesFirst(DEFAULTS, "skin", "across", "standing", 1.3, "one", CORE_AT[0])
+    assert disagreement(close, [near]) is None, "7 mm away and of its kind: one place"
     far = GivesFirst(DEFAULTS, "core", "across", "standing", 1.3, "one", (75.0, 10.0, 5.0))
     found = disagreement(far, [near, joint])
     assert found is not None and found.nearest_mm == pytest.approx(30.4, abs=0.1)
@@ -183,11 +193,11 @@ def test_an_as_printed_worst_far_from_every_solid_place_disagrees() -> None:
 
 def test_the_solid_passs_places_become_the_candidates_targets(part: StudyPart) -> None:
     """The solid pass names the underside, near its surface: the whole part's walls target it,
-    and a modifier there of any settings; its infill doesn't, though the as-printed defaults'
-    worst is its core, 7 mm from it, which agrees on the place; and a region elsewhere is
-    refused. Each candidate's reason names the solid pass's place."""
+    and a modifier there of any settings; its infill doesn't, as the as-printed defaults' worst
+    is its skin there too, which agrees in place and kind; and a region elsewhere is refused.
+    Each candidate's reason names the solid pass's place."""
     solid = SolidLoad(part, {"standing": (0.8, UNDERSIDE), "lifted": (0.6, UNDERSIDE)})
-    loading = _set(part, solid, skin=0.6, core=20.0)
+    loading = _set(part, solid, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
         ("read", {"why": "more walls", "settings": {"walls": 4}}),
         ("read", {"why": "denser", "settings": {"infill": 30}}),
@@ -208,12 +218,12 @@ def test_the_solid_passs_places_become_the_candidates_targets(part: StudyPart) -
     assert c2.candidate.aim.startswith("region region-1: 40% infill strengthens its skin (walls "
                                        "or shells) at (45, 10, 0), where the solid pass found")
     assert [g["of"] for g in result.gives_first] == [SOLID]
-    assert result.disagree == [], "the as-printed worst lies within one place's reach"
+    assert result.disagree == [], "the as-printed worst lies there, of its kind"
     assert solid.seen == [("standing", "+z"), ("lifted", "+z")], "read solid, its layers up"
     assert {n for n, _ in loading.seen} == {DEFAULTS, "c1", "c2"}
     text = table(result, "bar", [c.name for c in CASES])
     assert "### The solid pass" in text and "outside the budget of strength reads" in text
-    assert f"within {FAR_MM:g} mm of a place the solid pass named" in text
+    assert f"within {FAR_MM:g} mm of a place of its kind the solid pass named" in text
 
 
 def test_the_budget_doesnt_count_the_solid_pass(part: StudyPart) -> None:
@@ -306,3 +316,90 @@ def test_the_solid_read_leaves_the_parts_print_out(tmp_path: Path) -> None:
         "bar": (None, "z"), "twin": (None, "z"), "post": ({"walls": 4}, None)}
     assert (job.folder / "bar.step").read_text() == "bar.step"
     assert set(job.files) == {"study-assembly.json", "bar.step", "post.step"}
+
+
+def test_a_joint_and_the_regions_round_it_are_one_place_either_way() -> None:
+    """A joint figure is named by its joint, `bar+post`; a point in a region round it is at
+    `bar+post-bolt-1`: neither way is a disagreement, however far its other places lie."""
+    elsewhere = GivesFirst(SOLID, "skin", "across", "standing", 0.8, "one", FAR_END, solid=True)
+    by_figure = GivesFirst(SOLID, "joint", "", "lifted", 0.7, "one", joint="bar+post",
+                           solid=True)
+    at_hole = GivesFirst("c1", "skin", "across", "lifted", 1.4, "one", (17.0, 10.0, 5.0),
+                         "bar+post-bolt-1")
+    assert disagreement(at_hole, [elsewhere, by_figure]) is None, "a point in its region"
+    by_point = GivesFirst(SOLID, "skin", "across", "standing", 0.9, "one", (17.0, 10.0, 5.0),
+                          "bar+post-bolt-1", solid=True)
+    figure = GivesFirst(DEFAULTS, "joint", "", "lifted", 1.2, "one", joint="bar+post")
+    assert disagreement(figure, [elsewhere, by_point]) is None, "its figure, at a point there"
+    other = GivesFirst(DEFAULTS, "joint", "", "lifted", 1.2, "one", joint="bar+lid")
+    assert disagreement(other, [elsewhere, by_point]) is not None, "another joint still is"
+
+
+def test_a_joint_figure_of_the_solid_pass_agrees_with_an_as_printed_worst_at_its_hole(
+    part: StudyPart,
+) -> None:
+    solid = JointSolidLoad(part, {"standing": (0.8, FAR_END), "lifted": (0.6, FAR_END)})
+    _set(part, solid, skin=4.4, core=3.0, across_hole=True)
+    result = run(StudyLoop(chat=Script(
+        ("read", {"why": "a ring round the hole", "regions": [
+            {"joints": ["bar+post-bolt-1"], "margin": 4, "walls": 3}]}),
+        ("read", {"why": "more walls", "settings": {"walls": 5}}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c2", "reason": "it passes"}))), part)
+    assert not _refused(result), [c.result for c in result.calls]
+    assert result.disagree == [], "the as-printed worst at the hole is at the joint it named"
+    assert result.readings[1].candidate.aim.startswith("region bar+post-bolt-1: 3 walls "
+                                                       "strengthens the joint bar+post")
+
+
+def test_a_disagreement_in_kind_is_said_and_the_as_printed_kind_chooses_there(
+    part: StudyPart,
+) -> None:
+    """The solid pass reads the underside's skin; as printed, the defaults' worst is their core
+    7 mm from it: one place, of the other kind. That's said, and the as-printed kind chooses:
+    the whole part's infill targets it, and its walls no longer do."""
+    solid = SolidLoad(part, {"standing": (0.8, UNDERSIDE), "lifted": (0.6, UNDERSIDE)})
+    _set(part, solid, skin=0.6, core=20.0)
+    result = run(StudyLoop(chat=Script(
+        ("read", {"why": "denser", "settings": {"infill": 30}}),
+        ("read", {"why": "more walls", "settings": {"walls": 4}}),
+        ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "it passes"})), least_own=1), part)
+    (walls,) = _refused(result)
+    assert walls.startswith("refused: walls 2 to 4 would strengthen what doesn't give first")
+    (said,) = [d for d in result.disagree if d["reading"] == DEFAULTS]
+    assert said["kind"] == "kind" and said["nearest_mm"] == pytest.approx(7.1, abs=0.1)
+    assert "the reads disagree in kind, so the as-printed kind chooses" in said["said"]
+    assert "where it read its skin (walls or shells) at (45, 10, 0)" in said["said"]
+    (place,) = [g for g in result.gives_first if g["solid"]]
+    assert place["what"] == "core" and place["printed_as"] == DEFAULTS
+    assert "but as printed in defaults its core (its infill) gives first there" in place["said"]
+    assert result.readings[1].candidate.aim.startswith(
+        "infill 15 to 30 strengthens its core (its infill) at (45, 10, 0), where the solid pass "
+        "found it gives first")
+    assert result.recommended == "c1"
+    text = table(result, "bar", [c.name for c in CASES])
+    assert "disagree in kind" in text
+
+
+def test_a_case_the_solid_pass_had_no_answer_under_is_read_as_before(part: StudyPart) -> None:
+    """The solid pass answers standing, deep mid-bar, and has no answer under lifted: under
+    lifted, what gives first is the defaults' as-printed read's, its core, and the study's
+    record says so."""
+    solid = SolidLoad(part, {"standing": (0.8, DEEP)}, none=("lifted",))
+    _set(part, solid, skin=0.6, core=20.0)
+    result = run(StudyLoop(chat=Script(
+        ("read", {"why": "denser", "settings": {"infill": 30}}),
+        ("read", {"why": "a modifier at lifted's worst", "regions": [
+            {"box": _box(CORE_AT[1], 0.5), "infill": 40}]}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "it passes"}))), part)
+    assert not _refused(result), [c.result for c in result.calls]
+    assert [(g["of"], g["what"], g["case"]) for g in result.gives_first] == [
+        (SOLID, "core", "standing"), (DEFAULTS, "core", "lifted")]
+    assert result.disagree == [], "under standing, the as-printed core lies where it read one"
+    assert result.solid["fallback_cases"] == ["lifted"]
+    assert any("no answer under lifted" in line and "read from the as-printed reads as before"
+               in line for line in result.solid["said"])
+    text = table(result, "bar", [c.name for c in CASES])
+    assert "no answer under lifted" in text

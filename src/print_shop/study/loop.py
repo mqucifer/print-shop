@@ -753,42 +753,80 @@ def _placing(part: StudyPart, state: _State
     return _own(part), state.joints, state.places
 
 
+def _only(reading: Reading, cases: set[str]) -> Reading:
+    """A reading under some of its cases alone, as it was read under them."""
+    return Reading(reading.candidate, reading.sliced,
+                   [c for c in reading.cases if c.case in cases], reading.error,
+                   reading.ruled_out, reading.skipped)
+
+
 def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
-    """What gives first, as the strategy targets it, each once. Where the solid pass named
-    places (`study.solid`): each of them, and each as-printed read's worst that lies far from
-    all of them, which is said (`state.disagree`). Where it named none, as before it: in the
-    defaults' reading, and in each read since that fails."""
+    """What gives first, as the strategy targets it, each once.
+
+    Where the solid pass named places (`study.solid`): each of them; each as-printed read's
+    worst, under the cases the solid pass answered, that lies far from all of them, or at one
+    but of the other kind, where the as-printed kind chooses what targets that place, each said
+    (`state.disagree`); and under each case it had no answer under, as before it. As before it,
+    and where it named none: in the defaults' reading, and in each read since that fails."""
     done = state.done()
     own, joints, others = _placing(part, state)
     named = list(state.solid.places) if state.solid is not None else []
-    found: list[GivesFirst] = list(named)
+    unread = set(state.solid.unread()) if state.solid is not None and named else set()
+    answered = {c.name for c in part.cases} - unread
+    # Each place of the solid pass's an as-printed read gave the other kind, by its identity:
+    # the first such read's kind chooses there.
+    relabelled: dict[int, GivesFirst] = {}
+    extra: list[GivesFirst] = []
     seen: set[tuple[Any, ...]] = set()
-    for reading in done:
-        name = reading.candidate.name
-        if named:
-            # The as-printed reads compare: only where one's worst lies far from every place
-            # the solid pass named is it what gives first too.
-            if not reading.answered or reading.ruled_out or reading.skipped:
-                continue
-        elif name != DEFAULTS and not reading.fails:
-            continue
-        if name not in state.firsts:
-            state.firsts[name] = gives_first(reading, own, joints, part.name, others)
-        first = state.firsts[name]
-        if first is None:
-            continue
-        if named and name not in state.disagree:
-            far = disagreement(first, named)
-            if far is None:
-                continue
-            state.disagree[name] = far
+
+    def first_of(key: str, reading: Reading) -> GivesFirst | None:
+        if key not in state.firsts:
+            state.firsts[key] = gives_first(reading, own, joints, part.name, others)
+        return state.firsts[key]
+
+    def add(first: GivesFirst) -> None:
         # Its place too: a fail at another place is what gives first there.
         at = tuple(round(v, 1) for v in first.at) if first.at is not None else None
         same = (first.what, first.way, first.place, first.joint, first.part, first.cell, at)
         if same not in seen:
             seen.add(same)
-            found.append(first)
-    return found
+            extra.append(first)
+
+    for reading in done:
+        name = reading.candidate.name
+        if not named:
+            if name == DEFAULTS or reading.fails:
+                first = first_of(name, reading)
+                if first is not None:
+                    add(first)
+            continue
+        if unread:
+            # A case the solid pass had no answer under is read as before, alone.
+            alone = _only(reading, unread)
+            if name == DEFAULTS or alone.fails:
+                first = first_of(f"{name} under {', '.join(sorted(unread))}", alone)
+                if first is not None:
+                    add(first)
+        # The as-printed reads compare: only where one's worst, under the cases the solid pass
+        # answered, lies far from every place it named, or is of the other kind at one, is it
+        # what gives first too.
+        compared = _only(reading, answered) if unread else reading
+        if not compared.answered or reading.ruled_out or reading.skipped:
+            continue
+        first = first_of(name if not unread else f"{name} compared", compared)
+        if first is None:
+            continue
+        far = state.disagree.get(name) or disagreement(first, named)
+        if far is None:
+            continue
+        state.disagree[name] = far
+        if far.kind == "kind":
+            for place in far.near:
+                relabelled.setdefault(id(place), replace(
+                    place, what=first.what, cell=first.cell, printed_as=name))
+        else:
+            add(first)
+    return [relabelled.get(id(p), p) for p in named] + extra
 
 
 def _gate(loop: StudyLoop, part: StudyPart, state: _State) -> Gate:

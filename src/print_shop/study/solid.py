@@ -22,7 +22,13 @@ pass first. So:
   A modifier region at one may take any settings: it's placed by where, not by what.
 - **Where the reads disagree** (`disagreement`): an as-printed read's worst more than `FAR_MM`
   from every place the solid pass named, or at a joint it didn't name, is said, and its place
-  is targeted too. That's the evidence of which way of finding places is right.
+  is targeted too. One within `FAR_MM` of a place but of the other kind, its core where the
+  solid pass read its skin or the other way, is said too, and the as-printed kind chooses what
+  targets that place: as a solid part's worst lies at its surface, the solid pass rarely says
+  deep. Either is the evidence of which way of finding places is right.
+- **A case the solid pass had no answer under**, where it answered others, is read as before
+  under that case alone: what gives first there is the defaults' as-printed read's, and each
+  read's since that fails (`SolidPass.unread`).
 
 Nothing here runs Orca or `load`: it reads replies, as the loop gives them.
 """
@@ -39,7 +45,7 @@ from print_shop.bench.as_printed import wall_thickness
 from print_shop.bench.printed import Region, Settings
 from print_shop.study.candidate import DEFAULTS
 from print_shop.study.reading import Case, CaseRead
-from print_shop.study.strategy import PLACE_MM, GivesFirst, reaches
+from print_shop.study.strategy import PLACE_MM, GivesFirst, joint_of, reaches
 
 __all__ = [
     "FAR_MM",
@@ -201,6 +207,10 @@ class SolidPass:
     #: Why it read nothing at all, where it didn't, as a study cut off before it began.
     error: str = ""
 
+    def unread(self) -> list[str]:
+        """The cases it had no answer under, by name."""
+        return [c.case for c in self.cases if c.verdict not in ("OK", "FAIL")]
+
     def unanswered(self) -> list[str]:
         """Each case it had no answer under, and why."""
         return [f"{c.case}: {c.verdict}, {c.why}"[:300] for c in self.cases
@@ -221,18 +231,22 @@ class SolidPass:
                          "as-printed read")
         elif each:
             lines += [f"- {p.said()}" for p in self.places]
-        lines += [f"- no answer under {line}" for line in self.unanswered()]
+        under = ("; under it, what gives first is read from the as-printed reads as before: the "
+                 "defaults', and each read's since that fails") if self.places else ""
+        lines += [f"- no answer under {line}{under}" for line in self.unanswered()]
         return lines
 
     def plain(self) -> dict[str, Any]:
         return {"seconds": self.seconds, "error": self.error,
                 "places": [p.plain() for p in self.places],
-                "cases": [c.plain() for c in self.cases], "said": self.said()}
+                "cases": [c.plain() for c in self.cases],
+                "fallback_cases": self.unread() if self.places else [], "said": self.said()}
 
 
 @dataclass(frozen=True)
 class Disagreement:
-    """An as-printed read's worst far from every place the solid pass named."""
+    """An as-printed read's worst far from every place the solid pass named, or at one of them
+    but of the other kind."""
 
     #: The candidate it was read of.
     reading: str
@@ -240,8 +254,19 @@ class Disagreement:
     #: How far it lies from the nearest place of the solid pass's with a point, in mm: None
     #: where none of its part has one.
     nearest_mm: float | None
+    #: `place`: far from every one; `kind`: at the places `near`, each of the other kind.
+    kind: str = "place"
+    near: tuple[GivesFirst, ...] = ()
 
     def said(self) -> str:
+        whose = "the defaults'" if self.reading == DEFAULTS else f"{self.reading}'s"
+        if self.kind == "kind":
+            read = "; ".join(f"{p.what_said()} at ({', '.join(f'{v:g}' for v in p.at or ())})"
+                             for p in self.near)
+            return (f"{whose} worst as printed is {self.first.what_said()}, "
+                    f"{self.nearest_mm:.0f} mm from a place the solid pass named, where it read "
+                    f"{read}: the reads disagree in kind, so the as-printed kind chooses what "
+                    f"targets it there. {self.first.said()}")
         if self.first.joint and self.first.at is None:
             where = f"at the joint {self.first.joint}, which the solid pass didn't name"
         elif self.nearest_mm is None:
@@ -249,29 +274,39 @@ class Disagreement:
         else:
             where = (f"{self.nearest_mm:.0f} mm from the nearest place the solid pass named, "
                      f"past {FAR_MM:g} mm")
-        whose = "the defaults'" if self.reading == DEFAULTS else f"{self.reading}'s"
         return (f"{whose} worst as printed lies {where}: the reads disagree, so its place is "
                 f"targeted too. {self.first.said()}")
 
     def plain(self) -> dict[str, Any]:
-        return {"reading": self.reading, "nearest_mm": self.nearest_mm,
-                "first": self.first.plain(), "said": self.said()}
+        return {"reading": self.reading, "nearest_mm": self.nearest_mm, "kind": self.kind,
+                "near": [p.plain() for p in self.near], "first": self.first.plain(),
+                "said": self.said()}
 
 
 def disagreement(first: GivesFirst | None, named: Sequence[GivesFirst],
                  far: float = FAR_MM) -> Disagreement | None:
     """Whether an as-printed read's worst, `first`, lies far from every place the solid pass
-    named of its part: more than `far` mm from each point, or at a joint none is at. None where
-    it's near one, or has no place to compare (the case's own figure)."""
+    named of its part: more than `far` mm from each point, or at a joint none is at, a joint
+    and each region round it being one (`strategy.joint_of`: `bar+post-bolt-1` is
+    `bar+post`'s). Or, within `far` of places of the skin's or the core's, whether it's of the
+    other kind than every one of them: a `kind` disagreement, naming them. None where it's near
+    one of its kind, or has no place to compare (the case's own figure)."""
     if first is None or (first.at is None and not first.joint):
         return None
     mine = [p for p in named if p.part == first.part]
-    if first.joint and any(p.joint == first.joint for p in mine):
+    if first.joint and any(p.joint and joint_of(p.joint) == joint_of(first.joint)
+                           for p in mine):
         return None
-    points = [p.at for p in mine if p.at is not None]
+    points = [p for p in mine if p.at is not None]
     if first.at is None or not points:
         return Disagreement(first.of, first, None)
-    nearest = min(math.dist(first.at, p) for p in points)
-    if nearest <= far:
-        return None
-    return Disagreement(first.of, first, round(nearest, 1))
+    at = first.at
+    nearest = min(math.dist(at, p.at) for p in points if p.at is not None)
+    if nearest > far:
+        return Disagreement(first.of, first, round(nearest, 1))
+    near = [p for p in points if p.at is not None and math.dist(at, p.at) <= far
+            and p.what in ("skin", "core")]
+    if first.what in ("skin", "core") and near and all(p.what != first.what for p in near):
+        closest = min(math.dist(at, p.at) for p in near if p.at is not None)
+        return Disagreement(first.of, first, round(closest, 1), "kind", tuple(near))
+    return None
