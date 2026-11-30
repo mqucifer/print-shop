@@ -1430,6 +1430,21 @@ def _bounded(strain: np.ndarray, largest: np.ndarray) -> np.ndarray:
     return strain * scale[:, None, None]
 
 
+#: A strain's nine components, by row then column, and the six of a symmetric one: each other's
+#: sums are those of its mirror, to the bit, so they're summed once and copied.
+_UNIQUE = (0, 1, 2, 4, 5, 8)
+_MIRROR = (0, 1, 2, 1, 3, 4, 2, 4, 5)
+
+
+def _components(strains: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each strain's components to be summed, and where each of the nine is among them: six
+    where every strain is symmetric to the bit, else all nine (mqucifer/print-shop#409)."""
+    flat = strains.reshape(len(strains), 9)
+    if np.array_equal(strains, strains.transpose(0, 2, 1)):
+        return flat[:, _UNIQUE], np.array(_MIRROR)
+    return flat, np.arange(9)
+
+
 def element_averaged(middles: np.ndarray, strains: np.ndarray, weights: np.ndarray,
                      cell: float, up: int | None = None,
                      core_at: Callable[[np.ndarray], np.ndarray] | None = None,
@@ -1497,6 +1512,15 @@ def element_averaged(middles: np.ndarray, strains: np.ndarray, weights: np.ndarr
     # all n, each chunk added n zeros to every other row, n² in all, and a sparse lines core,
     # its chunks small and many, spent most of its read there (mqucifer/print-shop#363's
     # nightly). The same sums in the same order, so the same figures to the bit.
+    # The sums binned as one row a pair, each column as it was binned alone, so each is added in
+    # the same order, the same figures to the bit, in one pass where there were 48
+    # (mqucifer/print-shop#409): the squares, the weights' squares, the gram's upper triangle
+    # and the right-hand sides, six of each strain's nine where they're symmetric
+    # (`_components`).
+    upper = [(i, j) for i in range(4) for j in range(i, 4)]
+    unique, mirror = _components(strain)
+    kinds = unique.shape[1]
+    wide = 12 + 4 * kinds
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
         rows = np.arange(start, stop)
@@ -1506,17 +1530,22 @@ def element_averaged(middles: np.ndarray, strains: np.ndarray, weights: np.ndarr
             w = weight[theirs]
             basis = np.concatenate([np.ones((len(w), 1)), where[theirs] - where[mine]], axis=1)
             values = strain[theirs].reshape(-1, 9)
-            squares[start:stop] += np.bincount(at, weights=w * (values**2).sum(axis=1),
-                                               minlength=width)  # fmt: skip
-            weight_squares[start:stop] += np.bincount(at, weights=w * w, minlength=width)
-            np.maximum.at(largest, mine, np.sqrt((values**2).sum(axis=1)))
-            for i in range(4):
-                for j in range(i, 4):
-                    gram[start:stop, i, j] += np.bincount(
-                        at, weights=w * basis[:, i] * basis[:, j], minlength=width)
-                for c in range(9):
-                    right[start:stop, i, c] += np.bincount(
-                        at, weights=w * basis[:, i] * values[:, c], minlength=width)
+            sizes = (values**2).sum(axis=1)
+            np.maximum.at(largest, mine, np.sqrt(sizes))
+            spread = w[:, None] * basis
+            columns = np.concatenate([
+                (w * sizes)[:, None], (w * w)[:, None],
+                np.stack([spread[:, i] * basis[:, j] for i, j in upper], axis=1),
+                (spread[:, :, None] * unique[theirs][:, None, :]).reshape(-1, 4 * kinds),
+            ], axis=1)  # fmt: skip
+            binned = np.bincount((at[:, None] * wide + np.arange(wide)).ravel(),
+                                 weights=columns.ravel(), minlength=wide * width
+                                 ).reshape(width, wide)  # fmt: skip
+            squares[start:stop] += binned[:, 0]
+            weight_squares[start:stop] += binned[:, 1]
+            for k, (i, j) in enumerate(upper):
+                gram[start:stop, i, j] += binned[:, 2 + k]
+            right[start:stop] += binned[:, 12:].reshape(width, 4, kinds)[:, :, mirror]
     for i in range(4):
         for j in range(i):
             gram[:, i, j] = gram[:, j, i]
@@ -1592,13 +1621,20 @@ def in_plane_averaged(places: np.ndarray, strains: np.ndarray, weights: np.ndarr
     flat = np.asarray(np.ravel_multi_index((key + 1).T, shape))
     order = np.argsort(flat, kind="stable")
     sorted_flat = flat[order]
-    values = strains.reshape(n, 9)
-    summed = np.zeros(n)
-    total = np.zeros((n, 9))
+    # Each place's weight and its weighted strain, as one row: binned together, each sum is
+    # added in the same order as when each was binned alone, so the same figures to the bit, in
+    # one pass where there were ten, of seven where the strains are symmetric
+    # (`_components`, mqucifer/print-shop#409).
+    unique, mirror = _components(strains)
+    values = np.concatenate([np.ones((n, 1)), unique], axis=1)
+    width = values.shape[1]
+    weights = np.asarray(weights)
+    sums = np.zeros((n, width))
     per_voxel = max(1, int(np.bincount(flat).max()))
     chunk = max(1, 2_000_000 // (27 * per_voxel))
     offsets = [np.array([dx, dy, dz]) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
                for dz in (-1, 0, 1)]  # fmt: skip
+    half = size / 2
     # Each chunk's sums binned over its own rows alone, as `element_averaged`'s are.
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
@@ -1613,12 +1649,12 @@ def in_plane_averaged(places: np.ndarray, strains: np.ndarray, weights: np.ndarr
             count = np.arange(len(mine)) - np.repeat(np.cumsum(many) - many, many)
             theirs = order[np.repeat(low, many) + count]
             apart = places[theirs] - places[mine]
-            inside = np.all((apart >= -size / 2) & (apart < size / 2), axis=1)
+            inside = np.all((apart >= -half) & (apart < half), axis=1)
             mine, theirs = mine[inside], theirs[inside]
             at = mine - start
-            w = np.asarray(weights)[theirs]
-            summed[start:stop] += np.bincount(at, weights=w, minlength=stop - start)
-            for c in range(9):
-                total[start:stop, c] += np.bincount(at, weights=w * values[theirs, c],
-                                                    minlength=stop - start)  # fmt: skip
+            weighted = weights[theirs][:, None] * values[theirs]
+            sums[start:stop] += np.bincount(
+                (at[:, None] * width + np.arange(width)).ravel(), weights=weighted.ravel(),
+                minlength=width * (stop - start)).reshape(stop - start, width)
+    summed, total = sums[:, 0], sums[:, 1:][:, mirror]
     return (total / np.maximum(summed, 1e-300)[:, None]).reshape(n, 3, 3)

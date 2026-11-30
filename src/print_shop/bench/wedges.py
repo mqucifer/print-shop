@@ -530,12 +530,11 @@ def within(queries: np.ndarray, tets: np.ndarray) -> np.ndarray:
     pair = np.concatenate(pairs)
     pair = pair[np.argsort(pair[:, 0], kind="stable")]
     voxels, starts, counts = np.unique(pair[:, 0], return_index=True, return_counts=True)
-    most = int(counts.max())
-    table = np.full((len(voxels), most), -1, dtype=int)
-    for k in range(most):
-        has = counts > k
-        table[has, k] = pair[starts[has] + k, 1]
-    step = max(1, 2_000_000 // max(1, most * tets.shape[1] * 9))
+    shapes = pair[:, 1]
+    # Each query against the shapes of its own voxel alone, pair by pair: a table as wide as the
+    # fullest voxel tried every query against as many, most of them padding
+    # (mqucifer/print-shop#409). Each pair's share is the same arithmetic as it was.
+    step = max(1, 2_000_000 // max(1, int(counts.mean() + 1) * tets.shape[1] * 9))
     for start in range(0, len(queries), step):
         some = queries[start : start + step]
         at = np.floor((some - origin) / size).astype(int)
@@ -546,14 +545,17 @@ def within(queries: np.ndarray, tets: np.ndarray) -> np.ndarray:
         if not known.any():
             continue
         rows = np.flatnonzero(known)
-        near = table[where[rows]]
-        valid = near >= 0
-        safe = np.where(valid, near, 0)
-        towards = some[rows][:, None, None, :] - tets[safe][:, :, :, 0]
-        share = np.einsum("nmtij,nmtj->nmti", inverse[safe], towards)
-        inside = ((share >= -1e-9).all(axis=3) & (share.sum(axis=3) <= 1 + 1e-9)
-                  & ~singular[safe] & valid[:, :, None])  # fmt: skip
-        hit[start + rows] = inside.any(axis=(1, 2))
+        many = counts[where[rows]]
+        query = np.repeat(rows, many)
+        nth = np.arange(len(query)) - np.repeat(np.cumsum(many) - many, many)
+        near = shapes[np.repeat(starts[where[rows]], many) + nth]
+        towards = some[query][:, None, :] - tets[near][:, :, 0]
+        share = np.einsum("mtij,mtj->mti", inverse[near], towards)
+        inside = ((share >= -1e-9).all(axis=2) & (share.sum(axis=2) <= 1 + 1e-9)
+                  & ~singular[near])  # fmt: skip
+        found = np.zeros(len(some), dtype=bool)
+        np.logical_or.at(found, query, inside.any(axis=1))
+        hit[start + rows] = found[rows]
     return hit
 
 

@@ -42,8 +42,9 @@ FLOOR_GB = 5.0
 #: linux-aarch64 -c conda-forge --override-channels freecad=1.1.3 calculix=2.23 gmsh=4.15.2
 #: --dry-run --json`, and from each `actions.LINK` entry in order, its `subdir`, `name`, `v` and
 #: its `version`, `build`, the file type its `fn` ends in, and `md5`; `linux-64` for CI. Shapely
-#: 2.2.0 and GEOS 3.14.1 were added to both by hand (mqucifer/print-shop#363).
-CAE_IMAGE = "print-shop/cae:0.3"
+#: 2.2.0 and GEOS 3.14.1 were added to both by hand (mqucifer/print-shop#363); SciPy and
+#: scikit-sparse, with SuiteSparse, by that solve with every line pinned (mqucifer/print-shop#409).
+CAE_IMAGE = "print-shop/cae:0.4"
 CAE_LIMIT_GB = 4.0
 #: The commands that run in it. Every other runs in `IMAGE`.
 CAE_COMMANDS = ("fit-on", "bend", "load", "optimise")

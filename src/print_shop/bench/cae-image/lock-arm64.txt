@@ -7,6 +7,10 @@
 # geos 3.14.1 and shapely 2.2.0 added by hand on 2026-11-28 for each layer's polygons
 # (mqucifer/print-shop#363), their builds and MD5s from api.anaconda.org's conda-forge files:
 # shapely needs numpy >=1.25, libgcc >=15 and geos 3.14.1, which the solve's list has.
+# scipy 1.18.1 and scikit-sparse 0.5.1, with SuiteSparse 7.10.1's CHOLMOD, added on 2026-11-29
+# for `load`'s corrections on its own factor of the stiffness (mqucifer/print-shop#409):
+# micromamba's solve, --platform linux-aarch64, of every line here pinned by its version and
+# build, with `scipy scikit-sparse`, which linked these 19 after them and changed none.
 linux-aarch64 libgomp v16.2.0 h8acb6b2_7 conda 259ded79ac497cfbcf5434540e8b81b6
 linux-aarch64 libglvnd v1.7.0 hd24410f_5 conda f1b72cbc4b7096fc43e7e81cf6829763
 linux-aarch64 libzlib v1.3.2 hdc9db2a_3 conda bd534c2fbe56d8c2ea3b2d8f5e12bca8
@@ -309,6 +313,25 @@ linux-aarch64 shapely v2.2.0 py314h5e92adf_1 conda 2fffb6e840223d4c3483037645729
 # SHA-256, which the Dockerfile fetches from raw.githubusercontent.com into /opt/beso and checks.
 # A line is `github`, the repository, the commit after a `v`, the file, `sha256` and the sum.
 # Not a conda package: neither conda-forge nor PyPI has one. LGPL-3.0, its LICENSE beside it.
+linux-aarch64 mpfr v4.2.2 h4b21e80_1 conda df5830aa74e0c5c354ca2f800796493b
+linux-aarch64 libsuitesparseconfig v7.10.1 h27f2d44_7100102 conda fc33f19191230e129798e538eab7f219
+linux-aarch64 librbio v4.3.4 h6ed72c6_7100102 conda 3d56fe1e2eeb27a8e7eaabba35447363
+linux-aarch64 libldl v3.3.2 h6ed72c6_7100102 conda 9fead139833e0a3365a6516f99464dcb
+linux-aarch64 libcxsparse v4.4.1 h6ed72c6_7100102 conda 1ac563fe377f17d4ee88b2d6db095fb5
+linux-aarch64 libcolamd v3.3.4 h6ed72c6_7100102 conda 45899af4bed8d0fd6dab36c2c4413d77
+linux-aarch64 libccolamd v3.3.4 h6ed72c6_7100102 conda f9419debb8f5483fb4bc697c829f9a29
+linux-aarch64 libcamd v3.3.3 h6ed72c6_7100102 conda dae3732203c5e1194ba4ebe98d9fd14b
+linux-aarch64 libbtf v2.3.2 h6ed72c6_7100102 conda 37fa7ca9f0302a3f31fb5cdab0c7564b
+linux-aarch64 libamd v3.3.3 h913f464_7100102 conda 4078d525aafc4568576b5fa5456b7026
+linux-aarch64 libspex v3.2.3 h7e0e133_7100102 conda c3ea85b22c1f920b32ca4b298cdb193e
+linux-aarch64 libcholmod v5.3.1 h3b6fcec_7100102 conda 2043bfdc9ff7c6b8806f257ebe6fe55e
+linux-aarch64 libumfpack v6.3.5 h8b28e19_7100102 conda 694ba8a11c1b565b39c1af91687d253f
+linux-aarch64 libspqr v4.3.4 he5f3b44_7100102 conda 1e193359b23bb30a218e31b9d3eafc8b
+linux-aarch64 libklu v2.3.5 h23d02ee_7100102 conda fce220e29f4001ba7074848f9f91f178
+linux-aarch64 libparu v1.0.0 h3c4952c_7100102 conda ff6572269d2eba0de015c4ef715ee7fe
+linux-aarch64 suitesparse v7.10.1 h2fdf28c_7100102 conda 9b03bf9c73f7c5563e2016cbd1f504a9
+linux-aarch64 scipy v1.18.1 py314h6cbe925_4 conda a5ae3fe849397a593565336c8d852178
+linux-aarch64 scikit-sparse v0.5.1 py314hf48cff7_0 conda c70f9fd679af98babe531123128f20f1
 github fandaL/beso v5056d301c2675df9ac1af771af4f1cbea642e4ad beso_main.py sha256 f4cf3f65035e9ac00d4957c78f642c0188b06756cfcbdbad5da4a874d9be4d8f
 github fandaL/beso v5056d301c2675df9ac1af771af4f1cbea642e4ad beso_lib.py sha256 820792f678f96edf5cb034b5488bb394b7f3fb15ade326a5910cd3a3c12e7dab
 github fandaL/beso v5056d301c2675df9ac1af771af4f1cbea642e4ad beso_filters.py sha256 a95a268f9fd4a567ad4d91f22e64d5c08395cedf161e4543e6dab0ee159af47e

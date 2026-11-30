@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from print_shop.bench import assembly, dovetail, host, load, through, way_in
+from print_shop.bench import assembly, dovetail, factor, host, load, through, way_in
 from print_shop.bench.load import (
     MIDS,
     _gmsh_errors,
@@ -2097,3 +2097,79 @@ def test_a_core_s_places_past_the_most_listed_are_counted_unrefined_through_its_
     assert all(place[3]["of"] == count for place in kept)
     load.unrefined_said(read, left)
     assert core["unrefined"] == {"places": 6, "most": load.REFINE_MOST}
+
+
+#: The held faces' reaction as CalculiX prints it in a replay's `.dat`: each node's, then the
+#: total, each force to seven figures.
+REPLAY_REACTION = """
+ forces (fx,fy,fz) for set HELDALL and time  0.1000000E+01
+
+         1  {0:13.6E} {1:13.6E} {2:13.6E}
+         4  {3:13.6E} {4:13.6E} {5:13.6E}
+
+ total force (fx,fy,fz) for set HELDALL and time  0.1000000E+01
+
+        0.000000E+00  0.000000E+00  0.000000E+00
+"""
+
+
+def test_k_is_held_to_calculix_s_reaction_at_the_held_faces(tmp_path: Path) -> None:
+    """mqucifer/print-shop#409's review: K is held to CalculiX's own stiffness by the held faces'
+    reaction CalculiX prints for a correction's movement. K's rows there times the movement, to
+    the thirteen figures CalculiX is given, agree with CalculiX's seven; a K wrong by a part in
+    a hundred doesn't, and the reply's why says how far; a node CalculiX printed no reaction at
+    leaves the correction to CalculiX too."""
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(5)
+    rows_k = rng.normal(size=(6, 4)) * 1e3
+    moved = rng.normal(size=4) * 1e-3
+    job = tmp_path / "Mesh_1.inp"
+    printed = rows_k @ np.array([float(f"{v:.12e}") for v in moved])
+    job.with_suffix(".dat").write_text(REPLAY_REACTION.format(*printed))
+    rows, columns = np.nonzero(np.ones_like(rows_k, dtype=bool))
+
+    def model(wrong: float) -> Any:
+        reaction = factor.Reaction(rows, columns, (rows_k * wrong).ravel(), 6)
+        return SimpleNamespace(factored_reaction=([1, 4], reaction),
+                               own_factor={"reaction_apart": []})  # fmt: skip
+
+    right = model(1.0)
+    load._Model._reaction_agrees(right, job, moved)
+    assert right.own_factor["reaction_apart"][0] < 1e-6
+    wrong = model(1.01)
+    with pytest.raises(factor.Unused, match=r"is 1\.0\de-02 of the largest from load's "
+                       r"stiffness's, more than the \S+ it's held to, so that stiffness isn't "
+                       "CalculiX's"):  # fmt: skip
+        load._Model._reaction_agrees(wrong, job, moved)
+    assert wrong.own_factor["reaction_apart"] == [pytest.approx(0.01, rel=1e-3)]
+    unprinted = SimpleNamespace(factored_reaction=([1, 5], right.factored_reaction[1]),
+                                own_factor=None)  # fmt: skip
+    with pytest.raises(factor.Unused, match="didn't print the held faces' reaction"):
+        load._Model._reaction_agrees(unprinted, job, moved)  # type: ignore[arg-type]
+
+
+def test_a_nearly_singular_stiffness_is_said_after_how_the_corrections_were_solved() -> None:
+    from types import SimpleNamespace
+
+    said = load._Model._nearly_singular(SimpleNamespace(  # type: ignore[arg-type]
+        own_factor={"nearly_singular": True, "rcond": 3.1e-14}))
+    assert said == (
+        "; load's stiffness is nearly singular, as a part all but free to move makes it: "
+        f"CHOLMOD's estimate of its reciprocal condition is 3.1e-14, under the {factor.RCOND:g} "
+        "that's said, and each correction is held to the balance all the same"
+    )
+    for made in ({"nearly_singular": False, "rcond": 2e-9}, None):
+        assert load._Model._nearly_singular(SimpleNamespace(own_factor=made)) == ""  # type: ignore[arg-type]
+
+
+def test_why_load_s_own_factor_isn_t_used_passes_through_its_step() -> None:
+    """mqucifer/print-shop#409's review: `factor.Unused`, raised in `_own_factor`'s steps (K not
+    CalculiX's size, its factor refused or not fitting), leaves the corrections to CalculiX, so
+    a step passes it on as it is; anything else there still stops the read, said with the
+    step."""
+    with pytest.raises(factor.Unused, match="^no factor$"), load.step("load's own factor"):
+        raise factor.Unused("no factor")
+    with pytest.raises(NoAnswer, match="^load stopped load's own factor: ValueError: x"), \
+            load.step("load's own factor"):  # fmt: skip
+        raise ValueError("x")
