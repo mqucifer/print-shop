@@ -2061,3 +2061,39 @@ def test_places_past_the_most_a_read_refines_leave_their_core_unresolved_and_sai
     few = _read_with({"stretch_pct": 1.4})
     load.unrefined_said(few, load.refined(_read_with({"stretch_pct": 1.4}), few, 20.0, rest=True))
     assert "unrefined" not in few["parts"]["leg"]["cores"][0]
+
+
+def test_a_core_s_places_past_the_most_listed_are_counted_unrefined_through_its_read() -> None:
+    """The check of mqucifer/print-shop#363's delta review: `_near_limit` lists `REFINE_MOST` of a
+    core's coarse places, so `refined` never saw the 25th and later. Thirty places, each in a
+    box and an element of its own, coarse, each at its limit over `REFINE_COARSE_FACTOR` or
+    more: 24 listed and refined, the other 6 kept apart (`near_limit_beyond`), counted, and the
+    core marked unrefined with 6, the reply's "of" 30."""
+    from types import SimpleNamespace
+
+    cell = 1.2
+    reach = max(load.REFINE_CELLS * cell, load.HELD_ZONE)
+    count = load.REFINE_MOST + 6
+    at = np.array([[k * 2 * reach + 0.1, 0.1, 0.1] for k in range(count)])
+    strain = np.zeros((count, 3, 3))
+    strain[:, 0, 0] = 0.01 * (1 + np.arange(count) / 100)
+    # Each place's own element, a corner tetrahedron 10 mm on its sides, far coarser than its aim.
+    corner = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]], dtype=float)
+    points = np.concatenate([place + corner for place in at])
+    wired = np.arange(4 * count).reshape(count, 4)
+    model = SimpleNamespace(points=points, _wired=lambda: wired, _highest=load._Model._highest)
+    averaged = SimpleNamespace(rows=np.arange(count), at=at, strain=strain)
+    core: dict[str, Any] = {"cell_mm": cell, "cell": "the part", "across_layers_pct": 0.1,
+                            "across_limit_pct": 0.481, "stretch_pct": 1.4,
+                            "stretch_limit_pct": 1.51}
+    core["near_limit"] = load._Model._near_limit(
+        model, averaged, np.arange(count), np.array([0.0, 0.0, 1.0]), core, cell)  # type: ignore[arg-type]
+    assert len(core["near_limit"]) == load.REFINE_MOST
+    assert len(core["near_limit_beyond"]) == 6
+    read = {"parts": {"leg": {"cores": [core]}}}
+    kept = load.refined(read, read, 20.0)
+    left = load.refined(read, read, 20.0, rest=True)
+    assert len(kept) == load.REFINE_MOST and len(left) == 6
+    assert all(place[3]["of"] == count for place in kept)
+    load.unrefined_said(read, left)
+    assert core["unrefined"] == {"places": 6, "most": load.REFINE_MOST}

@@ -3138,16 +3138,24 @@ class _Model:
         coarse = sized > REFINE_OVER * near
         found: list[dict[str, Any]] = []
         for mask, resolved in ((coarse, False), (~coarse, True)):
-            found += self._highest(averaged, mask, across, stretch, sized, read, reach,
-                                   resolved)
+            listed, beyond = self._highest(averaged, mask, across, stretch, sized, read, reach,
+                                           resolved)
+            found += listed
+            if beyond:
+                # Kept apart from those it lists, for `refined` to count (`near_limit_beyond`).
+                read["near_limit_beyond"] = beyond
         return found
 
     @staticmethod
     def _highest(averaged: Any, mask: np.ndarray, across: np.ndarray, stretch: np.ndarray,
                  sized: np.ndarray, read: dict[str, Any], reach: float,
-                 resolved: bool) -> list[dict[str, Any]]:
+                 resolved: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """`_near_limit`'s places among the points `mask` picks: each box's highest, the highest
-        first, `REFINE_MOST` at the most, each marked `resolved` or not."""
+        first, `REFINE_MOST` at the most, each marked `resolved` or not; and, past those, each
+        box's highest that a coarse read could take to its limit, at its limit over
+        `REFINE_COARSE_FACTOR` or more, so `refined` counts them though it can't refine them
+        (the check of mqucifer/print-shop#363's delta review: cut to `REFINE_MOST` here, the
+        25th and later were never counted, nor said)."""
         best: dict[tuple[int, ...], tuple[float, dict[str, Any]]] = {}
         for key, value, limit in (("across", across, read.get("across_limit_pct")),
                                   ("stretch", stretch, read.get("stretch_limit_pct"))):
@@ -3169,8 +3177,10 @@ class _Model:
                     "at": _list(averaged.at[row], 3), "reading": key,
                     "pct": round(float(value[row]), 4), "mesh_mm": round(float(sized[row]), 3),
                     "resolved": resolved})
-        ordered = [one for _, one in sorted(best.values(), key=lambda kv: -kv[0])]
-        return ordered[:REFINE_MOST]
+        ranked = sorted(best.values(), key=lambda kv: -kv[0])
+        beyond = [one for share, one in ranked[REFINE_MOST:]
+                  if not resolved and share >= 1 / REFINE_COARSE_FACTOR]
+        return [one for _, one in ranked[:REFINE_MOST]], beyond
 
     def held_zone_mm(self) -> float:
         """How deep a printed part's held faces' zone is, in mm: the idealised, rigid hold's
@@ -4187,6 +4197,32 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float,
     (`unrefined_said`, the delta review of mqucifer/print-shop#363)."""
     if _fails_beyond_doubt(fine, coarse):
         return []
+    kept = _refine_order(fine, coarse, size, beyond=False)[:REFINE_MOST]
+    every = _refine_order(fine, coarse, size, beyond=True)
+    # The places refined are the highest of those each core lists, as they were; every place
+    # that could reach its limit, its `near_limit_beyond` too, is counted, and those not
+    # refined are the rest (the check of mqucifer/print-shop#363's delta review).
+    chosen = {_box_of(place) for _, place in kept}
+    left = [place for _, place in every if _box_of(place) not in chosen]
+    many = len(kept) + len(left)
+    for _, place in [*kept, *every]:
+        place[3]["of"] = many
+    if rest:
+        return left
+    return [place for _, place in kept]
+
+
+def _box_of(place: Refine) -> tuple[int, ...]:
+    """A place's box, `refined`'s one to a box, as `_refine_order` keys it: where it lies by
+    its reach, whichever core's it is, so a box refined for one isn't left for another."""
+    at, _, reach, _ = place
+    return tuple(int(v // reach) for v in at)
+
+
+def _refine_order(fine: dict[str, Any], coarse: dict[str, Any], size: float,
+                  beyond: bool) -> list[tuple[float, Refine]]:
+    """`refined`'s places, one to a box, the highest first, each with its share of its limit:
+    of what each core lists, `near_limit`, and with `beyond`, its `near_limit_beyond` too."""
     found: dict[tuple[int, ...], tuple[float, Refine]] = {}
     for name, part in fine.get("parts", {}).items():
         theirs = (coarse.get("parts", {}).get(name) or {}).get("cores") or []
@@ -4218,7 +4254,11 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float,
                     least if least is not None else 1.0, 1 / REFINE_COARSE_FACTOR)
             if least is None:
                 continue
-            for one in [*(core.get("near_limit") or []), *(other.get("near_limit") or [])]:
+            listed = [*(core.get("near_limit") or []), *(other.get("near_limit") or [])]
+            if beyond:
+                listed += [*(core.get("near_limit_beyond") or []),
+                           *(other.get("near_limit_beyond") or [])]
+            for one in listed:
                 if one.get("resolved"):
                     continue
                 limit_pct = core.get(f"{one['reading']}_limit_pct")
@@ -4264,12 +4304,7 @@ def refined(fine: dict[str, Any], coarse: dict[str, Any], size: float,
                        "first_pct": round(float(one[value]), 4), "limit_pct": most,
                        "first_cell_mesh_mm": None, "held": False}
                 found[box] = (share, (list(one[at]), near, reach, why))
-    ordered = sorted(found.values(), key=lambda kv: -kv[0])
-    for _, place in ordered:
-        place[3]["of"] = len(ordered)
-    if rest:
-        return [place for _, place in ordered[REFINE_MOST:]]
-    return [place for _, place in ordered[:REFINE_MOST]]
+    return sorted(found.values(), key=lambda kv: -kv[0])
 
 
 def unrefined_said(read: dict[str, Any], left: list[Refine]) -> None:
