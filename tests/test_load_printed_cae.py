@@ -392,8 +392,12 @@ def test_load_s_own_stiffness_is_calculix_s(cae: Any) -> None:
     """mqucifer/print-shop#409: the K the corrections are solved on, assembled from each
     element's own stiffness, CalculiX's integration points, is CalculiX's own, stored by
     CalculiX from the same input (`factor.matrix_input`): at every pass of the halves, the same
-    equations and entries, each within a part in ten million of the largest, the materials'
-    constants being written to nine figures."""
+    equations and entries; assembled from the input as it's written, FreeCAD's nodes to
+    thirteen figures and `load`'s wedges' nodes and constants to nine, each entry within a part
+    in a million million of the largest, 4e-14 measured; and from `load`'s own, unrounded,
+    within a part in a million, 2e-7 measured, as a skin's wedges are thin, so nine figures of a
+    node 100 mm out move a wedge's depth by a part in a few million. That's the K `load`'s
+    balance is measured with."""
     said = cae.work / "stiffness.txt"
     said.unlink(missing_ok=True)
     forced(cae, "stiffness", "load", "load/printed-two.json", *TIP)
@@ -401,10 +405,12 @@ def test_load_s_own_stiffness_is_calculix_s(cae: Any) -> None:
     assert len(passes) == 4, passes
     for one in passes:
         found = re.fullmatch(r"stiffness: (\d+) equations, (\d+) entries and CalculiX's (\d+), "
-                             r"apart by (\S+) of the largest, unmapped (\d+)", one)
+                             r"apart by (\S+) of the largest, (\S+) as written, unmapped (\d+)",
+                             one)  # fmt: skip
         assert found, one
-        assert found.group(2) == found.group(3) and found.group(5) == "0", one
-        assert float(found.group(4)) < 1e-7, one
+        assert found.group(2) == found.group(3) and found.group(6) == "0", one
+        assert float(found.group(4)) < 1e-6, one
+        assert float(found.group(5)) < 1e-12, one
 
 
 def test_the_second_check_reads_the_wedges_meshed_again_with_the_solid(cae: Any) -> None:

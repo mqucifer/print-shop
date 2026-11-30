@@ -2338,21 +2338,7 @@ class _Model:
                     f"load's stiffness has {int(free.sum()):,} equations, and CalculiX's "
                     f"{equations:,}")
             with step(f"load's own stiffness, {equations:,} equations, {entries:,} entries"):
-                stiffness = factor.Stiffness(index, [wired, wedged])
-                if len(stiffness.keys) != entries:
-                    raise factor.Unused(
-                        f"load's stiffness has {len(stiffness.keys):,} entries, and CalculiX's "
-                        f"{entries:,}")
-                for start in range(0, len(wired), GROUP):
-                    rows = wired[start : start + GROUP]
-                    stiffness.add(rows, element_stiffness(
-                        self.points[rows], *self._stiff(slice(start, start + GROUP))))
-                for start in range(0, len(wedged), GROUP):
-                    rows = wedged[start : start + GROUP]
-                    stiffness.add(rows, wedges.stiffness(
-                        self.points[rows], self.wedge_tensor[start : start + GROUP]))
-                arrays = stiffness.arrays()
-            del stiffness
+                arrays = self._stiffness(index, entries)
             assembled_s = time.time() - began
             give_back()
             with step(f"load's own factor of its stiffness, {entries:,} entries"):
@@ -2372,6 +2358,27 @@ class _Model:
             "corrections_s": [],
         }  # fmt: skip
         return own
+
+    def _stiffness(self, index: np.ndarray,
+                   entries: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """K's lower triangle as CSC (`factor.Stiffness`), over `index`'s equations, from each
+        element's own stiffness and each wedge's, as the balance reads them; held to CalculiX's
+        own count of its `entries`."""
+        wired, wedged = self._wired(), self._wedge_wired()
+        stiffness = factor.Stiffness(index, [wired, wedged])
+        if len(stiffness.keys) != entries:
+            raise factor.Unused(
+                f"load's stiffness has {len(stiffness.keys):,} entries, and CalculiX's "
+                f"{entries:,}")
+        for start in range(0, len(wired), GROUP):
+            rows = wired[start : start + GROUP]
+            stiffness.add(rows, element_stiffness(
+                self.points[rows], *self._stiff(slice(start, start + GROUP))))
+        for start in range(0, len(wedged), GROUP):
+            rows = wedged[start : start + GROUP]
+            stiffness.add(rows, wedges.stiffness(
+                self.points[rows], self.wedge_tensor[start : start + GROUP]))
+        return stiffness.arrays()
 
     def _factored(self, took: float) -> None:
         """A correction solved on `load`'s own factor, and how long it and its replay took."""

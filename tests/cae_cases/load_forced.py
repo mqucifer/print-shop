@@ -139,6 +139,21 @@ elif mode == "stiffness":
         values, rows, starts = assembled.pop()
         n = len(starts) - 1
         mine = sp.csc_array((values, rows, starts), shape=(n, n))
+        # And from the input as it's written: FreeCAD's nodes to thirteen figures, `load`'s
+        # wedges' nodes and every material's constants to nine (`_wedges_written`, `_aniso`).
+        index = np.full((len(self.points), 3), -1, dtype=np.int64)
+        index[self.factored_at] = np.arange(n)
+        kept = self.points, self.element_tensor, self.wedge_tensor
+        last = max(self.fem.Nodes)
+        figures = np.array([9 if node > last else 13 for node in self.row])
+        written = np.vectorize(lambda v, f: float(f"{v:.{f}g}"))
+        self.points = written(self.points, figures[:, None])
+        if self.element_tensor is not None:
+            self.element_tensor = written(self.element_tensor, 9)
+        if len(self.wedge_tensor):
+            self.wedge_tensor = written(self.wedge_tensor, 9)
+        as_written = sp.csc_array(self._stiffness(index, mine.nnz), shape=(n, n))
+        self.points, self.element_tensor, self.wedge_tensor = kept
         job = path.with_name(f"{path.stem}_k.inp")
         job.write_text(factor.matrix_input(path.read_text()))
         said = fea.ccx_stdout
@@ -146,18 +161,17 @@ elif mode == "stiffness":
         load.ccx_one_thread(fea)
         fea.ccx_stdout = said
         nodes, axes = factor.read_dofs(job.with_suffix(".dof"))
-        index = np.full((len(self.points), 3), -1, dtype=np.int64)
-        index[self.factored_at] = np.arange(n)
         ours = index[[self.row[int(k)] for k in nodes], axes - 1]
         raw = np.loadtxt(job.with_suffix(".sti"), ndmin=2)
         a, b = ours[raw[:, 0].astype(int) - 1], ours[raw[:, 1].astype(int) - 1]
         theirs = sp.csc_array((raw[:, 2], (np.maximum(a, b), np.minimum(a, b))), shape=(n, n))
         apart = abs(mine - theirs).max() / abs(theirs).max()
+        apart_written = abs(as_written - theirs).max() / abs(theirs).max()
         # To a file: `load` quiets what's printed as it reads.
         with open("/work/stiffness.txt", "a") as said:
             said.write(f"stiffness: {n} equations, {mine.nnz} entries and CalculiX's "
-                       f"{theirs.nnz}, apart by {apart:.3e} of the largest, unmapped "
-                       f"{int((ours < 0).sum())}\n")
+                       f"{theirs.nnz}, apart by {apart:.3e} of the largest, {apart_written:.3e} "
+                       f"as written, unmapped {int((ours < 0).sum())}\n")
         for name in (".sti", ".mas", ".dof"):
             job.with_suffix(name).unlink(missing_ok=True)
         return own
