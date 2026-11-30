@@ -26,11 +26,27 @@ failed (exit 1, or a need's own command that didn't pass its need) stays named i
 - `thin` on given files alone, at any settings, isn't held: a given file isn't printed
   (mqucifer/print-shop#365).
 
-**What lets it go.** Its files are all gone; or a `done` after it named the part, and none of its
-files is in it. A check is the model's own files or the given references, so both are held.
-Otherwise, `set_aside` with the model's reason, which a person reads at the next stop: a check a
-settled need runs can't be set aside, as `done` decides it. A failure after the set-aside is held
-again.
+**Whose it is: a need's only by its whole command** (mqucifer/print-shop#410). A try is a
+settled need's when it's that need's own command, every figure included; a try of the same check
+at other figures is held as a check no need runs is, at its own settings, and its line says which
+need runs the check, and at what. On a design run a `capture` at one figure was held as the
+needs' that read it at another, `set_aside` refused it as `done`'s, and the model went round it
+for hours. A pass as a need checks it still clears every setting, as the requirement is what counts.
+
+**What lets it go.** Its files are all gone, or every file it names outside `references/` is: a
+check on a build that's no longer there can't be run again, so it could never pass, and the next
+stop says it was dropped (`gone`). On the same design run a `light` held on an exploratory
+build's folder, deleted since, could be neither cleared nor set aside. Or a `done` after it named
+the part, and none of its files is in it. A check is the model's own files or the given
+references, so both are held. Otherwise, `set_aside` with the model's reason, which a person
+reads at the next stop: a check a settled need runs can't be set aside, as `done` decides it. A
+failure after the set-aside is held again.
+
+**A person's ruling** (mqucifer/print-shop#410). A pick's `rulings` names a held check the
+question showed and says what the person makes of it. It isn't let go: it stays in every list and
+at every stop, marked `ruled by <who>: <words>`, and the model is told it's been ruled on and
+needs nothing from it. A held check never holds a stop back: an `ask` goes with each one beside
+the question, as it stands.
 """
 
 from __future__ import annotations
@@ -48,6 +64,17 @@ AFTER_COMPACTION = "Compacted. Still failing, from `record/CHECKS.md`:"
 AFTER_HOW = "Each stays until it passes, or until `set_aside` says why it doesn't apply."
 #: How much of what the bench said a line keeps after a compaction.
 AFTER_WHY_CHARS = 100
+#: Said under a check a person has ruled on (mqucifer/print-shop#410).
+RULED = (
+    "It stays shown, marked so, at every stop: it needs nothing more from you, and it doesn't "
+    "hold back an `ask`."
+)
+#: The stop's heading for checks dropped because their files are gone.
+GONE_HEADING = "Checks dropped as their files are gone"
+GONE_ABOUT = (
+    "Each failed and hadn't passed, and every file it reads outside `references/` is gone, so it "
+    "can't be run again. It's no longer held."
+)
 HOW = (
     "Each stays named until it passes: as its need runs it, or, where no need runs it, at the "
     "settings it failed at or those you first ran it at. A pass at other settings doesn't clear "
@@ -61,6 +88,8 @@ HOW = (
 #: would be named at every stop (mqucifer/print-shop#152). The frame and panes it builds are held
 #: by the checks that read them: `capture`, `light`, `pause` and `thin`.
 ON_THE_WAY = ("pieces",)
+#: Options that name what the bench writes, besides any `--...-out`.
+WRITES = frozenset({"--out", "--keep", "--to"})
 
 
 @dataclass(frozen=True)
@@ -85,14 +114,43 @@ class Aside:
     why: str
 
 
+@dataclass(frozen=True)
+class Ruling:
+    """What a person said of a held check at a stop: the check as they named it, who, their
+    words and the ask. A ruling that names figures is of the tries at those figures; one that
+    names none is of the check at any."""
+
+    argv: list[str]
+    by: str
+    words: str
+    ask: int
+
+    @property
+    def check(self) -> nudge.Check:
+        return nudge.check_of(self.argv)
+
+    def of(self, held: Held) -> bool:
+        """Whether it's of this held check. Never of a need's own: `done` reads the need
+        whatever anyone rules, so a check marked as needing nothing more would say the opposite
+        of `done`'s next refusal."""
+        if held.check != self.check or held.needs:
+            return False
+        return not nudge.options(self.argv) or any(
+            _settings(one.argv) == _settings(self.argv) for one in held.tries
+        )
+
+
 @dataclass
 class Held:
     """A check still failing: its latest failed try at each setting that hasn't passed since, and
-    the needs that run it."""
+    the needs whose own command those tries are. `others` are the needs that run the check at
+    other figures, whose tries these aren't, and `ruled` what a person said of it."""
 
     check: nudge.Check
     tries: list[Tried] = field(default_factory=list)
     needs: list[nudge.Wanted] = field(default_factory=list)
+    others: list[nudge.Wanted] = field(default_factory=list)
+    ruled: list[Ruling] = field(default_factory=list)
 
     @property
     def at_call(self) -> int:
@@ -102,7 +160,7 @@ class Held:
 def _settings(argv: list[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """A try's settings, so two tries that differ only in how a number is written are one."""
     found = []
-    for name, values in sorted(nudge.options(argv).items()):
+    for name, values in sorted(nudge.settled(argv).items()):
         shown = []
         for value in values:
             try:
@@ -113,15 +171,71 @@ def _settings(argv: list[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     return tuple(found)
 
 
-def failing(
+def own_need(argv: list[str], wanted: list[nudge.Wanted]) -> bool:
+    """Whether this try is a settled need's own command, every figure included."""
+    return any(not nudge.differences(argv, w.argv) for w in wanted)
+
+
+def _open(
+    check: nudge.Check, mine: list[Tried], needs: list[nudge.Wanted], asides: list[Aside]
+) -> dict[object, Tried]:
+    """A check's failing tries that haven't passed since: `"need"` for a need's own command, and
+    the rest by their settings."""
+    open_: dict[object, Tried] = {}
+    first = _settings(mine[0].argv)
+    for one in mine:
+        own = own_need(one.argv, needs)
+        key: object = "need" if own else _settings(one.argv)
+        if one.passed is None:
+            continue
+        if one.passed is False:
+            open_[key] = one
+        elif own:
+            # The requirement passed: tries at other figures were probes on the way to it.
+            open_.clear()
+        elif key == first:
+            # Back at the settings it was first tried at, and passing: a try at others was a
+            # probe on the way (`eval-tip-1` went from 0.4 to 0.1 and back). A need's own
+            # failure clears only as the need checks it.
+            open_ = {k: v for k, v in open_.items() if k == "need"}
+        else:
+            open_.pop(key, None)
+    for aside in asides:
+        if aside.check == check:
+            # A set-aside is of the tries no need runs: a need's own is `done`'s.
+            open_ = {k: v for k, v in open_.items() if k == "need" or v.at_call > aside.at_call}
+    return open_
+
+
+def _written(argv: list[str]) -> set[str]:
+    """What a try names for the bench to write, not read: `--out`, `--renders-out` and the like,
+    `--keep` and `--to`. A file it hasn't written yet isn't one that's gone."""
+    found: set[str] = set()
+    for name, values in nudge.options(argv).items():
+        if name.endswith("-out") or name in WRITES:
+            found.update(values)
+    return found
+
+
+def _gone(held: Held, present: set[str]) -> bool:
+    """Whether a check's files are gone: all of them, or every one it reads outside
+    `references/`. What a try names for the bench to write doesn't count."""
+    files = held.check[1]
+    if not files:
+        return False
+    written = set().union(*(_written(one.argv) for one in held.tries))
+    made = [n for n in files if not n.startswith("references/") and n not in written]
+    return not any(name in present for name in (made or files))
+
+
+def _sorted_out(
     tries: list[Tried],
     wanted: list[nudge.Wanted],
-    present: set[str],
-    part: list[str] | None,
-    part_at: int | None,
-    asides: list[Aside] | None = None,
+    asides: list[Aside] | None,
+    rulings: list[Ruling] | None,
 ) -> list[Held]:
-    """Each check whose failure is still open, oldest first. `tries` is oldest first."""
+    """Each check's open failures, before its files are looked at: a need's own apart from the
+    rest."""
     by_check: dict[nudge.Check, list[Tried]] = {}
     for one in tries:
         check = nudge.check_of(one.argv)
@@ -131,32 +245,32 @@ def failing(
     for check, mine in by_check.items():
         if nudge.command_of(check) in ON_THE_WAY:
             continue
-        needs = nudge.wanted_for(check, wanted)
-        open_: dict[object, Tried] = {}
-        first = _settings(mine[0].argv)
-        for one in mine:
-            key: object = "need" if needs else _settings(one.argv)
-            if one.passed is None:
-                continue
-            if one.passed is False:
-                open_[key] = one
-            elif needs:
-                if nudge.as_a_need(one.argv, needs):
-                    open_.clear()
-            elif key == first:
-                # Back at the settings it was first tried at, and passing: a try at others was a
-                # probe on the way (`eval-tip-1` went from 0.4 to 0.1 and back).
-                open_.clear()
-            else:
-                open_.pop(key, None)
-        for aside in asides or []:
-            if aside.check == check:
-                open_ = {k: v for k, v in open_.items() if v.at_call > aside.at_call}
-        if not open_:
-            continue
-        held = Held(check, sorted(open_.values(), key=lambda t: t.at_call), needs)
-        files = check[1]
-        if files and not any(name in present for name in files):
+        runs = nudge.wanted_for(check, wanted)
+        open_ = _open(check, mine, runs, asides or [])
+        if "need" in open_:
+            own = open_.pop("need")
+            found.append(Held(check, [own], [w for w in runs if own_need(own.argv, [w])]))
+        if open_:
+            found.append(Held(check, sorted(open_.values(), key=lambda t: t.at_call), [], runs))
+    for held in found:
+        held.ruled = [one for one in rulings or [] if one.of(held)]
+    return found
+
+
+def failing(
+    tries: list[Tried],
+    wanted: list[nudge.Wanted],
+    present: set[str],
+    part: list[str] | None,
+    part_at: int | None,
+    asides: list[Aside] | None = None,
+    rulings: list[Ruling] | None = None,
+) -> list[Held]:
+    """Each check whose failure is still open, oldest first. `tries` is oldest first."""
+    found: list[Held] = []
+    for held in _sorted_out(tries, wanted, asides, rulings):
+        files = held.check[1]
+        if _gone(held, present):
             continue
         if (
             files
@@ -170,6 +284,23 @@ def failing(
     return sorted(found, key=lambda h: h.at_call)
 
 
+def gone(
+    tries: list[Tried],
+    wanted: list[nudge.Wanted],
+    present: set[str],
+    asides: list[Aside] | None = None,
+) -> list[Held]:
+    """Each check that would still be failing but for its files being gone: dropped, as it can't
+    be run again, and said at the next stop (mqucifer/print-shop#410)."""
+    found = [h for h in _sorted_out(tries, wanted, asides, None) if _gone(h, present)]
+    return sorted(found, key=lambda h: h.at_call)
+
+
+def key_of(held: Held) -> list[object]:
+    """A held check as `state.json` keeps it: its command, its files and its latest try's call."""
+    return [held.check[0], list(held.check[1]), held.at_call]
+
+
 def _line(one: Tried, chars: int = WHY_CHARS) -> str:
     why = " ".join(one.why.split())
     why = why if len(why) <= chars else f"{why[:chars]}…"
@@ -180,8 +311,14 @@ def _line(one: Tried, chars: int = WHY_CHARS) -> str:
     )
 
 
+def ruled_said(ruling: Ruling) -> str:
+    """A ruling, as each list and stop marks its check."""
+    words = " ".join(ruling.words.split())
+    return f"ruled by {ruling.by} at ask {ruling.ask}: {words}"
+
+
 def lines(found: list[Held], chars: int = WHY_CHARS) -> list[str]:
-    """One line a failing try, and a second where a need runs the check."""
+    """One line a failing try, a second where a need runs the check, and one a ruling."""
     said: list[str] = []
     for held in found:
         for one in held.tries:
@@ -189,6 +326,14 @@ def lines(found: list[Held], chars: int = WHY_CHARS) -> list[str]:
         if held.needs:
             named = "; ".join(f"`{w.need}` runs it as `{w.command}`" for w in held.needs)
             said.append(f"  {named}, which `done` checks.")
+        elif held.others:
+            named = "; ".join(f"`{w.need}` runs it as `{w.command}`" for w in held.others)
+            said.append(
+                f"  {named}: these tries are at other figures, so they aren't the need's, and "
+                "`done` reads the need at its own."
+            )
+        for ruling in held.ruled:
+            said.append(f"  **{ruled_said(ruling)}**. {RULED}")
     return said
 
 
@@ -221,7 +366,13 @@ def plain(found: list[Held]) -> list[dict[str, object]]:
         {
             "command": held.check[0],
             "files": list(held.check[1]),
+            "at_call": held.at_call,
             "needs": [w.need for w in held.needs],
+            "other_needs": [w.need for w in held.others],
+            "ruled": [
+                {"argv": list(r.argv), "by": r.by, "words": r.words, "ask": r.ask}
+                for r in held.ruled
+            ],
             "tries": [
                 {
                     "at_call": one.at_call,

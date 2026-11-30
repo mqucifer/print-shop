@@ -14,6 +14,7 @@ from typing import Any
 from print_shop.bench import picture as picture_module
 from print_shop.bench import usage as usage_module
 from print_shop.rounds import holding, needs, nudge, transcript
+from print_shop.rounds import run as run_module
 from print_shop.rounds.box import Ran
 from print_shop.rounds.holding import Aside, Tried
 from print_shop.rounds.needs import Need
@@ -209,24 +210,37 @@ def test_a_needs_check_is_held_until_it_passes_as_the_need_checks_it(tmp_path: P
     run = started(
         tmp_path,
         tool("bench", command=f"{CAPTURE} --min-lip 0.4"),
-        tool("bench", command=f"{CAPTURE} --min-lip 0.4"),
         tool("bench", command=f"{CAPTURE} --min-lip 1.2"),
+        tool("bench", command=f"{CAPTURE} --min-lip 0.4"),
         tool("set_aside", check=CAPTURE, why="It reads the frame wrong."),
         tool("bench", command=f"{CAPTURE} --min-lip 1.2"),
         answers=(
             "FAIL",
-            ("OK", {"least_lip_mm": 0.5}),
             ("OK", {"least_lip_mm": 0.9}),
+            ("OK", {"least_lip_mm": 0.5}),
             ("OK", {"least_lip_mm": 1.3}),
         ),
     )
     settled(run, hold)
     assert run.drive().name == "blocked"
     told = replies(run)
-    assert f"`hold` runs it as `{CAPTURE} --min-lip 1.2`, which `done` checks." in told[0]["reply"]
-    assert "call 1: FAIL" in told[1]["reply"], "a pass at other settings doesn't clear it"
-    assert "call 3: OK: `least_lip_mm` is 0.9, under 1.2" in told[2]["reply"]
+    # A try at other figures isn't the need's (mqucifer/print-shop#410): held at its own.
+    assert "call 1: FAIL" in told[0]["reply"]
+    assert "which `done` checks" not in told[0]["reply"]
+    assert (
+        f"`hold` runs it as `{CAPTURE} --min-lip 1.2`: these tries are at other figures, so they "
+        "aren't the need's"
+    ) in told[0]["reply"]
+    assert told[0]["detail"]["held"][0]["needs"] == []
+    assert told[0]["detail"]["held"][0]["other_needs"] == ["hold"]
+    assert "call 2: OK: `least_lip_mm` is 0.9, under 1.2" in told[1]["reply"]
+    assert f"`hold` runs it as `{CAPTURE} --min-lip 1.2`, which `done` checks." in told[1]["reply"]
+    # A pass at 0.4 clears the try at 0.4, and not the need's own.
+    assert "call 1: FAIL" not in told[2]["reply"]
+    assert "call 2: OK" in told[2]["reply"], "a pass at other settings doesn't clear the need's"
     assert told[3]["why"] == "a_needs_check"
+    assert f"as `{CAPTURE} --min-lip 1.2`, every figure as given" in told[3]["reply"]
+    assert run_module.AT_THE_STOP in told[3]["reply"]
     assert HELD not in told[4]["reply"]
 
 
@@ -496,7 +510,10 @@ def test_a_slide_no_need_runs_is_apart_from_a_gap_need_on_its_files_and_can_be_s
         {
             "command": "clearance --slide -z",
             "files": ["pane.step", "references/frame.step"],
+            "at_call": 1,
             "needs": [],
+            "other_needs": [],
+            "ruled": [],
             "tries": [
                 {
                     "at_call": 1,

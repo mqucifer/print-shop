@@ -40,11 +40,14 @@ of failures of one check in a row, 35 were 3 or fewer, and the 6 of 4 or more in
 
 from __future__ import annotations
 
+import argparse
+import functools
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from print_shop.bench import cli
 from print_shop.rounds import prompt
 
 #: Failures of one check, without a pass that counts, before its reply says so, and each one after.
@@ -59,6 +62,8 @@ SUFFIX = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
 #: The bench's options that take no value, and those that take every word up to the next option.
 FLAGS = frozenset({"--one-body"})
 MANY = frozenset({"--views", "--section"})
+#: Options whose values are a set, in any order: `--views side top` is `--views top side`.
+UNORDERED = frozenset({"--views"})
 #: The option that makes a check a slide, whose way is part of the check (mqucifer/print-shop#94).
 SLIDE = "--slide"
 #: How much of what the bench said each try's line keeps.
@@ -148,6 +153,51 @@ def options(argv: list[str]) -> Options:
     return {name: tuple(values) for name, values in found.items()}
 
 
+@functools.cache
+def defaults(command: str) -> dict[str, tuple[str, ...]]:
+    """Each option a bench command fills in when it isn't given, by each name it goes by, as its
+    own parser has it (`bench/cli.py`): so a default written out is the same as one left out
+    (mqucifer/print-shop#410). A flag, and an option with no default, have none. Empty for a
+    command the bench doesn't have."""
+    sub = next(
+        (a for a in cli.parser()._actions if isinstance(a, argparse._SubParsersAction)), None
+    )
+    parser = sub.choices.get(command) if sub is not None else None
+    if parser is None:
+        return {}
+    found: dict[str, tuple[str, ...]] = {}
+    for action in parser._actions:
+        default = action.default
+        if (
+            not action.option_strings
+            or default is None
+            or default == argparse.SUPPRESS
+            or isinstance(default, bool)
+            or action.nargs == 0
+        ):
+            continue
+        shown = tuple(str(v) for v in default) if isinstance(default, list | tuple) else (
+            str(default),
+        )
+        if not shown:
+            continue
+        for name in action.option_strings:
+            if name.startswith("--"):
+                found[name] = shown
+    return found
+
+
+def settled(argv: list[str]) -> Options:
+    """A command's options as the bench reads them: each default it fills in where it isn't
+    given, and a set's values in one order (`UNORDERED`)."""
+    words = _words(argv)
+    given = options(argv)
+    found = {**defaults(words[0]), **given} if words else dict(given)
+    for name in UNORDERED & set(found):
+        found[name] = tuple(sorted(found[name]))
+    return found
+
+
 def _same(a: tuple[str, ...] | None, b: tuple[str, ...] | None) -> bool:
     if a is None or b is None:
         return a is b
@@ -168,8 +218,9 @@ def _shown(values: tuple[str, ...] | None) -> str | None:
 
 
 def differences(argv: list[str], other: list[str]) -> list[tuple[str, str | None, str | None]]:
-    """Each option given differently: its name, as `argv` gives it, and as `other` does."""
-    mine, theirs = options(argv), options(other)
+    """Each option given differently: its name, as `argv` gives it, and as `other` does. A
+    default the bench fills in counts as given, and a set's values in any order are the same."""
+    mine, theirs = settled(argv), settled(other)
     return [
         (name, _shown(mine.get(name)), _shown(theirs.get(name)))
         for name in sorted(set(mine) | set(theirs))
