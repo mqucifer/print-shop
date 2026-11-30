@@ -352,6 +352,61 @@ def test_the_iterative_solver_reads_a_printed_part_as_the_direct_one_does(
         assert mine["bolt_pull_n"] == pytest.approx(theirs["bolt_pull_n"], rel=ITERATED_AGREE)
 
 
+#: What a reply says that's no reading, masked to compare two reads' every figure: each time,
+#: the residual each read's corrections left, and which solved them.
+UNREAD = (r"\d+(\.\d+)? s\b", r"to \d\.\d\de-\d\d of the load", r"^ran: .*$", r"^saved: .*$",
+          r", each solved on load's own factor of the stiffness, factorised once")
+
+
+def unread(text: str) -> str:
+    for said in UNREAD:
+        text = re.sub(said, "", text, flags=re.M)
+    return text
+
+
+def test_the_corrections_on_load_s_own_factor_read_as_calculix_s_own_do(cae: Any) -> None:
+    """mqucifer/print-shop#409: the halves bolted, each pass's direct solve corrected on `load`'s
+    own factor of its stiffness, factorised once, and CalculiX writing each correction from the
+    movement it solved, where CalculiX solved each again (`load_forced.py`, `ccx-corrections`):
+    the reply says every reading the same, each figure as it prints, the joint's force too; and
+    each pass says it was corrected so, under `load.RESIDUAL`."""
+    own = cae("load", "load/printed-two.json", *TIP)
+    again = forced(cae, "ccx-corrections", "load", "load/printed-two.json", *TIP)
+    assert own.verdict == again.verdict == "OK", own.text + again.text
+    assert unread(own.text) == unread(again.text)
+    assert "own factor" not in again.text
+    steps = own.numbers["steps"]
+    assert all(s["own_factor"] and len(s["own_factor"]["corrections_s"]) == len(s["residuals"]) - 1
+               and s["residuals"][-1] <= load.RESIDUAL for s in steps), steps  # fmt: skip
+    assert all(s["own_factor"] is None for s in again.numbers["steps"])
+    for part, theirs in again.numbers["parts"].items():
+        for key in ("across_layers_pct", "stretch_pct"):
+            assert own.numbers["parts"][part][key] == pytest.approx(theirs[key], rel=1e-9)
+    joint, theirs = own.numbers["joints"]["root+tip"], again.numbers["joints"]["root+tip"]
+    for key in ("force_n", "moment_nmm"):
+        assert joint[key] == pytest.approx(theirs[key], abs=SAVED_PLACE), key
+    assert joint["bolt_pull_n"] == pytest.approx(theirs["bolt_pull_n"], rel=1e-6)
+
+
+def test_load_s_own_stiffness_is_calculix_s(cae: Any) -> None:
+    """mqucifer/print-shop#409: the K the corrections are solved on, assembled from each
+    element's own stiffness, CalculiX's integration points, is CalculiX's own, stored by
+    CalculiX from the same input (`factor.matrix_input`): at every pass of the halves, the same
+    equations and entries, each within a part in ten million of the largest, the materials'
+    constants being written to nine figures."""
+    said = cae.work / "stiffness.txt"
+    said.unlink(missing_ok=True)
+    forced(cae, "stiffness", "load", "load/printed-two.json", *TIP)
+    passes = said.read_text().splitlines()
+    assert len(passes) == 4, passes
+    for one in passes:
+        found = re.fullmatch(r"stiffness: (\d+) equations, (\d+) entries and CalculiX's (\d+), "
+                             r"apart by (\S+) of the largest, unmapped (\d+)", one)
+        assert found, one
+        assert found.group(2) == found.group(3) and found.group(5) == "0", one
+        assert float(found.group(4)) < 1e-7, one
+
+
 def test_the_second_check_reads_the_wedges_meshed_again_with_the_solid(cae: Any) -> None:
     """mqucifer/print-shop#363: the beam's skin is laid as wedges on each mesh's own faces, so
     its coarser mesh is a second reading of it: it moves within `SECOND_MOVES` of the first,

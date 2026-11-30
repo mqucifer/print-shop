@@ -3,7 +3,7 @@
 A part read as printed is solved by CalculiX's direct solver and then corrected (`load._iterated`):
 what CalculiX's seven figures of each movement leave unbalanced is solved for again and added.
 Each correction ran CalculiX from scratch, which factorised the same stiffness again: on a real
-leg's refined pass, three solves of the same matrix, each of minutes. CalculiX can't keep its
+part's refined pass, three solves of the same matrix, each of minutes. CalculiX can't keep its
 factor between them (probed in the image, CalculiX 2.23: it factorises again at every *STATIC
 step of one input, even two the same, and each correction's load is worked out between its
 runs), so the stiffness is factorised once here:
@@ -14,7 +14,7 @@ runs), so the stiffness is factorised once here:
   solves: its rows and entries are held to CalculiX's own count of them (`stored_size`), and its
   values to CalculiX's own K, stored by `matrix_input`'s step (`*FREQUENCY,
   SOLVER=MATRIXSTORAGE`), in `tests/test_load_printed_cae.py`. CalculiX's stored K isn't read
-  here: on a real leg's refined pass it'd be a file past the container's limit on one, and
+  here: on a real part's refined pass it'd be a file past the container's limit on one, and
   CalculiX takes about as long to write it as to solve.
 - A process of its own (`Factor`, this file as its script) factorises K by CHOLMOD (SuiteSparse,
   through scikit-sparse) and solves each correction's load on that factor, each refined once
