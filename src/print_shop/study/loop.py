@@ -28,8 +28,11 @@ with tools, as the print loop is (`setup.loop`, mqucifer/print-shop#129), never 
 
 **The model proposes inside a stated strategy** (`study.strategy`, mqucifer/print-shop#384):
 each candidate is sliced before its strength read, and one heavier and slower than a pass, or
-saving too little, is dropped without one; the defaults' read says what gives first, and where,
-and a candidate may make stronger only that; one the reads so far settle isn't read; the gap
+saving too little, is dropped without one; a solid pass, the part read solid under each case
+before any as-printed read and outside the budget, says where it gives first, near its surface
+or deep (`study.solid`, mqucifer/print-shop#403), and where an as-printed read's worst lies far
+from all of them, that's said and targeted too; a candidate may make stronger only what gives
+first, there; one the reads so far settle isn't read; the gap
 between a pass and a fail is halved; a case read before on the same file and settings is taken
 as it was (`study.known`); and the study has a budget of strength reads, ending with its best
 pass and what it didn't try.
@@ -88,6 +91,15 @@ from print_shop.study.reading import (
     margin_said,
     unchecked,
 )
+from print_shop.study.solid import (
+    Depth,
+    Disagreement,
+    SolidLoading,
+    SolidPass,
+    depth_in,
+    disagreement,
+)
+from print_shop.study.solid import places as solid_places
 from print_shop.study.strategy import GivesFirst, Strategy, gives_first
 
 __all__ = [
@@ -102,6 +114,7 @@ __all__ = [
     "front",
     "llm_chat",
     "read_candidate",
+    "read_solid",
     "run",
 ]
 
@@ -127,11 +140,16 @@ _SYSTEM = (
     "You study how this part should print for strength, filament and time: the trade-off "
     "between them, not the profile's defaults restated. The defaults are read for you first. "
     "Where the part has load cases you choose inside a stated strategy, which code holds you "
-    "to: each candidate is sliced first, and one heavier and slower than a pass, or saving too "
-    "little, gets no strength read; make stronger only what gives first, as the defaults' read "
-    "and each fail since say it, and anything lighter; a candidate the reads so far settle "
-    "isn't read; between a pass and a fail on one setting, halve the gap; and the strength "
-    "reads have a budget, so choose each because the last pointed there. "
+    "to: a solid pass, the part read solid under each case before any read as printed, names "
+    "where it gives first, near its surface (walls or shells target it) or deep (infill "
+    "does), and a modifier region of any settings may go at each of its places; the reads as "
+    "printed compare the defaults and your candidates, and where one's worst lies far from "
+    "every place the solid pass named, that place is targeted too. Each candidate is sliced "
+    "first, and one heavier and slower than a pass, or saving too little, gets no strength "
+    "read; make stronger only what gives first, where it does, and anything lighter; a "
+    "candidate the reads so far settle isn't read; between a pass and a fail on one setting, "
+    "halve the gap; and the strength reads have a budget, so choose each because the last "
+    "pointed there. "
     "Read where the part is stressed and which way, and choose candidates for that stress: a "
     "pattern is strongest along its lines (`published` says which way each runs and what the "
     "published tests give it), walls run along the outline, and a pull across the layers is "
@@ -271,6 +289,13 @@ class StudyPart:
     #: Whether the request lets the part be turned into another pose: not where it fixes the
     #: side it lies on (`--keep-pose`). The bed's own is in `poses`.
     may_turn: bool = True
+    #: How the part is read solid under a case, for the solid pass that opens a study with load
+    #: cases (`study.solid`, mqucifer/print-shop#403): `BenchLoad.solid`. None reads no solid
+    #: pass, and what gives first is the defaults' as-printed read's, as before it.
+    solid: SolidLoading | None = None
+    #: How deep a point of the part lies under its nearest face, and which: by its mesh in its
+    #: pose (`solid.depth_in`) unless given.
+    depth: Depth | None = None
 
 
 @dataclass
@@ -299,6 +324,10 @@ class StudyResult:
     gives_first: list[dict[str, Any]] = field(default_factory=list)
     strength_reads: int = 0
     untried: list[str] = field(default_factory=list)
+    #: The solid pass (`SolidPass.plain`), {} where none was read; and each as-printed read
+    #: whose worst lay far from every place it named (`Disagreement.plain`).
+    solid: dict[str, Any] = field(default_factory=dict)
+    disagree: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def best(self) -> Reading | None:
@@ -392,34 +421,12 @@ def read_candidate(part: StudyPart, candidate: Candidate,
             found = figures(record, part.name, case, part.also)
             found.reused = where
             return found
-        # Its kind, which a pool of hosts measures each host's speed by: the same command for
-        # every candidate under the case (`bench.pool`).
-        kind = shlex.join(["load", *case.args])
-        for tries_left in range(HOST_TRIES - 1, -1, -1):
-            try:
-                # Every case of a candidate on one host: the last digits of a figure may
-                # differ between hosts' processors, never within one (`bench.pool`).
-                with part.slots.take(_load_memory(case), LOAD_CORES, kind=kind,
-                                     group=candidate.name, group_mb=largest):
-                    if cancel is not None and cancel.is_set():
-                        return None
-                    record = part.loading(candidate, sliced, case, out / case.name)
-                break
-            except JobStopped:
-                # Stopped before it began: cut off with the study, never the part's answer.
-                return None
-            except NoPlace as exc:
-                # The study's budget, never the part's answer: the candidate isn't read.
-                return f"not read: no host could take its {case.name}: {exc}"[:400]
-            except HostLost as exc:
-                # The host failed it, or was too slow for its limit: no answer of the part's
-                # own, so it runs again on another, which the pool now gives it.
-                record = {"verdict": "NO ANSWER", "why": f"{type(exc).__name__}: {exc}"[:400]}
-                if not tries_left:
-                    break
-            except Exception as exc:  # noqa: BLE001 - load failing is the case's answer, said
-                record = {"verdict": "NO ANSWER", "why": f"{type(exc).__name__}: {exc}"[:400]}
-                break
+        hosted = _hosted(part, case, lambda: part.loading(candidate, sliced, case,
+                                                          out / case.name),
+                         shlex.join(["load", *case.args]), candidate.name, largest, cancel)
+        if hosted is None or isinstance(hosted, str):
+            return hosted
+        record = hosted
         # Kept only where its key is what it was as it began: the bench's image or code
         # changed mid-read would key it as what it wasn't read by.
         if case.name in keys and _key_of(part, candidate, sliced, case) == keys[case.name]:
@@ -441,6 +448,88 @@ def read_candidate(part: StudyPart, candidate: Candidate,
         return reading
     reading.cases = [c for c in found if isinstance(c, CaseRead)]
     return reading
+
+
+def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kind: str,
+            group: str, largest: int, cancel: threading.Event | None
+            ) -> dict[str, Any] | str | None:
+    """One case's `load`, `read`, in a slot of the host's budget: its record; or why it wasn't
+    read, where no host could take it; or None where it was stopped before it began. `kind` is
+    what a pool of hosts measures each host's speed by, the same command for every candidate
+    under the case (`bench.pool`), and `group` the reads it shares a host with."""
+    record: dict[str, Any] = {}
+    for tries_left in range(HOST_TRIES - 1, -1, -1):
+        try:
+            # Every case of a group on one host: the last digits of a figure may differ between
+            # hosts' processors, never within one (`bench.pool`).
+            with part.slots.take(_load_memory(case), LOAD_CORES, kind=kind, group=group,
+                                 group_mb=largest):
+                if cancel is not None and cancel.is_set():
+                    return None
+                return read()
+        except JobStopped:
+            # Stopped before it began: cut off with the study, never the part's answer.
+            return None
+        except NoPlace as exc:
+            # The study's budget, never the part's answer: it isn't read.
+            return f"not read: no host could take its {case.name}: {exc}"[:400]
+        except HostLost as exc:
+            # The host failed it, or was too slow for its limit: no answer of the part's own,
+            # so it runs again on another, which the pool now gives it.
+            record = {"verdict": "NO ANSWER", "why": f"{type(exc).__name__}: {exc}"[:400]}
+            if not tries_left:
+                break
+        except Exception as exc:  # noqa: BLE001 - load failing is the case's answer, said
+            record = {"verdict": "NO ANSWER", "why": f"{type(exc).__name__}: {exc}"[:400]}
+            break
+    return record
+
+
+#: The group the solid pass's reads share a host in: no candidate's name (`c1`, `defaults`).
+SOLID_GROUP = "solid pass"
+
+
+def read_solid(part: StudyPart, cancel: threading.Event | None = None,
+               placing: tuple[Callable[[Any], Any], list[Any],
+                              dict[str, tuple[Callable[[Any], Any], list[Any]]]] | None = None,
+               ) -> SolidPass | None:
+    """The solid pass (`study.solid`, mqucifer/print-shop#403): the part read solid under each
+    case, all at once as the host's budget allows, each in its own slot as a candidate's are,
+    and the places it names, in the part's own axes (`placing`: its placement, its joints, and
+    each identical part's). None where the part has no cases or no solid read. Never raises for
+    `load`: a case with no answer is said, and names no place."""
+    if part.solid is None or not part.cases:
+        return None
+    solid = part.solid
+    began = time.monotonic()
+    out = part.workdir / "solid"
+    up = part.defaults.up or ""
+    largest = max((_load_memory(c) for c in part.cases), default=0)
+
+    def one(case: Case) -> CaseRead | str | None:
+        hosted = _hosted(part, case, lambda: solid(case, up, out / case.name),
+                         shlex.join(["load", "(solid)", *case.args]), SOLID_GROUP, largest,
+                         cancel)
+        if hosted is None or isinstance(hosted, str):
+            return hosted
+        return figures(hosted, part.name, case, part.also)
+
+    with ThreadPoolExecutor(max_workers=max(1, len(part.cases)),
+                            thread_name_prefix="study-solid") as cases:
+        found = list(cases.map(one, part.cases))
+    done = SolidPass(seconds=round(time.monotonic() - began, 1))
+    if any(c is None for c in found):
+        done.error = CUT_OFF
+        return done
+    done.cases = [c if isinstance(c, CaseRead) else CaseRead(case.name, "NOT READ", str(c))
+                  for c, case in zip(found, part.cases, strict=True)]
+    own, joints, others = placing or (_own(part), _joints(part, part.shaper.part), {})
+    depth = part.depth
+    if depth is None:
+        with contextlib.suppress(Exception):
+            depth = depth_in(part.shaper.mesh, part.defaults.up)
+    done.places = solid_places(done.cases, part.defaults, own, joints, depth, part.name, others)
+    return done
 
 
 def _key_of(part: StudyPart, candidate: Candidate, sliced: Sliced, case: Case) -> str | None:
@@ -581,6 +670,10 @@ class _State:
     firsts: dict[str, GivesFirst | None] = field(default_factory=dict)
     joints: list[Any] | None = None
     places: dict[str, tuple[Callable[[Any], Any], list[Any]]] | None = None
+    #: The solid pass, once read (`study.solid`); and each as-printed read whose worst lay far
+    #: from every place it named, by the reading's name, each once.
+    solid: SolidPass | None = None
+    disagree: dict[str, Disagreement] = field(default_factory=dict)
 
     def done(self) -> list[Reading]:
         """The readings read through, in the candidates' order."""
@@ -648,36 +741,92 @@ def _holds(part: StudyPart, candidate: Candidate) -> Callable[[Any, tuple[float,
     return holds
 
 
-def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
-    """What gives first, as the strategy targets it: in the defaults' reading, and in each read
-    since that fails, each once."""
-    done = state.done()
+def _placing(part: StudyPart, state: _State
+             ) -> tuple[Callable[[Any], Any], list[Any],
+                        dict[str, tuple[Callable[[Any], Any], list[Any]]]]:
+    """How a reply's points are placed in the part: its own axes, its joints, and each
+    identical part's sharing the study, by its own placement, at its own joints."""
     if state.joints is None:
         state.joints = _joints(part, part.shaper.part)
     if state.places is None:
-        # Each identical part sharing the study: its points by its own placement, at its own
-        # joints, as the main part's are by its.
         state.places = {name: (_own(part, name), _joints(part, name)) for name in part.also}
-    own = _own(part)
-    found: list[GivesFirst] = []
+    return _own(part), state.joints, state.places
+
+
+def _only(reading: Reading, cases: set[str]) -> Reading:
+    """A reading under some of its cases alone, as it was read under them."""
+    return Reading(reading.candidate, reading.sliced,
+                   [c for c in reading.cases if c.case in cases], reading.error,
+                   reading.ruled_out, reading.skipped)
+
+
+def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
+    """What gives first, as the strategy targets it, each once.
+
+    Where the solid pass named places (`study.solid`): each of them; each as-printed read's
+    worst, under the cases the solid pass answered, that lies far from all of them, or at one
+    but of the other kind, where the as-printed kind chooses what targets that place, each said
+    (`state.disagree`); and under each case it had no answer under, as before it. As before it,
+    and where it named none: in the defaults' reading, and in each read since that fails."""
+    done = state.done()
+    own, joints, others = _placing(part, state)
+    named = list(state.solid.places) if state.solid is not None else []
+    unread = set(state.solid.unread()) if state.solid is not None and named else set()
+    answered = {c.name for c in part.cases} - unread
+    # Each place of the solid pass's an as-printed read gave the other kind, by its identity:
+    # the first such read's kind chooses there.
+    relabelled: dict[int, GivesFirst] = {}
+    extra: list[GivesFirst] = []
     seen: set[tuple[Any, ...]] = set()
-    for reading in done:
-        name = reading.candidate.name
-        if name != DEFAULTS and not reading.fails:
-            continue
-        if name not in state.firsts:
-            state.firsts[name] = gives_first(reading, own, state.joints, part.name,
-                                             state.places)
-        first = state.firsts[name]
-        if first is None:
-            continue
+
+    def first_of(key: str, reading: Reading) -> GivesFirst | None:
+        if key not in state.firsts:
+            state.firsts[key] = gives_first(reading, own, joints, part.name, others)
+        return state.firsts[key]
+
+    def add(first: GivesFirst) -> None:
         # Its place too: a fail at another place is what gives first there.
         at = tuple(round(v, 1) for v in first.at) if first.at is not None else None
         same = (first.what, first.way, first.place, first.joint, first.part, first.cell, at)
         if same not in seen:
             seen.add(same)
-            found.append(first)
-    return found
+            extra.append(first)
+
+    for reading in done:
+        name = reading.candidate.name
+        if not named:
+            if name == DEFAULTS or reading.fails:
+                first = first_of(name, reading)
+                if first is not None:
+                    add(first)
+            continue
+        if unread:
+            # A case the solid pass had no answer under is read as before, alone.
+            alone = _only(reading, unread)
+            if name == DEFAULTS or alone.fails:
+                first = first_of(f"{name} under {', '.join(sorted(unread))}", alone)
+                if first is not None:
+                    add(first)
+        # The as-printed reads compare: only where one's worst, under the cases the solid pass
+        # answered, lies far from every place it named, or is of the other kind at one, is it
+        # what gives first too.
+        compared = _only(reading, answered) if unread else reading
+        if not compared.answered or reading.ruled_out or reading.skipped:
+            continue
+        first = first_of(name if not unread else f"{name} compared", compared)
+        if first is None:
+            continue
+        far = state.disagree.get(name) or disagreement(first, named)
+        if far is None:
+            continue
+        state.disagree[name] = far
+        if far.kind == "kind":
+            for place in far.near:
+                relabelled.setdefault(id(place), replace(
+                    place, what=first.what, cell=first.cell, printed_as=name))
+        else:
+            add(first)
+    return [relabelled.get(id(p), p) for p in named] + extra
 
 
 def _gate(loop: StudyLoop, part: StudyPart, state: _State) -> Gate:
@@ -732,8 +881,16 @@ def _strategy_said(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]
     aims = _aims(part, state)
     lines = [f"The strategy: {strategy.said()}. {state.reads_made} of {strategy.most_reads} "
              "strength reads made."]
+    if state.solid is not None:
+        lines += state.solid.said(each=False)
+        if state.solid.places:
+            lines.append("Candidates are placed at the solid pass's places: a modifier region "
+                         "of any settings at one, and the whole part's walls or shells for one "
+                         "near its surface, its infill for one deep. The reads as printed "
+                         "compare them.")
     lines += [f"- {a.said()}: {a.targets_said(part.may_turn and len(part.shaper.poses) > 1)} "
               "targets it" for a in aims] or ["- what gives first isn't known yet"]
+    lines += [f"- {d.said()}" for d in state.disagree.values()]
     lines += [f"- {s.said()}" for s in strategy.steps(state.done(), part.defaults)]
     if state.reads_made >= strategy.most_reads:
         best = _best(state.readings)
@@ -793,7 +950,23 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
     state = _State(readings=[Reading(first)], calls=[],
                    reads=ThreadPoolExecutor(max_workers=max(1, loop.max_candidates),
                                             thread_name_prefix="study-read"))
-    base = read_candidate(part, first, gate=_gate(loop, part, state))
+    # The solid pass, beside the defaults' read: neither waits for the other, and the model
+    # starts from both (`study.solid`). It's never a strength read, so no gate counts it.
+    solid_reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="study-solid-pass")
+    solid = (solid_reads.submit(read_solid, part, state.cancel, _placing(part, state))
+             if loop.strategy is not None and part.cases and part.solid is not None else None)
+    try:
+        base = read_candidate(part, first, gate=_gate(loop, part, state))
+        if solid is not None:
+            try:
+                state.solid = solid.result()
+            except Exception as exc:  # noqa: BLE001 - a solid pass that fails is said
+                state.solid = SolidPass(error=f"{type(exc).__name__}: {exc}"[:400])
+    except BaseException:
+        _stop_all(part, state)
+        solid_reads.shutdown(wait=True, cancel_futures=True)
+        raise
+    solid_reads.shutdown(wait=False)
     state.readings[0] = base
     with state.lock:
         state.finished.add(DEFAULTS)
@@ -817,7 +990,9 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                            limits=part.limits.said(), ruled_out=list(state.ruled_out),
                            strategy=strategy.said() if strategy is not None else "",
                            gives_first=[a.plain() for a in aims],
-                           strength_reads=state.reads_made, untried=untried)
+                           strength_reads=state.reads_made, untried=untried,
+                           solid=state.solid.plain() if state.solid is not None else {},
+                           disagree=[d.plain() for d in state.disagree.values()])
 
     def so_far() -> None:
         assert progress is not None
@@ -906,14 +1081,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
     except BaseException as exc:
         # An interrupt, or what no tool answers for (a mesh that won't write, a full disk):
         # nothing is left running, and the table so far is written, before it's raised.
-        state.cancel.set()
-        for stopping in (getattr(part.slicing, "stop", None), getattr(part.loading, "stop", None),
-                         getattr(part.slots, "stop", None)):
-            if callable(stopping):
-                with contextlib.suppress(Exception):
-                    stopping()
-        if state.reads is not None:
-            state.reads.shutdown(wait=True, cancel_futures=True)
+        _stop_all(part, state)
         for reading in state.readings:
             # Never sliced: a reading whose loads were cut off says so as it's read.
             if reading.sliced is None and not reading.error:
@@ -922,6 +1090,18 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
             with contextlib.suppress(Exception):
                 progress(outcome(f"stopped by {type(exc).__name__}: {exc}"[:300]))
         raise
+
+
+def _stop_all(part: StudyPart, state: _State) -> None:
+    """Stop everything the study is reading: Orca's slices, its containers, and its slots."""
+    state.cancel.set()
+    for stopping in (getattr(part.slicing, "stop", None), getattr(part.loading, "stop", None),
+                     getattr(part.solid, "stop", None), getattr(part.slots, "stop", None)):
+        if callable(stopping):
+            with contextlib.suppress(Exception):
+                stopping()
+    if state.reads is not None:
+        state.reads.shutdown(wait=True, cancel_futures=True)
 
 
 def _tool(loop: StudyLoop, part: StudyPart, state: _State, name: str, args: dict[str, Any],
