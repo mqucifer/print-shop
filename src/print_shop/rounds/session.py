@@ -224,6 +224,12 @@ class Limits:
     # the two loops (`suncatcher-2` 248-261, `eval-tip-1` 70-114) came 1 to 14 calls apart, and
     # the one gap outside them was 141 (`~/print-shop/proofs/m18-ask/quiet_calls.json`).
     ask_within: int = 15
+    # An ask drafted and not sent, since its first draft, past this many calls or compactions,
+    # ends the run `ask_unsent` (mqucifer/print-shop#410). On a design run a stop was drafted
+    # and never sent for hours, through many compactions. The issue's suggested limits: a
+    # drafted ask is meant to go in the next call or two.
+    ask_unsent_calls: int = 30
+    ask_unsent_compactions: int = 3
     # New conversations from the record, each after one that wouldn't fit.
     restarts: int = 50
     # A failed call is tried this many times more before the run ends on it.
@@ -339,6 +345,9 @@ class Session:
     after_compaction: Callable[[], str] | None = None
     # Where this conversation's compaction notes are, so only the latest stays whole.
     notes_at: list[int] = field(default_factory=list)
+    # Asked before each call whether the run's own limits end it here: the run's, for an ask
+    # drafted and never sent (mqucifer/print-shop#410). None goes on.
+    due: Callable[[], Ending | None] | None = None
     # Given each tool reply before it's kept, for what it leads with when the model is stuck: the
     # run's (mqucifer/print-shop#79). It never refuses or cuts anything.
     lead: Callable[[Any, Judged], Judged] | None = None
@@ -439,6 +448,9 @@ class Session:
                 return self._ended(Ending("call_cap", {"limit": self.limits.calls}))
             if self.model_s >= self.limits.model_seconds:
                 return self._ended(Ending("model_time", {"limit": self.limits.model_seconds}))
+            due = self.due() if self.due is not None else None
+            if due is not None:
+                return self._ended(due)
             answer, ending = self._call()
             if ending is not None:
                 return self._ended(ending)

@@ -694,6 +694,34 @@ class BenchLoad:
             digest.update(name.encode() + b"\0" + hashlib.sha256(body).digest())
         return digest.hexdigest()
 
+    def solid_job(self, case: Case, up: str, out: Path) -> BenchJob:
+        """The solid pass's `load` under one case (`study.solid`, mqucifer/print-shop#403), as
+        a job over its files in `out/load`: the assembly as it is, but the part (and each of
+        `also`) with no `print`, so it's read solid, and its layers along the axis its pose
+        stands up, `up`, as the as-printed reads take them."""
+        work = out / "load"
+        work.mkdir(parents=True, exist_ok=True)
+        raw = json.loads(self.assembly.read_text())
+        files = {name: self.assembly.parent / name for name in _files(raw)}
+        layers = up.lstrip("+-") or None
+        for part in raw.get("parts") or ():
+            if isinstance(part, dict) and part.get("name") in (self.part, *self.also):
+                part.pop("print", None)
+                if layers:
+                    part["layers"] = layers
+        for name, source in files.items():
+            target = work / name
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+        name = "study-assembly.json"
+        (work / name).write_text(json.dumps(raw, indent=1))
+        return BenchJob.of(["load", name, *case.args], work, [name, *files])
+
+    def solid(self, case: Case, up: str, out: Path) -> dict[str, Any]:
+        """The part read solid under one case: `load`'s saved record (`solid_job`)."""
+        return self._reply(self.solid_job(case, up, out))
+
     def stop(self) -> None:
         """Stop every read this host is running for it: a study that's interrupted leaves none.
         A runner for another host stops its own."""
@@ -702,7 +730,9 @@ class BenchLoad:
 
     def __call__(self, candidate: Candidate, sliced: Sliced, case: Case,
                  out: Path) -> dict[str, Any]:
-        job = self.job(candidate, sliced, case, out)
+        return self._reply(self.job(candidate, sliced, case, out))
+
+    def _reply(self, job: BenchJob) -> dict[str, Any]:
         done = self.runner(job)
         found = _SAVED.search(done.stdout)
         if not found:

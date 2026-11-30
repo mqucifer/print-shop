@@ -10,14 +10,19 @@ pointed there:
    grams and time. One heavier and slower than a pass already read, or that would save less
    than `LEAST_SAVING` of the best pass's grams and of its time, is dropped without a read
    (`worth`), and the study says so.
-2. **The defaults' read is the first strength read.** From it, and from each read that fails
-   after it, the study records what gives first and where (`gives_first`): the part's skin (its
-   walls or shells), its core (its infill), a joint, or the case's own figure; across the
+2. **A solid pass finds where** (`study.solid`, mqucifer/print-shop#403): before any strength
+   read, the part read solid under each case, outside the budget, names the places it gives
+   first, each near its surface (its skin: walls or shells) or deep (its core: infill). Where
+   an as-printed read's worst lies far from every one of them, that's said, and its place is
+   targeted too. Where the solid pass names none, what gives first is read from the defaults'
+   read, the first strength read, and from each read that fails after it, as before
+   (`gives_first`): the part's skin, its core, a joint, or the case's own figure; across the
    layers or along them; under which case; and at one place or spread.
 3. **Candidates target what gives first** (`check`): a candidate may make lighter anything it
    likes, but what it makes stronger is what gives first: the skin by its walls or shells, the
    core by its density or pattern; at one place, by a region at that place only, never one
-   elsewhere, and a joint by a region round it alone; across the layers at a joint or a hole,
+   elsewhere (at a place of the solid pass's, a region of any settings), and a joint by a
+   region round it alone; across the layers at a joint or a hole,
    by a turn of the part, where the bed and the request allow one. Each candidate's record says
    what it targets and why (`Candidate.aim`).
 4. **It narrows rather than grids.** On a setting with an order (walls, shells, infill), more
@@ -56,6 +61,8 @@ __all__ = [
     "Step",
     "Strategy",
     "gives_first",
+    "joint_of",
+    "reaches",
 ]
 
 #: The most strength reads a study makes of one part, the defaults' among them.
@@ -118,6 +125,18 @@ class GivesFirst:
     cell: str = ""
     #: The part it's of, where identical parts share the study.
     part: str = ""
+    #: Whether the solid pass found it (`study.solid`): a place it gives first read solid,
+    #: never a verdict on printed strength. And there, how deep its point lies under the part's
+    #: nearest face, which face (`side`, `top` or `bottom` as it prints), and the defaults'
+    #: skin there, in mm: within it is near the surface, its skin's; past it, deep, its core's.
+    solid: bool = False
+    depth_mm: float | None = None
+    face: str = ""
+    skin_mm: float | None = None
+    #: The as-printed read whose kind it takes, where that read's worst lay at this place of
+    #: the solid pass's but of the other kind, skin for core or core for skin (`solid.
+    #: disagreement`): the as-printed kind chooses what targets it there.
+    printed_as: str = ""
 
     @property
     def settings(self) -> tuple[str, ...]:
@@ -129,6 +148,15 @@ class GivesFirst:
         if self.what in ("need", "solid"):
             return (*SKIN, *CORE)
         return ()
+
+    @property
+    def region_settings(self) -> tuple[str, ...]:
+        """The settings a region at its place may make stronger: at a place of the solid
+        pass's, any of the part's own, as a modifier there is placed by where, not by what; else
+        what strengthens it."""
+        if self.solid and self.what != "joint":
+            return (*SKIN, *CORE)
+        return self.settings
 
     @property
     def whole(self) -> bool:
@@ -173,7 +201,29 @@ class GivesFirst:
             return "the part, read solid"
         return "the case's own figure"
 
+    def depth_said(self) -> str:
+        """How deep its point lies, and so whose it is: near the surface or deep."""
+        if self.depth_mm is None:
+            return ""
+        face = f"its {self.face} face" if self.face else "its nearest face"
+        skin = f"the defaults' skin there, {self.skin_mm:.2f} mm" if self.skin_mm is not None \
+            else "the defaults' skin"
+        shallow = self.skin_mm is not None and self.depth_mm <= self.skin_mm
+        said = (f"{self.depth_mm:.2f} mm under {face}, {'within' if shallow else 'past'} "
+                f"{skin}: " + ("near its surface" if shallow else "deep"))
+        if self.printed_as:
+            said += (f", but as printed in {self.printed_as} {self.what_said()} gives first "
+                     "there, so its settings target it")
+        return said
+
     def place_said(self) -> str:
+        if self.solid:
+            where = f"the joint {self.joint}" if self.joint and self.at is None else (
+                f"({_point(self.at)}) in its own axes" if self.at is not None else "no point")
+            if self.joint and self.at is not None:
+                where += f", at the joint {self.joint}"
+            depth = self.depth_said()
+            return f"at {where}" + (f", {depth}" if depth else "")
         if self.place == "one" and self.joint:
             return f"at one place, the joint {self.joint}"
         if self.place == "one" and self.at is not None:
@@ -198,10 +248,20 @@ class GivesFirst:
             said.append("a turn of the part")
         return " or ".join(said) or "nothing the settings change"
 
+    def found_said(self) -> str:
+        """Where it gives first and who found it, as a candidate's reason names it, after what
+        gives first."""
+        if self.solid:
+            where = (f"({_point(self.at)})" if self.at is not None else f"the joint {self.joint}")
+            return f" at {where}, where the solid pass found it gives first under {self.case}"
+        return f", which gives first in {self.of}"
+
     def said(self) -> str:
         way = {"across": ", across the layers", "along": ", along the layers"}.get(self.way, "")
         share = f"{100 * self.share:.0f}% of its limit" if math.isfinite(self.share) \
             else "past its limit"
+        if self.solid:
+            share += " read solid"
         return (f"{self.what_said()} gives first in {self.of}{way}, under {self.case}, at "
                 f"{share}; {self.place_said()}")
 
@@ -210,10 +270,11 @@ class GivesFirst:
                 "share": self.share if math.isfinite(self.share) else None,
                 "place": self.place, "at": list(self.at) if self.at else None,
                 "joint": self.joint, "cell": self.cell, "part": self.part,
-                "said": self.said()}
+                "solid": self.solid, "depth_mm": self.depth_mm, "face": self.face,
+                "skin_mm": self.skin_mm, "printed_as": self.printed_as, "said": self.said()}
 
 
-def _joint_of(name: str) -> str:
+def joint_of(name: str) -> str:
     """A joint's region's name, as the joint's own: `bar+post-bolt-1` is `bar+post`'s
     (`slicer.joints.round_joints`)."""
     for mark in ("-bolt-", "-latch"):
@@ -251,7 +312,7 @@ def gives_first(reading: Reading, own: Callable[[Point], Point] | None = None,
                           joint=worst.name)
     joint = ""
     if point is not None:
-        joint = next((r.name for r in joints if _reaches(r, point)), "")
+        joint = next((r.name for r in joints if reaches(r, point)), "")
     near = [to_own(f.where) for _, f in found
             if f.where is not None and len(f.where) == 3 and f.kind in ("skin", "core")
             and f.share >= NEAR * worst.share and (f.name or "") == (worst.name or "")]
@@ -267,7 +328,7 @@ def gives_first(reading: Reading, own: Callable[[Point], Point] | None = None,
                       joint, worst.cell if what == "core" else "", part)
 
 
-def _reaches(region: Region, point: Point) -> bool:
+def reaches(region: Region, point: Point) -> bool:
     """Whether a joint's region, grown by `JOINT_REACH_MM`, holds a point."""
     try:
         if region.contains(point):
@@ -409,8 +470,8 @@ class Strategy:
             if target is None:
                 refused.append(move.said)
             else:
-                why.append(f"{move.said} strengthens {target.what_said()}, which gives first in "
-                           f"{target.of}")
+                why.append(f"{move.said} strengthens {target.what_said()}"
+                           f"{target.found_said()}")
         if refused:
             raise ValueError(
                 f"{', '.join(refused)} would strengthen what doesn't give first. "
@@ -430,7 +491,7 @@ class Strategy:
             elif move.region is not None:
                 region = move.region
                 if aim.region and aim.at_place(region, holds) and (
-                        aim.what == "joint" or set(move.keys) <= set(aim.settings)):
+                        aim.what == "joint" or set(move.keys) <= set(aim.region_settings)):
                     return aim
             elif aim.whole and move.key in aim.settings:
                 return aim

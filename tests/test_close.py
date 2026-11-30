@@ -238,7 +238,8 @@ def test_a_needs_check_with_other_arguments_says_so_and_what_done_checks() -> No
     )
     fewer = nudge.off_need(["capture", "frame.step", "--layer", "0.3"], WANTED)
     said = nudge.off_need_said(fewer)
-    assert "`--layer 0.3`, the need doesn't give it" in said
+    # The need leaves `--layer` out, so it reads at the bench's own (mqucifer/print-shop#410).
+    assert "`--layer 0.3`, the need says `0.2`" in said
     assert "no `--min-lip`, the need says `--min-lip 1.2`" in said
     other = [*WANTED, nudge.Wanted("loose", "capture frame.step", ["capture", "frame.step"])]
     assert nudge.off_need(["capture", "frame.step"], other) == [], "it's one need's command"
@@ -321,8 +322,9 @@ def test_a_check_that_keeps_failing_is_nudged_with_why_and_nothing_is_cut(
         "--pocket-z 2 --clearance 0.4 --min-lip 0.8\n"
         "- call 4, `--min-lip 0.45` (first try: `--min-lip 1.2`): NO ANSWER: try 4, frame.step "
         "--pocket-z 2 --clearance 0.4 --min-lip 0.45\n"
-        "- call 6, `--layer 0.3` (first try: none), `--min-lip 0.35` (first try: `--min-lip "
-        "1.2`): FAIL: try 6, frame.step --pocket-z 2 --clearance 0.4 --min-lip 0.35 --layer 0.3\n"
+        "- call 6, `--layer 0.3` (first try: `--layer 0.2`), `--min-lip 0.35` (first try: "
+        "`--min-lip 1.2`): FAIL: try 6, frame.step --pocket-z 2 --clearance 0.4 --min-lip 0.35 "
+        "--layer 0.3\n"
         f"{prompt.STUCK}"
     )
     assert "call 5" not in told[5]["reply"], "the wrong command isn't a try"
