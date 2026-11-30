@@ -307,14 +307,18 @@ def study(args: argparse.Namespace) -> int:
     with Ledger(where) as ledger:
         kept_lessons = [f"lesson {r['id']}: {r['text']}" for r in lessons.for_part(ledger, keys)]
         studied_before = lessons.earlier(ledger, keys)
+    bench_load = BenchLoad(assembly_path or stl, part_name,
+                           slots.run if isinstance(slots, Pool) else run_here, also)
     part = StudyPart(
         name=part_name, stl=stl, turn=turn, cases=tuple(cases),
         shaper=Shaper(mesh, meshes, context, assembly, part_name, offered,
                       line_width=float(own.line_width or 0.45),
                       layer_height=float(own.layer_height or 0.2)),
         slicing=OrcaSlicing(stl, profiles, meshes),
-        loading=BenchLoad(assembly_path or stl, part_name,
-                          slots.run if isinstance(slots, Pool) else run_here, also),
+        loading=bench_load,
+        # The solid pass that opens it, where it has load cases: where the part gives first,
+        # read solid, outside the budget of strength reads (`study.solid`).
+        solid=bench_load.solid if cases else None,
         defaults=own, material=material, limits=limits,
         workdir=out / "candidates", keys=keys,
         poses=poses,

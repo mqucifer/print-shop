@@ -16,6 +16,7 @@ from typing import Any
 
 from print_shop.study.loop import StudyResult, front, reading_said
 from print_shop.study.reading import Reading, margin_said, unchecked
+from print_shop.study.solid import FAR_MM
 
 __all__ = ["as_plain", "table"]
 
@@ -222,9 +223,13 @@ def _strategy(result: StudyResult) -> list[str]:
            f"{result.strength_reads} strength reads. Each candidate was sliced first; one heavier "
            "and slower than a pass, saving too little, or settled by the reads before it, had no "
            "strength read; and each made stronger only what gave first."]
-    if result.gives_first:
-        out += ["", "What gave first, and where:", ""]
-        out += [f"- {_escape(str(g['said']))}" for g in result.gives_first]
+    out += _solid(result)
+    # The solid pass's places are said with it: here, what else gave first, as printed.
+    firsts = [g for g in result.gives_first if not g.get("solid")]
+    if firsts:
+        out += ["", "What gave first as printed, and where, which the candidates targeted "
+                "too:" if result.solid.get("places") else "What gave first, and where:", ""]
+        out += [f"- {_escape(str(g['said']))}" for g in firsts]
     chosen = [r for r in result.readings[1:] if r.candidate.aim]
     if chosen:
         out += ["", "Why each candidate was chosen:", ""]
@@ -247,6 +252,31 @@ def _strategy(result: StudyResult) -> list[str]:
     if result.untried:
         out += ["", "What it didn't try:", ""]
         out += [f"- {_escape(line)}" for line in result.untried]
+    return out
+
+
+def _solid(result: StudyResult) -> list[str]:
+    """The solid pass that opened the study (`study.solid`, mqucifer/print-shop#403): the places
+    it named, and each as-printed read whose worst lay far from all of them."""
+    if not result.solid:
+        return []
+    said = [str(line) for line in result.solid.get("said") or ()]
+    out = ["", "### The solid pass", "", _escape(said[0]) if said else "",
+           "Candidates were placed at its places: modifier regions at them, and the whole "
+           "part's walls or shells for a place near its surface, its infill for one deep. The "
+           "as-printed reads compared the defaults and the candidates.", ""]
+    out += [f"{_escape(line)}" for line in said[1:]]
+    out += ["", "### Where the reads disagree", ""]
+    if result.disagree:
+        out += [f"- {_escape(str(d['said']))}" for d in result.disagree]
+        out += ["", "Each is evidence of which way of finding places is right: the solid "
+                "pass's, or the as-printed read's."]
+    elif result.solid.get("places"):
+        out.append(f"Every as-printed read's worst lay within {FAR_MM:g} mm of a place the "
+                   "solid pass named, or had no place to compare.")
+    else:
+        out.append("The solid pass named no place, so what gave first was read from the "
+                   "defaults' as-printed read, as before it.")
     return out
 
 
@@ -297,6 +327,7 @@ def as_plain(result: StudyResult, part: str) -> dict[str, Any]:
         "limits": result.limits, "ruled_out": result.ruled_out,
         "strategy": result.strategy, "gives_first": result.gives_first,
         "strength_reads": result.strength_reads, "untried": result.untried,
+        "solid": result.solid, "disagree": result.disagree,
         "best": result.best.candidate.name if result.best is not None else None,
         "lessons": result.lessons,
         "readings": [r.plain() for r in result.readings],
