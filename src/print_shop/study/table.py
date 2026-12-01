@@ -162,6 +162,7 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
     else:
         why = result.reason or result.ended
         out.append(f"**No recommendation**: {why}.")
+    out += _choice(result, where)
     best = front(rows)
     if best:
         out += ["", "The trade-off: no other passing candidate beats "
@@ -263,6 +264,39 @@ def _strategy(result: StudyResult) -> list[str]:
     return out
 
 
+def _choice(result: StudyResult, where: Path | None) -> list[str]:
+    """The lightest pass and the pass with the most margin, and each between, side by side:
+    grams, time, worst figure and margin, which places a modifier changed, and its Orca project;
+    and which the rule recommends, and why (mqucifer/print-shop#433)."""
+    choice = result.choice
+    options = choice.get("options") or []
+    if not options:
+        return []
+    by_name = {r.candidate.name: r for r in result.readings}
+    base = result.defaults
+    out = ["", "## The choice", "",
+           "The lightest pass and the pass with the most margin, and each pass between them, "
+           f"side by side. The recommendation is {choice['rule']}: "
+           f"{choice.get('chosen') or 'none'}, as {_escape(str(choice.get('why') or ''))}.", "",
+           "| | Candidate | Grams | Time | Worst figure | Margin | Modifiers | Orca project |",
+           "|---|---|---|---|---|---|---|---|"]
+    for option in options:
+        reading = by_name[option["name"]]
+        margin = option.get("margin")
+        said = margin_said(margin) if margin is not None else "-"
+        if option.get("thin"):
+            said += f", under {100 * float(choice['thin_margin']):g}%"
+        role = option["role"] + (" (recommended)" if option["name"] == result.recommended
+                                 else " (the rule's)" if option["name"] == choice.get("chosen")
+                                 else "")
+        cells = [role, f"{option['name']}: {_escape(option['said'])}",
+                 _cell_grams(reading, base), _cell_time(reading, base),
+                 _escape(option["worst"]), said,
+                 _escape("; ".join(option["modifiers"]) or "none"), _project(reading, where)]
+        out.append("| " + " | ".join(cells) + " |")
+    return out
+
+
 def _solid(result: StudyResult) -> list[str]:
     """The solid pass that opened the study (`study.solid`, mqucifer/print-shop#403): the places
     it named, and each as-printed read whose worst lay far from all of them."""
@@ -335,7 +369,7 @@ def as_plain(result: StudyResult, part: str) -> dict[str, Any]:
         "limits": result.limits, "ruled_out": result.ruled_out,
         "strategy": result.strategy, "gives_first": result.gives_first,
         "strength_reads": result.strength_reads, "untried": result.untried,
-        "solid": result.solid, "disagree": result.disagree,
+        "solid": result.solid, "disagree": result.disagree, "choice": result.choice,
         "best": result.best.candidate.name if result.best is not None else None,
         "lessons": result.lessons,
         "readings": [r.plain() for r in result.readings],

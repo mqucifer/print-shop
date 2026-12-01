@@ -169,8 +169,44 @@ def _who(reading: dict[str, Any]) -> str:
     return f"{name} (the profile's own settings)" if name == DEFAULTS else f"{name} ({said})"
 
 
-def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, Any]) -> str:
-    """The review folder's README, in plain words."""
+def _choice(plain: dict[str, Any], study: Path, folder: Path | None) -> list[str]:
+    """The lightest pass and the pass with the most margin, and each between, side by side, each
+    with its Orca project; and which the rule recommends, and why (mqucifer/print-shop#433)."""
+    choice = plain.get("choice") or {}
+    options = choice.get("options") or []
+    if not options:
+        return []
+    out = ["## The choice", "",
+           "The lightest pass and the pass with the most margin, and any pass between them, side "
+           f"by side. The recommendation is {choice.get('rule')}: "
+           f"{choice.get('chosen') or 'none'}, as {choice.get('why')}.", "",
+           "| | Candidate | Grams | Time | Worst figure | Margin | Modifiers | Orca project |",
+           "|---|---|---|---|---|---|---|---|"]
+    for option in options:
+        margin = option.get("margin")
+        said = (f"{100 * margin:.0f}%" if isinstance(margin, int | float) else "-")
+        if option.get("thin"):
+            said += f", under the {100 * float(choice.get('thin_margin') or 0):g}% asked"
+        project = _own(study, option["name"], option.get("project"), 1)
+        link = "-"
+        if project is not None:
+            shown = Path(os.path.relpath(project, folder)) if folder is not None else project
+            link = f"[{project.name}](<{shown.as_posix()}>)"
+        role = option["role"] + (" (recommended)" if option["name"] == plain.get("recommended")
+                                 else "")
+        cells = [role, f"{option['name']} ({option.get('said', '')})",
+                 _grams(option.get("grams")), _time(option.get("time_s")),
+                 str(option.get("worst", "")), said,
+                 "; ".join(option.get("modifiers") or ()) or "none", link]
+        out.append("| " + " | ".join(c.replace("|", "/").replace("\n", " ") for c in cells)
+                   + " |")
+    return [*out, ""]
+
+
+def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, Any],
+           folder: Path | None = None) -> str:
+    """The review folder's README, in plain words: its links to each candidate's Orca project
+    from `folder`, where it's written."""
     part = plain.get("part", "the part")
     recommended = plain.get("recommended")
     out = [f"# {part}: settings study {study_id}", "",
@@ -181,8 +217,11 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
     if chosen is not None:
         base = next((r for r in plain.get("readings", ())
                      if r["candidate"]["name"] == DEFAULTS), None)
+        rule = plain.get("choice") or {}
         out += [f"## Recommended: {_who(chosen)}", "",
                 f"Why: {plain.get('reason') or 'the study gave no reason'}", "",
+                *([f"By the rule, {rule['rule']}: {rule['why']}.", ""]
+                  if rule.get("why") and rule.get("chosen") == recommended else []),
                 f"Sliced, it takes {_sliced_said(chosen)}"
                 + (f"; the profile's own settings take {_sliced_said(base)}."
                    if base is not None and base is not chosen else "."), "",
@@ -200,6 +239,7 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
                 f"{how} Nothing is put out to print; another candidate can still be sent with "
                 f"`uv run python scripts/settings_study.py send {study_id} --candidate NAME`.", ""]
 
+    out += _choice(plain, study, folder)
     out += ["## Predicted, under each load case", ""]
     cases = (chosen or {}).get("cases") or []
     if chosen is None:
@@ -299,7 +339,7 @@ def put_out(study: Path, study_id: str, notify: Notify, root: Path = REVIEW_DIR)
                 "project_sha256": _sha(project), "gcode_sha256": _sha(gcode),
                 "from": {"project": str(files.project), "gcode": str(files.gcode)}}
     (folder / "study.md").write_text(_relinked((study / "study.md").read_text(), study, folder))
-    (folder / README).write_text(readme(plain, study_id, study, kept))
+    (folder / README).write_text(readme(plain, study_id, study, kept, folder))
     said = {"study": study_id, "part": part, "folder": str(study), "recommended": recommended,
             "files": kept, "put_out_at": _now(), "notified_at": None}
     record.write_text(json.dumps(said, indent=1))

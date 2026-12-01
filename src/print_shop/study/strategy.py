@@ -34,6 +34,15 @@ pointed there:
    was read (`study.known`), and identical parts share one study (`study.orders`).
 6. **A budget**: at most `MOST_READS` strength reads per part, the defaults' among them. The
    study ends with its best pass, and says what it didn't try (`untried`).
+7. **A thin margin is explored, and the solid pass's places get modifiers**
+   (mqucifer/print-shop#433). Where the lightest pass's worst figure is over `1 - THIN_MARGIN`
+   of its limit, a candidate stronger than it at what gives first in it (`stronger_at`) is read
+   though it's heavier: neither `LEAST_SAVING` nor "no lighter than a pass" refuses it, though
+   what it makes stronger is still what gives first. Each place the solid pass found at
+   `MODIFIER_AT` of its limit or more gets a candidate with a modifier region there, read the
+   same way. The loop holds the study to them while its budget lasts. And the recommendation
+   is the lightest pass with at least `THIN_MARGIN`'s margin, else the pass with the most
+   (`choose`).
 
 Nothing here runs Orca or `load`: it reads readings, as the loop gives them.
 """
@@ -42,7 +51,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from print_shop.bench.printed import Region, Settings
@@ -53,20 +62,35 @@ from print_shop.study.reading import Figure, Reading
 __all__ = [
     "JOINT_REACH_MM",
     "LEAST_SAVING",
+    "MODIFIER_AT",
     "MOST_READS",
     "NEAR",
     "ORDERED",
     "PLACE_MM",
+    "THIN_MARGIN",
+    "Choice",
     "GivesFirst",
     "Step",
     "Strategy",
+    "choose",
     "gives_first",
     "joint_of",
     "reaches",
+    "stronger_at",
+    "thin",
 ]
 
 #: The most strength reads a study makes of one part, the defaults' among them.
 MOST_READS = 6
+#: A pass whose worst figure leaves less than this share of its limit is thin
+#: (mqucifer/print-shop#433): a stronger candidate that targets what gives first in it is read,
+#: and the recommendation is the lightest pass with at least this margin, else the most.
+THIN_MARGIN = 0.20
+#: A place the solid pass found at this share of its limit or more gets a candidate with a
+#: modifier region there before the study ends, the most loaded first.
+MODIFIER_AT = 0.40
+#: Arithmetic's noise in a share: a figure at 80% of its limit has a margin of 20%, not 19.99...
+NOISE = 1e-9
 #: A candidate is read only where it would save at least this share of the best pass's grams,
 #: or of its time: less, and the step isn't worth a strength read.
 LEAST_SAVING = 0.03
@@ -441,11 +465,23 @@ class Strategy:
 
     most_reads: int = MOST_READS
     least_saving: float = LEAST_SAVING
+    thin_margin: float = THIN_MARGIN
+    modifier_at: float = MODIFIER_AT
 
     def said(self) -> str:
         return (f"at most {self.most_reads} strength reads of the part, the defaults' among "
                 f"them; a candidate is read only where it saves at least "
-                f"{100 * self.least_saving:g}% of the best pass's grams or of its time")
+                f"{100 * self.least_saving:g}% of the best pass's grams or of its time, but "
+                f"where the lightest pass's margin is under {100 * self.thin_margin:g}%, a "
+                "stronger candidate that targets what gives first in it is read though it's "
+                "heavier, and so is a modifier at each place the solid pass found at "
+                f"{100 * self.modifier_at:g}% of its limit or more; and the recommendation is "
+                f"{self.rule()}")
+
+    def rule(self) -> str:
+        """The recommendation's rule, in words."""
+        return (f"the lightest pass with a margin of at least {100 * self.thin_margin:g}%, or "
+                "with none, the pass with the most margin")
 
     # -- what a candidate may be ---------------------------------------------------------
 
@@ -498,10 +534,12 @@ class Strategy:
         return None
 
     def settled(self, candidate: Candidate, readings: Sequence[Reading],
-                defaults: Settings) -> str:
+                defaults: Settings, exploring: bool = False) -> str:
         """Why the reads so far settle a candidate, so it isn't read; "" where they don't. One no
         stronger on every ordered setting than a known fail fails too, and one no lighter than a
-        known pass passes too, all else the same."""
+        known pass passes too, all else the same. One `exploring` an open target (a thin margin,
+        or a solid place's modifier) is read though it's no lighter than a pass: what's asked of
+        it is its margin, not whether it passes."""
         for reading in readings:
             other = reading.candidate
             if other.key() == candidate.key() or other.name == candidate.name:
@@ -510,7 +548,8 @@ class Strategy:
             if reading.fails and _no_stronger(candidate, other, defaults) and not same:
                 return (f"settled by {other.name}: it's no stronger than {other.name} on any "
                         f"setting, and {other.name} fails ({reading.why_not()[:200]})")
-            if reading.passes and _no_stronger(other, candidate, defaults) and not same:
+            if reading.passes and not exploring and _no_stronger(other, candidate, defaults) \
+                    and not same:
                 return (f"settled by {other.name}: it's no lighter than {other.name} on any "
                         f"setting, and {other.name} passes")
         return ""
@@ -623,3 +662,137 @@ def _on_line(candidate: Candidate, defaults: Settings, key: str, rest: tuple[Any
     if tuple(sorted((k, v) for k, v in mine.items() if k != key)) != others:
         return False
     return low < mine[key] < high
+
+
+# --------------------------------------------------------------------------
+# A thin margin, and the recommendation's rule (mqucifer/print-shop#433)
+# --------------------------------------------------------------------------
+
+
+def _share(reading: Reading) -> float | None:
+    worst = reading.worst
+    return None if worst is None else worst.share
+
+
+def thin(reading: Reading, thin_margin: float = THIN_MARGIN) -> bool:
+    """Whether a reading's worst figure leaves less than `thin_margin` of its limit: over 80% of
+    it, at 20%. One with no figure says nothing of its margin, so isn't thin."""
+    share = _share(reading)
+    return share is not None and share > 1.0 - thin_margin + NOISE
+
+
+def _region_key(region: Region) -> tuple[str, str, str]:
+    return region.name, repr(region.shape), repr(region.settings)
+
+
+def stronger_at(candidate: Candidate, base: Candidate, defaults: Settings,
+                aims: Sequence[GivesFirst], holds: Holds, may_turn: bool) -> list[str]:
+    """How `candidate` is stronger than `base` where one of `aims` gives first, in words: each
+    setting it asks more of than `base` that targets one (`Strategy.check`'s own targets), a
+    region `base` hasn't asking more than both parts round it, or a turn. [] where it's
+    stronger only where nothing gives first, or not stronger at all."""
+    theirs, mine = base.settings.over(defaults), candidate.settings.over(defaults)
+    found = moves(Candidate(candidate.name, mine, (), candidate.turn), theirs, base.turn)
+    kept = {_region_key(r) for r in base.regions}
+    for region in candidate.regions:
+        if _region_key(region) in kept:
+            continue
+        # Stronger than `base` only where it asks more than `base`'s part does there too: a
+        # ring of 3 walls isn't stronger than a part of 5.
+        asks = {k: getattr(region.settings, k) for k in (*ORDERED, *UNORDERED)
+                if getattr(region.settings, k) is not None}
+        keys = tuple([k for k in ORDERED if k in asks and all(
+            asks[k] > getattr(s, k) for s in (mine, theirs) if getattr(s, k) is not None)]
+            + [k for k in UNORDERED if k in asks
+               and asks[k] not in (getattr(mine, k), getattr(theirs, k))])
+        found.append(Move(f"region {region.name}", bool(keys),
+                          f"region {region.name}: {region.settings.said()}", keys, region))
+    return [m.said for m in found
+            if m.stronger and Strategy._target(m, aims, holds, may_turn) is not None]
+
+
+@dataclass(frozen=True)
+class Choice:
+    """The passes a study chooses between, and the one its rule recommends: the lightest pass
+    with at least `thin_margin`'s margin, else the pass with the most."""
+
+    #: The passes, the lightest first, then by time.
+    passes: tuple[Reading, ...]
+    thin_margin: float
+    chosen: Reading | None
+    why: str
+
+    @property
+    def lightest(self) -> Reading | None:
+        return self.passes[0] if self.passes else None
+
+    @property
+    def most(self) -> Reading | None:
+        """The pass with the most margin, the lightest of those with as much."""
+        known = [(share, k) for k, r in enumerate(self.passes)
+                 if (share := _share(r)) is not None]
+        return self.passes[min(known)[1]] if known else self.lightest
+
+    def options(self) -> list[tuple[str, Reading]]:
+        """The lightest pass, each between it and the pass with the most margin by grams, and
+        that pass, each with its role: what the person chooses between."""
+        lightest, most = self.lightest, self.most
+        if lightest is None or most is None:
+            return []
+        if most is lightest:
+            return [("the lightest, and the most margin", lightest)]
+        end = self.passes.index(most)
+        return ([("the lightest", lightest)]
+                + [("between", r) for r in self.passes[1:end]]
+                + [("the most margin", most)])
+
+
+def _pct(share: float) -> str:
+    return f"{100 * share:.0f}%"
+
+
+def choose(readings: Sequence[Reading], thin_margin: float = THIN_MARGIN) -> Choice:
+    """The passes read and the one the rule recommends: the lightest pass whose worst figure
+    leaves at least `thin_margin` of its limit; where none does, the pass with the most margin.
+    With no load cases there's no margin, and it's the lightest. Why, in words."""
+    passing = sorted((r for r in readings if r.passes and r.sliced is not None
+                      and r.sliced.grams is not None and r.sliced.time_s is not None),
+                     key=lambda r: (float(r.sliced.grams or 0),  # type: ignore[union-attr]
+                                    int(r.sliced.time_s or 0)))  # type: ignore[union-attr]
+    found = Choice(tuple(passing), thin_margin, None, "nothing read passes")
+    lightest, most = found.lightest, found.most
+    if lightest is None or most is None:
+        return found
+    need = _pct(thin_margin)
+    if _share(lightest) is None:
+        return replace(found, chosen=lightest,
+                       why=f"{lightest.candidate.name} is the lightest pass; with no figure "
+                           "against a limit there's no margin to weigh")
+    wide = [r for r in passing if _share(r) is not None and not thin(r, thin_margin)]
+    head = (f"{lightest.candidate.name} is the lightest pass, its worst figure at "
+            f"{_pct(_share(lightest) or 0)} of its limit")
+    if wide and wide[0] is lightest:
+        return replace(found, chosen=lightest,
+                       why=f"{head}, a margin of {_pct(1 - (_share(lightest) or 0))}: at least "
+                           f"the {need} the rule asks")
+    if wide:
+        chosen = wide[0]
+        return replace(found, chosen=chosen, why=(
+            f"{head}, a margin under the {need} the rule asks; {chosen.candidate.name} is the "
+            f"lightest pass with at least that, its worst at {_pct(_share(chosen) or 0)}"
+            + _costs(chosen, lightest)))
+    return replace(found, chosen=most, why=(
+        f"no pass has a margin of {need}: " + (
+            f"{head}, and it has the most margin of them" if most is lightest else
+            f"{head}; {most.candidate.name} has the most margin, its worst at "
+            f"{_pct(_share(most) or 0)}" + _costs(most, lightest))))
+
+
+def _costs(chosen: Reading, lightest: Reading) -> str:
+    """What `chosen` costs over `lightest`, in grams and minutes."""
+    a, b = chosen.sliced, lightest.sliced
+    if a is None or b is None or a.grams is None or b.grams is None or a.time_s is None \
+            or b.time_s is None:
+        return ""
+    return (f", for {a.grams - b.grams:+.1f} g and {(a.time_s - b.time_s) / 60:+.1f} min over "
+            f"{lightest.candidate.name}")

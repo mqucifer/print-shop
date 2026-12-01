@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import queue
 import shlex
 import threading
@@ -64,7 +65,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from print_shop.bench import host
+from print_shop.bench import host, infill
 from print_shop.bench.as_printed import wall_thickness
 from print_shop.bench.assembly import Material
 from print_shop.bench.budget import LOAD_CORES, SLICE_CORES, Budget, Slots, megabytes
@@ -75,11 +76,13 @@ from print_shop.bench.printed import Settings
 from print_shop.core.state import Orientation
 from print_shop.expert.client import CutOff, LLMConfig, Stopped, TimedOut, chat_with_tools
 from print_shop.setup.proposal import LoopCall
+from print_shop.slicer.regions import walls_depth
 from print_shop.study.candidate import (
     DEFAULTS,
     OWN,
     PATTERNS,
     WALL_SEQUENCES,
+    WALLS,
     Candidate,
     Shaper,
     poses_said,
@@ -107,7 +110,20 @@ from print_shop.study.solid import (
     disagreement,
 )
 from print_shop.study.solid import places as solid_places
-from print_shop.study.strategy import GivesFirst, Strategy, gives_first
+from print_shop.study.strategy import (
+    NOISE,
+    PLACE_MM,
+    THIN_MARGIN,
+    Choice,
+    GivesFirst,
+    Strategy,
+    choose,
+    gives_first,
+    joint_of,
+    moves,
+    stronger_at,
+    thin,
+)
 
 __all__ = [
     "LEAST_OWN",
@@ -179,8 +195,13 @@ _SYSTEM = (
     "through Orca for its time and grams and read with load under each of the part's load "
     "cases: several read at once, so queue those you'd read anyway, and `wait` for their "
     "readings as they land. Go on from what you read: where the trade-off is still open, read a "
-    "candidate between. Once every candidate you queued has landed, "
-    "`recommend` one that passes every case, with your reason against the defaults, and what "
+    "candidate between. Where the lightest pass's worst figure is close to its limit (its "
+    "margin thin), read a stronger candidate that targets what gives first in it, though it's "
+    "heavier; and put a modifier region at each place the solid pass found loaded, the most "
+    "loaded first: the study doesn't end while its budget has reads and one of these is open, "
+    "and builds one itself where you recommend without. Once every candidate you queued has "
+    "landed, `recommend` the pass the rule picks (the lightest with the margin it asks, else "
+    "the one with the most margin), with your reason against the defaults, and what "
     f"you found as lessons for later parts like this. Read at least {LEAST_OWN} candidates of "
     "your own first. Nothing is printed: the Sponsor decides at the gate."
 )
@@ -351,6 +372,9 @@ class StudyResult:
     #: whose worst lay far from every place it named (`Disagreement.plain`).
     solid: dict[str, Any] = field(default_factory=dict)
     disagree: list[dict[str, Any]] = field(default_factory=list)
+    #: The passes the person chooses between, side by side, and the one the rule recommends
+    #: (`study.strategy.choose`, mqucifer/print-shop#433): {} where the part has no load cases.
+    choice: dict[str, Any] = field(default_factory=dict)
 
     @property
     def best(self) -> Reading | None:
@@ -755,6 +779,10 @@ class _State:
     #: from every place it named, by the reading's name, each once.
     solid: SolidPass | None = None
     disagree: dict[str, Disagreement] = field(default_factory=dict)
+    #: Each open target the study built a candidate for itself, as the model ended without one
+    #: (mqucifer/print-shop#433), by its key: the target in words, and the candidate's name, or
+    #: why none could be built. Each is built once.
+    built: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def done(self) -> list[Reading]:
         """The readings read through, in the candidates' order."""
@@ -925,9 +953,13 @@ def _gate(loop: StudyLoop, part: StudyPart, state: _State) -> Gate:
                 return ""
             done = [r for r in state.readings if r.candidate.name in state.finished]
             if candidate.name != DEFAULTS:
-                # What's read before costs no strength read: only one that would is weighed.
-                why = (strategy.settled(candidate, done, part.defaults)
-                       or (strategy.worth(sliced.time_s, sliced.grams, done) if reads else ""))
+                # What's read before costs no strength read: only one that would is weighed. One
+                # queued to take an open target is read though it's heavier than a pass: what's
+                # asked of it is its margin (mqucifer/print-shop#433).
+                exploring = bool(candidate.explores)
+                why = (strategy.settled(candidate, done, part.defaults, exploring)
+                       or (strategy.worth(sliced.time_s, sliced.grams, done)
+                           if reads and not exploring else ""))
                 if why:
                     return why
             if reads:
@@ -973,12 +1005,359 @@ def _strategy_said(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]
               "targets it" for a in aims] or ["- what gives first isn't known yet"]
     lines += [f"- {d.said()}" for d in state.disagree.values()]
     lines += [f"- {s.said()}" for s in strategy.steps(state.done(), part.defaults)]
+    targets = _targets(loop, part, state) if state.reads_made < strategy.most_reads else []
+    if targets:
+        lines.append("Open, and read before the study ends while its budget has reads, each "
+                     "though it's heavier than a pass (where you recommend without, the study "
+                     "builds one itself: walls +2 near the surface, infill +10 points deep):")
+        lines += [f"- {t.said()}" for t in targets]
+    choice = choose(state.done(), strategy.thin_margin)
+    if choice.chosen is not None:
+        lines.append(f"The rule recommends {strategy.rule()}: as read so far, "
+                     f"{choice.chosen.candidate.name}, as {choice.why}.")
     if state.reads_made >= strategy.most_reads:
-        best = _best(state.readings)
-        lines.append("The budget is spent: recommend "
-                     + (f"the best pass, {best.candidate.name}" if best else "none, as nothing "
-                        "passes") + ", or another that passes.")
+        lines.append("The budget is spent: recommend " + _by_rule(loop, state) + ".")
     return lines
+
+
+def _by_rule(loop: StudyLoop, state: _State) -> str:
+    """What the rule recommends of the passes read, in words, for the model."""
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    chosen = choose(state.done(), thin_margin).chosen
+    return (f"{chosen.candidate.name}, the pass the rule picks" if chosen is not None
+            else "none, as nothing read passes")
+
+
+# --------------------------------------------------------------------------
+# The targets the study holds itself to (mqucifer/print-shop#433)
+# --------------------------------------------------------------------------
+
+
+#: A modifier the study builds at a place reaches this far from it each way, in mm: half a
+#: place's reach (`strategy.PLACE_MM`).
+BOX_MM = PLACE_MM / 2
+#: The least margin of a region the study builds round a joint, in mm, as a model's defaults to.
+JOINT_MARGIN_MM = 3.0
+#: What the study builds: walls +2 near the surface, infill +10 points deep.
+MORE_WALLS = 2
+MORE_INFILL = 10.0
+
+
+class _Spent(ValueError):
+    """The budget of strength reads is spent or held: nothing more is queued."""
+
+
+@dataclass(frozen=True)
+class _Target:
+    """What the study reads before it ends while its budget lasts (mqucifer/print-shop#433)."""
+
+    key: str
+    #: `thin`: a candidate stronger than the lightest pass, whose margin is thin, at what gives
+    #: first in it; `modifier`: a modifier region at a place the solid pass found loaded.
+    kind: str
+    share: float
+    #: What a candidate targets to take it: at a thin pass, what gives first in it and the
+    #: solid pass's places there; at a place, the place.
+    aims: tuple[GivesFirst, ...]
+    #: The thin pass, where it's one.
+    base: Reading | None = None
+
+    def said(self) -> str:
+        first = self.aims[0]
+        if self.kind == "thin":
+            assert self.base is not None
+            return (f"a candidate stronger than {self.base.candidate.name}, the lightest pass, "
+                    f"its worst at {100 * self.share:.0f}% of its limit, at what gives first "
+                    f"in it: {first.said()}; {first.targets_said(False)} targets it")
+        where = (f"({', '.join(f'{v:g}' for v in first.at)})" if first.at is not None
+                 else f"the joint {first.joint}")
+        return (f"a modifier region at {where}, where the solid pass found "
+                f"{first.what_said()} at {100 * first.share:.0f}% of its limit under "
+                f"{first.case}")
+
+    def takes(self, part: StudyPart, candidate: Candidate) -> bool:
+        """Whether `candidate` takes it: a region at its place asking more than the part round
+        it, or stronger than the thin pass at what gives first in it."""
+        holds = _holds(part, candidate)
+        if self.kind == "modifier":
+            return any(m.region is not None and m.stronger
+                       and self.aims[0].at_place(m.region, holds)
+                       for m in moves(candidate, part.defaults, part.turn))
+        assert self.base is not None
+        return bool(stronger_at(candidate, self.base.candidate, part.defaults, self.aims, holds,
+                                part.may_turn and len(part.shaper.poses) > 1))
+
+
+def _read_through(reading: Reading) -> bool:
+    """Whether a candidate had its strength read: read under its cases, not refused after its
+    slice."""
+    return bool(reading.cases) and not reading.error and not reading.skipped \
+        and not reading.ruled_out
+
+
+def _all_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
+    """Every target, open or not: a modifier at each place the solid pass found at
+    `modifier_at` of its limit or more; and where the lightest pass is thin, a stronger read at
+    what gives first in it. The most loaded first."""
+    strategy = loop.strategy
+    if strategy is None or not part.cases:
+        return []
+    aims = _aims(part, state)
+    found = [_Target("modifier at " + (str(a.at) if a.at is not None else a.joint), "modifier",
+                     a.share, (a,))
+             for a in aims if a.solid and a.share >= strategy.modifier_at - NOISE
+             and (a.at is not None or bool(a.joint))]
+    lightest = choose(state.done(), strategy.thin_margin).lightest
+    if lightest is not None and thin(lightest, strategy.thin_margin):
+        own, joints, others = _placing(part, state)
+        first = gives_first(lightest, own, joints, part.name, others)
+        if first is not None:
+            near = tuple(a for a in aims if a.solid and a.part == first.part and (
+                (a.at is not None and first.at is not None
+                 and math.dist(a.at, first.at) <= PLACE_MM)
+                or (bool(a.joint) and bool(first.joint)
+                    and joint_of(a.joint) == joint_of(first.joint))))
+            worst = lightest.worst
+            assert worst is not None
+            found.append(_Target(f"thin {lightest.candidate.name}", "thin", worst.share,
+                                 (first, *near), lightest))
+    return sorted(found, key=lambda t: -t.share)
+
+
+def _targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
+    """The targets still open: none taken by a candidate read or reading, nor built by the
+    study before."""
+    tried = [r.candidate for r in state.readings[1:]
+             if r.candidate.name in state.pending
+             or (r.candidate.name in state.finished and _read_through(r))]
+    return [t for t in _all_targets(loop, part, state)
+            if t.key not in state.built and not any(t.takes(part, c) for c in tried)]
+
+
+def _explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate) -> str:
+    """The open targets a candidate takes, in words; "" where it takes none."""
+    return "; ".join(t.said() for t in _targets(loop, part, state) if t.takes(part, candidate))
+
+
+def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
+               ) -> list[tuple[str, Callable[[str], Candidate]]]:
+    """What the study builds for a target, each in words and how it's made under a name, in
+    the order it's tried: that place's region, walls +2 near the surface or infill +10 points
+    deep, and the other where the first can't be; at a thin pass, the same on the whole part,
+    or round the joint where a joint gives first."""
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    base = target.base or choose(state.done(), thin_margin).lightest or state.readings[0]
+    own = base.candidate.settings.over(part.defaults)
+    first = target.aims[0]
+    changes: list[tuple[str, float]] = []
+    walls, dense = int(own.walls or 0), float(own.infill or 0)
+    if walls < WALLS[1]:
+        changes.append(("walls", min(walls + MORE_WALLS, WALLS[1])))
+    if dense < infill.MOST:
+        changes.append(("infill", min(dense + MORE_INFILL, infill.MOST)))
+    if first.what == "core":
+        changes.reverse()
+    on = base.candidate.name
+
+    def whole(setting: str, value: float) -> Callable[[str], Candidate]:
+        def make(name: str) -> Candidate:
+            settings = (replace(base.candidate.settings, walls=int(value)) if setting == "walls"
+                        else replace(base.candidate.settings, infill=value))
+            return replace(base.candidate, name=name, aim="", explores="", settings=settings)
+        return make
+
+    def region(setting: str, value: float, item: dict[str, Any]) -> Callable[[str], Candidate]:
+        def make(name: str) -> Candidate:
+            asked = int(value) if setting == "walls" else value
+            args: dict[str, Any] = {"settings": base.candidate.settings.given(),
+                                    "turn": list(base.candidate.turn),
+                                    "regions": [{**item, setting: asked}]}
+            if base.candidate.wall_sequence:
+                args["wall_sequence"] = base.candidate.wall_sequence
+            return part.shaper.candidate(name, args)
+        return make
+
+    found: list[tuple[str, Callable[[str], Candidate]]] = []
+    joints = _placing(part, state)[1]
+    named = [r.name for r in joints if first.joint and r.name == first.joint] or [
+        r.name for r in joints if first.joint and joint_of(r.name) == joint_of(first.joint)]
+    for setting, value in changes:
+        said = f"{setting} {value:g}"
+        if target.kind == "thin" and first.what != "joint":
+            found.append((f"{on} with {said} on the whole part", whole(setting, value)))
+            continue
+        if named:
+            depth = walls_depth(int(value), float(part.defaults.line_width or 0.45),
+                                float(part.defaults.layer_height or 0.2)) \
+                if setting == "walls" else 0.0
+            margin = min(max(JOINT_MARGIN_MM, math.ceil(10 * depth + 5) / 10), 20.0)
+            found.append((f"{on} with a region round {', '.join(named)}, {said}", region(
+                setting, value, {"joints": named, "margin": margin})))
+        if first.at is not None and (cylinder := _round(part, first.at)) is not None:
+            found.append((f"{on} with a cylinder {BOX_MM:g} mm in radius round "
+                          f"({', '.join(f'{v:g}' for v in first.at)}), {said}", region(
+                              setting, value, {"name": f"study-{len(state.built) + 1}",
+                                               "cylinder": cylinder})))
+    return found
+
+
+def _round(part: StudyPart, at: tuple[float, float, float]) -> dict[str, Any] | None:
+    """A cylinder `BOX_MM` in radius round a place, along the part's layers' axis and
+    `BOX_MM` each way along it, within the part's own bounds: that place's region. A cylinder,
+    not a box: the reader of a region's depth (`regions.walls_held`) reads the circles on its
+    section's ridge, and a square's ridge is its middle alone. None where the layers' axis isn't
+    known."""
+    axis = (part.defaults.up or "").lstrip("+-")
+    if axis not in ("x", "y", "z"):
+        return None
+    k = "xyz".index(axis)
+    low, high = (float(b[k]) for b in part.shaper.mesh.bounds)
+    start, end = max(at[k] - BOX_MM, low), min(at[k] + BOX_MM, high)
+    if end <= start:
+        return None
+    centre = [float(v) for v in at]
+    centre[k] = start
+    return {"at": centre, "axis": axis, "radius": BOX_MM, "length": round(end - start, 3)}
+
+
+def _build(loop: StudyLoop, part: StudyPart, state: _State, target: _Target) -> str:
+    """The study's own candidate for an open target the model ended without, queued: its
+    name, or "" where none could be, which is kept with why. Raises `_Spent` where the budget
+    has no read for it."""
+    errors = []
+    for said, make in _proposals(loop, part, state, target):
+        name = f"c{state.own + 1}"
+        try:
+            candidate = make(name)
+            if (same := state.by_key.get(candidate.key())) is not None:
+                errors.append(f"{said} is {same.candidate.name}, read already")
+                continue
+            if not target.takes(part, candidate):
+                errors.append(f"{said} doesn't take it")
+                continue
+            candidate = replace(candidate, why=(
+                f"the study's own, as the model ended without {target.said()}: {said}")[:600])
+            _queue(loop, part, state, candidate)
+        except _Spent:
+            raise
+        except ValueError as exc:
+            errors.append(f"{said}: {exc}"[:400])
+            continue
+        state.built[target.key] = (target.said(), name)
+        return name
+    state.built[target.key] = (target.said(), "the study couldn't build one: "
+                               + ("; ".join(errors) or "no setting is left to raise"))
+    return ""
+
+
+def _untried_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
+    """Each target the study ended with open, and why: the budget, or what the study's own
+    candidate for it came to."""
+    strategy = loop.strategy
+    if strategy is None or not part.cases:
+        return []
+    why = ("its budget was spent first" if state.reads_made >= strategy.most_reads
+           else f"its limit of {loop.max_candidates} candidates was reached first"
+           if state.own >= loop.max_candidates else "the study ended first")
+    said = [f"{t.said()}: {why}" for t in _targets(loop, part, state)]
+    by_name = {r.candidate.name: r for r in state.readings}
+    for target, outcome in state.built.values():
+        reading = by_name.get(outcome)
+        if reading is None:
+            said.append(f"{target}: {outcome}")
+        elif not _read_through(reading) and reading.candidate.name not in state.pending:
+            said.append(f"{target}: the study's own, {outcome}, wasn't read: "
+                        f"{reading.why_not()}"[:600])
+    return said
+
+
+def _worst_said(reading: Reading) -> tuple[str, Any]:
+    """A reading's worst figure in words, with its case, and the figure."""
+    found = [(c.case, c.worst) for c in reading.cases if c.worst is not None]
+    if not found:
+        return "no figure against a limit", None
+    case, worst = max(found, key=lambda cw: cw[1].share)
+    share = (f"{100 * worst.share:.0f}% of its limit" if math.isfinite(worst.share)
+             else "past its limit")
+    return f"{worst.what} under {case}, {share}", worst
+
+
+def _modifiers_said(part: StudyPart, candidate: Candidate, aims: list[GivesFirst]) -> list[str]:
+    """Each of a candidate's regions, and the places named that it changes: the solid pass's,
+    or where an as-printed read gave first."""
+    if not candidate.regions:
+        return []
+    holds = _holds(part, candidate)
+    said = []
+    for region in candidate.regions:
+        at = [a for a in aims if (a.at is not None or a.joint) and a.at_place(region, holds)]
+        where = "; ".join(
+            (f"({', '.join(f'{v:g}' for v in a.at)})" if a.at is not None
+             else f"the joint {a.joint}")
+            + f", {a.what_said()} at {100 * a.share:.0f}% of its limit"
+            + (" read solid" if a.solid else f" in {a.of}") + f" under {a.case}" for a in at)
+        said.append(f"region {region.name}, {region.settings.said()}: "
+                    + (f"at {where}" if where else "at no place the study named"))
+    return said
+
+
+def _choice_plain(loop: StudyLoop, part: StudyPart, state: _State,
+                  aims: list[GivesFirst]) -> dict[str, Any]:
+    """The passes the person chooses between, side by side, and the one the rule recommends,
+    for the table and the review (mqucifer/print-shop#433): {} with no load cases."""
+    if not part.cases:
+        return {}
+    strategy = loop.strategy or Strategy()
+    choice: Choice = choose(state.done(), strategy.thin_margin)
+    options = []
+    for role, reading in choice.options():
+        said, worst = _worst_said(reading)
+        sliced = reading.sliced
+        assert sliced is not None
+        try:
+            modifiers = _modifiers_said(part, reading.candidate, aims)
+        except Exception:  # noqa: BLE001 - a region that can't be placed is said as it is
+            modifiers = [f"region {r.said()}" for r in reading.candidate.regions]
+        options.append({
+            "name": reading.candidate.name, "role": role, "said": reading.candidate.said(),
+            "grams": sliced.grams, "time_s": sliced.time_s, "worst": said,
+            "share": worst.share if worst is not None and math.isfinite(worst.share) else None,
+            "margin": worst.margin if worst is not None and math.isfinite(worst.share) else None,
+            "thin": thin(reading, strategy.thin_margin), "modifiers": modifiers,
+            "project": str(sliced.project) if sliced.project else None})
+    return {"thin_margin": strategy.thin_margin, "modifier_at": strategy.modifier_at,
+            "rule": strategy.rule(), "chosen": choice.chosen.candidate.name
+            if choice.chosen is not None else None, "why": choice.why, "options": options}
+
+
+def _explore_first(loop: StudyLoop, part: StudyPart, state: _State) -> str:
+    """Where the model recommends with reads left in the budget and a target open, the study's
+    own candidate for each, the most loaded first, as many as the budget holds: why it's
+    refused, naming them; "" where there's none to read, and the recommendation stands."""
+    strategy = loop.strategy
+    if strategy is None or not part.cases:
+        return ""
+    queued: list[str] = []
+    while state.own < loop.max_candidates:
+        with state.lock:
+            held = len([n for n in state.pending if n not in state.gated])
+            left = strategy.most_reads - state.reads_made - held
+        if left <= 0:
+            break
+        target = next(iter(_targets(loop, part, state)), None)
+        if target is None:
+            break
+        try:
+            name = _build(loop, part, state, target)
+        except _Spent:
+            break
+        if name:
+            queued.append(f"{name}, {state.built[target.key][0]}")
+    if not queued:
+        return ""
+    return ("refused: the study isn't done: its budget has reads and these were open, which "
+            "the study queued itself: " + "; ".join(queued)
+            + ". `wait` for them, then recommend again.")
 
 
 def _user(part: StudyPart, loop: StudyLoop, base: Reading,
@@ -1077,6 +1456,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         untried = (strategy.untried(state.done(), part.defaults, part.turn, aims,
                                     state.reads_made, lambda c: _holds(part, c),
                                     part.may_turn and len(part.shaper.poses) > 1)
+                   + _untried_targets(loop, part, state)
                    if strategy is not None and why != "reading" else [])
         return StudyResult(why, state.readings, state.calls, model_calls,
                            round(time.monotonic() - started, 1), loop.model, **done,
@@ -1086,7 +1466,8 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                            gives_first=[a.plain() for a in aims],
                            strength_reads=state.reads_made, untried=untried,
                            solid=state.solid.plain() if state.solid is not None else {},
-                           disagree=[d.plain() for d in state.disagree.values()])
+                           disagree=[d.plain() for d in state.disagree.values()],
+                           choice=_choice_plain(loop, part, state, aims))
 
     def so_far() -> None:
         assert progress is not None
@@ -1239,7 +1620,13 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
     if state.own >= loop.max_candidates:
         return (f"refused: {state.own} candidates of your own is the most. Recommend one of "
                 "those read.")
-    candidate = part.shaper.candidate(f"c{state.own + 1}", args)
+    return _queue(loop, part, state, part.shaper.candidate(f"c{state.own + 1}", args))
+
+
+def _queue(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate) -> str:
+    """Queue a candidate made, the model's or the study's own, inside the strategy: what it
+    says. Raises ValueError where it's refused, and `_Spent` where the budget has no read for
+    it."""
     if not part.may_turn and tuple(candidate.turn) != tuple(part.turn):
         # Held whatever the strategy knows: with nothing answered it would allow any move.
         raise ValueError(f"the request holds the part in its pose, {poses_said([part.turn])}: "
@@ -1263,23 +1650,23 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
         aim = strategy.check(candidate, part.defaults, part.turn, _aims(part, state),
                              _holds(part, candidate),
                              part.may_turn and len(part.shaper.poses) > 1)
-        candidate = replace(candidate, aim=aim)
-        if why := strategy.settled(candidate, state.done(), part.defaults):
+        # An open target it takes reads it though it's no lighter than a pass, or saves too
+        # little (mqucifer/print-shop#433); what it makes stronger is still what gives first.
+        candidate = replace(candidate, aim=aim, explores=_explores(loop, part, state, candidate))
+        if why := strategy.settled(candidate, state.done(), part.defaults,
+                                   bool(candidate.explores)):
             raise ValueError(f"not read, as it's {why}")
         with state.lock:
             waiting = [n for n in state.pending if n not in state.gated]
             made = state.reads_made
         if made + len(waiting) >= strategy.most_reads:
             if waiting:
-                raise ValueError(
+                raise _Spent(
                     f"the budget of {strategy.most_reads} strength reads is held: {made} made, "
                     f"and {', '.join(waiting)} not yet sliced, which may take the rest. `wait` "
                     "for them: one the strategy drops gives its read back")
-            best = _best(state.readings)
-            raise ValueError(
-                f"the budget of {strategy.most_reads} strength reads is spent: recommend "
-                + (f"the best pass, {best.candidate.name}, or another that passes" if best
-                   else "none, as nothing read passes"))
+            raise _Spent(f"the budget of {strategy.most_reads} strength reads is spent: "
+                         f"recommend {_by_rule(loop, state)}")
     state.own += 1
     reading = Reading(candidate)
     state.readings.append(reading)
@@ -1305,6 +1692,9 @@ def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any])
     notes = [f"  before slicing: {'; '.join(candidate.notes)}"] if candidate.notes else []
     if candidate.aim:
         notes.append(f"  the strategy: {candidate.aim}")
+    if candidate.explores:
+        notes.append(f"  it takes what's open, so it's read though it's heavier: "
+                     f"{candidate.explores}")
     return "\n".join([
         f"queued {name}: {candidate.said()}", *notes,
         f"Reading or queued: {', '.join(state.pending)}, within the host's budget "
@@ -1374,6 +1764,11 @@ def _recommend(loop: StudyLoop, state: _State, args: dict[str, Any],
                 "restated", None)
     if chosen in state.pending:
         return (f"refused: {chosen} is still reading: `wait` for it first", None)
+    held = loop.strategy is not None and part is not None and bool(part.cases)
+    if held and part is not None and (explored := _explore_first(loop, part, state)):
+        # Reads left and a target open: the study reads it before it ends
+        # (mqucifer/print-shop#433).
+        return explored, None
     if chosen != "none":
         reading = names.get(chosen)
         if reading is None:
@@ -1381,6 +1776,12 @@ def _recommend(loop: StudyLoop, state: _State, args: dict[str, Any],
         if not reading.passes:
             return (f"refused: {chosen} doesn't pass every case: {reading.why_not()}"[:600],
                     None)
+        if held and loop.strategy is not None:
+            choice = choose(state.done(), loop.strategy.thin_margin)
+            if choice.chosen is not None and choice.chosen is not reading:
+                return (f"refused: the recommendation is {loop.strategy.rule()}: that's "
+                        f"{choice.chosen.candidate.name}, as {choice.why}. Recommend it, with "
+                        "your reason; the review shows the others beside it", None)
     elif any(r.passes for r in state.readings):
         return ("refused: " + ", ".join(r.candidate.name for r in state.readings if r.passes)
                 + " pass every case: recommend one of them", None)
