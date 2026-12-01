@@ -64,6 +64,9 @@ GREEN_FIT = Need(
 GREEN_FLAT = Need(
     "green_flat", "the laid green pane prints flat", "chosen", "bench", command=f"info {GREEN_LAID}"
 )
+#: Another printed part, a clip printed with the frame, `with` it in `glass`.
+CLIP = "clip.step"
+CLIP_FLAT = Need("clip_flat", "the clip prints flat", "chosen", "bench", command=f"info {CLIP}")
 #: What the files share as built: each laid file lies at its pane's place in the frame, so it
 #: shares its pane where it sits, and the frame's lip it rests on.
 AS_BUILT = {
@@ -116,12 +119,18 @@ class Shared(Flush):
 
 
 def two_pane_run(
-    root: Path, shares: dict[tuple[str, str], float], quarters: bool = False, **done: Any
+    root: Path,
+    shares: dict[tuple[str, str], float],
+    quarters: bool = False,
+    clip: bool = False,
+    **done: Any,
 ) -> tuple[Run, Shared]:
-    """The frame with two panes, and with `quarters` a second frame in the same coordinates."""
-    part = QUARTERS if quarters else PART
-    glass = [GLASS, GLASS_B] if quarters else [GLASS]
+    """The frame with two panes, with `quarters` a second frame in the same coordinates, and with
+    `clip` a clip printed with the frame, its `with`."""
+    part = [*(QUARTERS if quarters else PART), *([CLIP] if clip else [])]
+    glass = [{**GLASS, "with": [CLIP]} if clip else GLASS, *([GLASS_B] if quarters else [])]
     on_bed = {**ON_BED, "frame_b.step": "-z", GREEN_LAID: "-z"} if quarters else ON_BED
+    on_bed = {**on_bed, CLIP: "-z"} if clip else on_bed
     model = Scripted(
         [tool("done", part=part, glass=glass, on_bed=on_bed, **DONE, **done)],
         [tool("blocked", reason="Out of turns.")],
@@ -132,7 +141,8 @@ def two_pane_run(
     box = Shared(run.work, shares, part)
     run.box = box  # type: ignore[assignment]
     run.tools.box = box  # type: ignore[assignment]
-    more = (GREEN_FIT, GREEN_FLAT) if quarters else ()
+    more: tuple[Need, ...] = (GREEN_FIT, GREEN_FLAT) if quarters else ()
+    more += (CLIP_FLAT,) if clip else ()
     settled(run, FIT, FLAT, RED_FIT, RED_FLAT, *more)
     run.state.stage = "rounds"
     run._start_round()
@@ -219,6 +229,49 @@ def test_an_overlap_within_one_frames_laid_files_is_still_refused_beside_another
     clashes = [line for line in reply.splitlines() if "can't take the same space" in line]
     assert len(clashes) == 1, clashes
     assert GREEN_LAID not in clashes[0] and "frame_b.step" not in clashes[0]
+
+
+def test_another_printed_part_overlapping_the_flush_frame_is_refused(tmp_path: Path) -> None:
+    """Only panes where they sit are left out, and laid files go on their own plates: any other
+    printed file is read with the frame, as before (the operator, on mqucifer/print-shop#421)."""
+    run, box = two_pane_run(tmp_path, {**AS_BUILT, ("frame.step", CLIP): 60.0}, clip=True)
+    assert run.drive().name != "met"
+    reply = _done(run)["reply"]
+    assert (
+        f"`frame.step` and `{CLIP}` share 60 mm³, 60 by OCCT, and the group `part` prints them "
+        "together on one plate, the frame `frame.step`"
+    ) in reply, reply
+    ((_, on, _),) = box.overlap_asked
+    assert on == [["frame.step", CLIP], [BLUE_LAID, RED_LAID]]
+
+
+def test_a_part_outside_glass_is_read_against_every_frame_and_said_once(tmp_path: Path) -> None:
+    """A printed file that's no frame's, pane or laid file goes on each frame's plate, so it's
+    read against each frame and the other such files; a pair of them is said once."""
+    for name in QUARTERS:
+        (tmp_path / name).write_text("x")
+    glass = standing.read([GLASS, GLASS_B], QUARTERS, tmp_path)
+    assert isinstance(glass, list), glass
+    part = [*QUARTERS, "jig.step", "peg.step"]
+    plated = plates([{"name": "part", "about": "", "files": part}], part, glass)
+    assert [p["files"] for p in plated] == [
+        ["frame.step", "jig.step", "peg.step"],
+        ["frame_b.step", "jig.step", "peg.step"],
+        [BLUE_LAID, RED_LAID],
+        [GREEN_LAID],
+    ]
+    said = {
+        "files": {},
+        "pairs": [
+            {"files": ["frame_b.step", "jig.step"], "mesh_mm3": 9.0},
+            {"files": ["jig.step", "peg.step"], "mesh_mm3": 4.0},
+            {"files": ["frame.step", "frame_b.step"], "mesh_mm3": 2000.0},
+        ],
+    }
+    clashes = run_module._clashes(plated, said)
+    assert len(clashes) == 2, clashes
+    assert clashes[0].startswith("`jig.step` and `peg.step` share 4 mm³")
+    assert clashes[1].startswith("`frame_b.step` and `jig.step` share 9 mm³")
 
 
 def _glass(tmp_path: Path) -> list[standing.Glass]:

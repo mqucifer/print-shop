@@ -480,33 +480,38 @@ def plates(
 ) -> list[dict[str, Any]]:
     """What prints together, read for the same space: each group with the files in no group,
     as before, but a flush pane where it sits is left out, as it prints as its laid file; and a
-    group holding a flush frame prints as its plates (mqucifer/print-shop#421): each frame alone,
-    with its `with` and any flat panes, and each flush frame's laid files on a plate of their
-    own, read together. A laid file lies at its pane's place, in the frame, by design, and
-    frames built each in their own flat coordinates lie on one another, so one frame's laid
-    files are never read against another's: they print per frame or per colour. Anything else
-    in the group is read together on a plate of its own. Each is {"group", "plate", "files"},
-    "plate" None for a group read whole."""
+    group holding a flush frame or a laid file prints as its plates (mqucifer/print-shop#421):
+    each frame with its `with`, any flat panes, and every other printed file of the group, read
+    against each other as before; and each flush frame's laid files on a plate of their own, read
+    together. A laid file lies at its pane's place, in the frame, by design, and frames built each
+    in their own flat coordinates, as quarters of a panel, lie on one another as drawn, so one
+    frame is never read against another, nor one frame's laid files against another's: they
+    print per frame or per colour. Each is {"group", "plate", "files"}, "plate" None for a group
+    read whole."""
     seated = {p for one in glass if one.flush for p in one.panes}
+    laid_of = [(one.frame, [laid for _, laid in one.laid]) for one in glass if one.flush]
+    laid = {f for _, files in laid_of for f in files}
     shared = shared_files(groups, part)
     found: list[dict[str, Any]] = []
     for group in groups:
+        name = group["name"]
         together = [f for f in dict.fromkeys([*group["files"], *shared]) if f not in seated]
         frames = [one for one in glass if one.frame in together]
-        if not any(one.flush for one in frames):
-            found.append({"group": group["name"], "plate": None, "files": together})
+        if not any(one.flush for one in frames) and not laid & set(together):
+            found.append({"group": name, "plate": None, "files": together})
             continue
-        owned = [
-            (f"the frame `{one.frame}`", [one.frame, *one.others, *one.panes]) for one in frames
-        ]
-        owned += [(f"`{one.frame}`'s laid panes", [laid for _, laid in one.laid]) for one in glass]
-        owned.append(("the other files", together))
-        claimed: set[str] = set()
-        for label, own in owned:
-            files = [f for f in together if f in own and f not in claimed]
-            claimed.update(files)
-            if files:
-                found.append({"group": group["name"], "plate": label, "files": files})
+        owned = {f for one in frames for f in [one.frame, *one.others, *one.panes]}
+        others = [f for f in together if f not in owned and f not in laid]
+        for one in frames:
+            own = [one.frame, *one.others, *one.panes]
+            files = [f for f in together if f in own or f in others]
+            found.append({"group": name, "plate": f"the frame `{one.frame}`", "files": files})
+        if others and not frames:
+            found.append({"group": name, "plate": "the other files", "files": others})
+        for frame, files in laid_of:
+            on = [f for f in together if f in files]
+            if on:
+                found.append({"group": name, "plate": f"`{frame}`'s laid panes", "files": on})
     return found
 
 
@@ -527,6 +532,8 @@ def _clashes(plated: list[dict[str, Any]], overlap: dict[str, Any]) -> list[str]
     unread = overlap.get("unread") or {}
     found = [f"`{name}` couldn't be read: {why}" for name, why in unread.items()]
     unreached = {tuple(sorted(p)) for p in overlap.get("unreached") or []}
+    # A file on every frame's plate of a group is said with its pair once in that group.
+    said_of: set[tuple[str, str, str]] = set()
     for plate in plated:
         together = set(plate["files"])
         on = f" on one plate, {plate['plate']}" if plate["plate"] else ""
@@ -534,14 +541,21 @@ def _clashes(plated: list[dict[str, Any]], overlap: dict[str, Any]) -> list[str]
             a, b = pair["files"]
             occt = pair.get("occt_mm3")
             agreed = occt is None or occt > overlap_module.SLIVER_MM3
-            if a in together and b in together and agreed:
+            key = (plate["group"], *sorted((a, b)))
+            if a in together and b in together and agreed and key not in said_of:
+                said_of.add(key)
                 shown = f"{pair['mesh_mm3']:g} mm³" + (f", {occt:g} by OCCT" if occt else "")
                 found.append(
                     f"`{a}` and `{b}` share {shown}, and the group `{plate['group']}` prints them "
                     f"together{on}: files printed together can't take the same space. Name "
                     "`groups`, each with its own files, for the ways it prints"
                 )
-        missed = [p for p in unreached if p[0] in together and p[1] in together]
+        missed = [
+            p
+            for p in unreached
+            if p[0] in together and p[1] in together and (plate["group"], *p) not in said_of
+        ]
+        said_of.update((plate["group"], *p) for p in missed)
         if missed:
             limit = overlap.get("limit_s")
             said = ", ".join(f"`{a}` and `{b}`" for a, b in sorted(missed))

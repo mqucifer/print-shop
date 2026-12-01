@@ -9,8 +9,8 @@ too, for the size a delivered folder states.
 
 Each argument is a file. `--plates=<JSON>`, a list of lists of files, reads only the pairs that
 print together on one of them (mqucifer/print-shop#421): a flush stained-glass run's tens of files
-read as one group ran past 600 s on every pair, where a frame and its laid panes never share a plate.
-Without it every pair is read. It stops itself before its limit (`BENCH_TIMEOUT`, by `pace`'s
+read as one group ran past 600 s on every pair, where a frame and its laid panes never share a
+plate. Without it every pair is read. It stops itself before its limit (`BENCH_TIMEOUT`, by `pace`'s
 margin) and says which files and pairs it didn't reach, rather than being stopped saying nothing.
 
 It prints one line, `MARK` then JSON.
