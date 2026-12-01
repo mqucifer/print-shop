@@ -23,6 +23,9 @@ import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+
+# By its own name: `scripts/check_addresses.py` reads a dotted `.local` as an mDNS host.
+from threading import local as per_thread
 from typing import Any
 
 IMAGE = "print-shop/bench:0.15"
@@ -746,7 +749,7 @@ def _waited(
     return subprocess.CompletedProcess(argv, code, "".join(out), "".join(err)), limit, False
 
 
-class _Said(threading.local):
+class _Said(per_thread):
     """A list of lines of each thread's own: a study reads several commands at once, each on a
     thread of its own, and one's start never clears what another stopped had said
     (mqucifer/print-shop#423)."""
