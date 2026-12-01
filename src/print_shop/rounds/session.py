@@ -230,6 +230,15 @@ class Limits:
     # drafted ask is meant to go in the next call or two.
     ask_unsent_calls: int = 30
     ask_unsent_compactions: int = 3
+    # The same `done` refusal this many times running ends the run `done_stuck`
+    # (mqucifer/print-shop#417). On a design run `done` was refused the same way several times
+    # running, each refusal's next steps lost to the compaction after it.
+    done_stuck: int = 3
+    # This many compactions in a row with no progress between them end the run `thrashing`: the
+    # context, not the steps, is what runs out. A rate alone would end good runs: on the
+    # operator's count, many past runs, approved ones among them, compacted often while they
+    # built.
+    thrash_compactions: int = 3
     # New conversations from the record, each after one that wouldn't fit.
     restarts: int = 50
     # A failed call is tried this many times more before the run ends on it.
@@ -318,6 +327,9 @@ class Session:
     requests: int = 0
     views: int = 0
     compactions: int = 0
+    # The call each compaction came before, in order, for the rate that ends a run `thrashing`
+    # (mqucifer/print-shop#417).
+    compacted_before: list[int] = field(default_factory=list)
     model_s: float = 0.0
     reasoning_chars: int = 0
     last_prompt: int = 0
@@ -346,7 +358,8 @@ class Session:
     # Where this conversation's compaction notes are, so only the latest stays whole.
     notes_at: list[int] = field(default_factory=list)
     # Asked before each call whether the run's own limits end it here: the run's, for an ask
-    # drafted and never sent (mqucifer/print-shop#410). None goes on.
+    # drafted and never sent (mqucifer/print-shop#410), and for compactions with no progress
+    # (mqucifer/print-shop#417). None goes on.
     due: Callable[[], Ending | None] | None = None
     # Given each tool reply before it's kept, for what it leads with when the model is stuck: the
     # run's (mqucifer/print-shop#79). It never refuses or cuts anything.
@@ -420,6 +433,8 @@ class Session:
                     self._hit(event.get("name"), str(event.get("why") or ""), event.get("reply"))
             elif kind == "compacted":
                 self.compactions += 1
+                if isinstance(event.get("before_call"), int):
+                    self.compacted_before.append(event["before_call"])
             elif kind == "compaction_note":
                 self.notes_at.append(int(event["index"]))
             elif kind == "picture":
@@ -1040,6 +1055,7 @@ class Session:
                 **({"withheld_reasoning": withheld, "compacted_to": compacted} if withheld else {}),
                 **({"over_window": over["n"]} if over is not None else {}),
             )
+            self.compacted_before.append(self.requests + 1)
             restated = self.after_compaction() if self.after_compaction is not None else ""
             if withheld:
                 restated = "\n\n".join(

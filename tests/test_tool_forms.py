@@ -21,7 +21,7 @@ import pytest
 
 from print_shop.bench import cli
 from print_shop.rounds import breakdown, facts, needs, tools, toolsets
-from print_shop.rounds.run import CLOSE_VIEWS, Run
+from print_shop.rounds.run import CLOSE_VIEWS, DONE_KEPT, Run
 from tests.rounds_fakes import Scripted, flat, tool
 from tests.test_friction import Drawing
 from tests.test_intake import (
@@ -300,7 +300,7 @@ def test_a_given_reference_in_part_is_refused_with_the_files_made(tmp_path: Path
         "`part` names `references/bulb.step`, given to you, which isn't printed: a need's check "
         "may still read it. `part` is a flat list of the files you made to print, without the "
         'given references: `["ring.step", "shade.step"]`. Files seen together may be one entry, '
-        '{"name": "wide", "files": ["base.step", "lid.step"]}.'
+        '{"name": "wide", "files": ["base.step", "lid.step"]}.\n\n' + DONE_KEPT
     )
 
 

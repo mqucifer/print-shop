@@ -15,7 +15,7 @@ from print_shop.bench import overlap as overlap_module
 from print_shop.refine import approved
 from print_shop.rounds import needs, request
 from print_shop.rounds.box import Ran
-from print_shop.rounds.run import Run
+from print_shop.rounds.run import DONE_KEPT, Run
 from tests.refine_fakes import FakeOrca
 from tests.refine_fixtures import make_enclosure_run
 from tests.rounds_fakes import Scripted, tool
@@ -213,6 +213,7 @@ def test_a_print_side_line_is_a_bed_need_and_done_holds_on_bed_to_it(tmp_path: P
         "- `base-down`: `on_bed` names no side for `tray.step`, and the need says it prints with "
         'its -z side on the bed: give `on_bed` {"tray.step": "-z"}.\n'
         "Send `done` again with `on_bed` giving each file its side, as your script stores it."
+        "\n\n" + DONE_KEPT
     )
     assert "`on_bed` gives `tray.step` its +z side, and the need says -z." in other["reply"]
     assert run.box.ran == 1, "nothing ran until `on_bed` held"

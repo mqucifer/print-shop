@@ -100,6 +100,23 @@ WAITING = ("questions", "ask", MET)
 #: A drafted ask past its limit unsent, in calls or compactions (`Limits.ask_unsent_calls`,
 #: mqucifer/print-shop#410).
 ASK_UNSENT = "ask_unsent"
+#: The same `done` refusal `Limits.done_stuck` times running, and `Limits.thrash_compactions`
+#: compactions in a row with no progress between them (mqucifer/print-shop#417).
+DONE_STUCK = "done_stuck"
+THRASHING = "thrashing"
+#: Said under each of `done`'s own refusals, and in the note that keeps the last one: its
+#: arguments are kept, so the next `done` needn't rebuild them (mqucifer/print-shop#417).
+DONE_KEPT = (
+    'Your arguments to this `done` are kept: `done` with `"again": true` alone sends them again, '
+    "and any argument given beside it takes the place of its kept one. There's no need to read "
+    "or rebuild them."
+)
+#: How much of a refusal the note that keeps it quotes, its start and its end, where its next
+#: steps are.
+DONE_REFUSED_HEAD = 600
+DONE_REFUSED_TAIL = 900
+#: A call, ask or round's number in a refusal, which moves while the refusal is the same.
+NUMBERED = re.compile(r"\b(calls?|asks?|rounds?) \d+")
 #: Who a note is from, unless a person says.
 NOTE_FROM = "the people running this"
 #: Each check's latest tries a conversation started again from the record is given: the rest
@@ -303,6 +320,23 @@ class State:
     # `ask` before it goes doesn't move it; a stop that goes out, or a resume, clears it
     # (mqucifer/print-shop#410).
     unsent: dict[str, int] | None = None
+    # The latest well-formed `done`'s arguments, for `"again": true` (mqucifer/print-shop#417):
+    # on a design run the model re-read a long arguments file after every compaction to rebuild
+    # them.
+    done_args: dict[str, Any] | None = None
+    # `done`'s last refusal while it stands: its kind, its reply, its call, and how many times
+    # running it came the same (`times`), each call it came at. A `done` that runs clears it, and a
+    # resume starts `times` again. It leads every compaction's note and a conversation started
+    # again from the record (mqucifer/print-shop#417).
+    done_refused: dict[str, Any] | None = None
+    # The last call that made progress, and what it's read from, for `thrashing`
+    # (mqucifer/print-shop#417): a part file written, a need settled or changed, a stop sent or
+    # answered, or `done` with new arguments. A resume counts. `progress_key` is the needs and
+    # the stops' counts as they stood, and `progress_files` each part file as `descriptions.seen`
+    # keeps it.
+    progress_at: int = 0
+    progress_key: str = ""
+    progress_files: dict[str, list[Any]] = field(default_factory=dict)
 
 
 def repository_version() -> tuple[str, bool]:
@@ -532,8 +566,9 @@ class Run:
         # Under the ask-only lock, the stage's own way to a stop stays open
         # (mqucifer/print-shop#192).
         self.session.stage_open = self.stage_open
-        # A drafted ask that isn't sent ends the run, past its limit (mqucifer/print-shop#410).
-        self.session.due = self.ask_due
+        # A drafted ask that isn't sent ends the run, past its limit (mqucifer/print-shop#410), and
+        # so do compactions with no progress between them (mqucifer/print-shop#417).
+        self.session.due = self.due
 
     # Starting and going on
 
@@ -629,6 +664,7 @@ class Run:
         if glass_lips:
             run.session._record("glass_lips", by="start", at_call=0, **glass_lips)
         run._give_lessons()
+        run._progress_seed()
         run.save()
         run._listen()
         run.session.begin(
@@ -741,6 +777,8 @@ class Run:
             run.session.limits = run.limits
         run.tools.use(run.toolset)
         run.session.restore()
+        if not run.state.progress_files:
+            run._progress_seed()
         run._read_window()
         # What the ledger hasn't got yet: an older run's, or what a killed process didn't reach.
         run._listen()
@@ -766,8 +804,13 @@ class Run:
                 f"this run is waiting for approval: {self.folder / 'approvals' / str(stop['n'])}. "
                 "It takes `--approve` or `--send-back`, with `--by`"
             )
-        # A drafted ask's count starts again from here: whoever resumed has seen it.
+        # A drafted ask's count starts again from here: whoever resumed has seen it. So do the
+        # same `done` refusal's and the compactions' (mqucifer/print-shop#417); the refusal itself
+        # stands, and is said after the next compaction, until a `done` runs.
         self.state.unsent = None
+        if self.state.done_refused:
+            self.state.done_refused = {**self.state.done_refused, "times": 0, "at_calls": []}
+        self.state.progress_at = self.session.requests
         picked: dict[str, str] | None = None
         fault_told = ""
         # What a person said here, by kind and who, for the facts to be read against.
@@ -1632,9 +1675,9 @@ class Run:
         self.session._record("restart", why=why, before_call=before)
         state = f"This is round {self.state.round}." if self.state.round else "This is intake."
         state = f"{state} {self._stops_said()}".strip()
-        drafted = self.drafted_said()
-        if drafted:
-            state = f"{state}\n\n{drafted}"
+        for pending in (self.drafted_said(), self.done_refused_said()):
+            if pending:
+                state = f"{state}\n\n{pending}"
         needs_json = json.dumps([n.plain() for n in self._needs()], indent=1)
         # A run from before this kept no sender, and those notes come first.
         older = [NOTE_FROM] * (len(self.state.notes) - len(self.state.notes_from))
@@ -2194,7 +2237,9 @@ class Run:
         try failed, on files unchanged since. The call is never cut: only what comes next
         changes. At intake, once a held part's slide reads `HELD`, each `bench` and `run` reply
         leads with what comes next, until `needs` is settled (mqucifer/print-shop#92). Session
-        calls it through `lead`."""
+        calls it through `lead`. It also marks the call's progress, for `thrashing`
+        (mqucifer/print-shop#417)."""
+        self.progress(name)
         lines: list[str] = []
         said: dict[str, Any] = {}
         more: dict[str, Any] = {}
@@ -2303,6 +2348,162 @@ class Run:
             return {"call": n, "why": "rerun", "reasoning_tokens": tokens, **again}
         return None
 
+    def due(self) -> Ending | None:
+        """What ends the run before its next call: a drafted ask past its limit unsent
+        (mqucifer/print-shop#410), or compactions in a row with no progress
+        (mqucifer/print-shop#417). Session asks it before each call."""
+        return self.ask_due() or self.thrash_due()
+
+    def thrash_due(self) -> Ending | None:
+        """`thrashing`, where `thrash_compactions` compactions came in a row with no progress
+        since the first of them (`progress`): a person sees it at once. On a design run after a
+        resume, many compactions inside an hour each lost what the model had just read again,
+        and it never reached `done` (mqucifer/print-shop#417). A rate alone would end good runs,
+        which compact often while they build."""
+        if (self.state.ending or {}).get("name") in DECIDED:
+            return None
+        many = self.limits.thrash_compactions
+        since = [n for n in self.session.compacted_before if n > self.state.progress_at]
+        if many < 1 or len(since) < many:
+            return None
+        why = (
+            f"{len(since)} compactions in a row, before calls "
+            f"{', '.join(str(n) for n in since)}, came with no progress since call "
+            f"{self.state.progress_at}: no part file written, no need settled or changed, no "
+            "stop sent or answered and no `done` with new arguments. Each compaction loses what "
+            "was read since the last, so the run goes round re-reading instead of working"
+        )
+        return Ending(
+            THRASHING,
+            {
+                "why": why,
+                "before_calls": since,
+                "progress_at": self.state.progress_at,
+                "compactions": self.session.compactions,
+                "limit_compactions": many,
+                "done_refused": self._done_refused_plain(),
+            },
+        )
+
+    def _progress_seed(self) -> None:
+        """The part files as they stand, so only a later change is progress: at the start, and
+        at a load of a run from before this, which has none kept."""
+        self.state.progress_files = descriptions.seen(
+            {}, descriptions.geometry(self.work), self.session.requests
+        )
+
+    def progress(self, name: Any) -> None:
+        """Whether the call just made made progress, for `thrashing`: a part file written (by
+        what it holds, read after each `write`, `edit`, `run` and `bench`), a need settled or
+        changed, or a stop sent. Re-reading files, listing and restating aren't progress. `done`
+        with new arguments is marked in `done`, and a resume in `resume`. Lead calls it after
+        every tool."""
+        n = self.session.requests
+        moved = False
+        key = json.dumps(
+            [self.state.needs, self.state.asks, self.state.questions, self.state.approvals],
+            sort_keys=True,
+        )
+        if key != self.state.progress_key:
+            self.state.progress_key = key
+            moved = True
+        if name in ("write", "edit", "run", "bench"):
+            before = self.state.progress_files
+            now = descriptions.geometry(self.work, before)
+            seen = descriptions.seen(before, now, n)
+            if seen != before:
+                self.state.progress_files = seen
+                moved = moved or any(one[1] == n for one in seen.values())
+        if moved and self.state.progress_at != n:
+            self.state.progress_at = n
+            self.save()
+
+    # `done`'s last refusal, kept across compaction (mqucifer/print-shop#417)
+
+    def done(self, args: dict[str, Any]) -> Judged:
+        """`done`, with its arguments kept for `"again": true`, and its refusal kept: said after
+        every compaction and in a conversation from the record, and the same one
+        `Limits.done_stuck` times running ends the run `done_stuck`. Nothing `done` checks
+        changes. New arguments are progress, for `thrashing`; the same again aren't."""
+        if args != self.state.done_args:
+            self.state.progress_at = self.session.requests
+        self.state.done_args = dict(args)
+        judged = self._done(args)
+        if judged.outcome != "failed":
+            self.state.done_refused = None
+            self.save()
+            return judged
+        same = _refusal_key(judged.why, judged.reply)
+        before = self.state.done_refused
+        times = int(before["times"]) + 1 if before and before.get("key") == same else 1
+        earlier = list((before or {}).get("at_calls") or []) if times > 1 else []
+        self.state.done_refused = {
+            "why": judged.why,
+            "reply": judged.reply,
+            "key": same,
+            "at_call": self.session.requests,
+            "times": times,
+            "at_calls": [*earlier, self.session.requests][-times:],
+        }
+        self.save()
+        reply = f"{judged.reply}\n\n{DONE_KEPT}"
+        limit = self.limits.done_stuck
+        if limit < 1 or times < limit:
+            return replace(judged, reply=reply)
+        said = self._done_refused_plain()
+        said["why"] = (
+            f"`done` was refused `{judged.why}` {times} times running, the same each time, at "
+            f"calls {', '.join(str(n) for n in self.state.done_refused['at_calls'])}, and its "
+            "next steps weren't taken"
+        )
+        said["limit"] = limit
+        return replace(judged, reply=reply, ending=Ending(DONE_STUCK, said))
+
+    def done_kept(self) -> dict[str, Any] | None:
+        """The latest well-formed `done`'s arguments, for `"again": true`."""
+        return self.state.done_args
+
+    def _done_refused_plain(self) -> dict[str, Any]:
+        """The last refusal, as an ending keeps it: its kind, calls and words, quoted as the note
+        quotes them."""
+        kept = self.state.done_refused
+        if not kept:
+            return {}
+        return {
+            "refusal": kept["why"],
+            "at_calls": list(kept.get("at_calls") or [kept["at_call"]]),
+            "reply": _quoted(str(kept["reply"])),
+        }
+
+    def done_refused_said(self) -> str:
+        """`done`'s last refusal, while it stands, said plainly: its kind, its call and its reply,
+        which names what it found and the next steps, and that the arguments are kept. It leads
+        every compaction's note and a conversation started again from the record
+        (mqucifer/print-shop#417). On a design run each compaction lost the refusal's steps, and
+        the model rebuilt its arguments and called `done` again without taking them."""
+        kept = self.state.done_refused
+        if not kept:
+            return ""
+        times = int(kept.get("times") or 0)
+        running = (
+            f", the same {times} times running (at calls "
+            f"{', '.join(str(n) for n in kept.get('at_calls') or [])})"
+            if times > 1
+            else ""
+        )
+        limit = self.limits.done_stuck
+        ends = (
+            f" The same refusal {limit} times running ends the run `{DONE_STUCK}`."
+            if limit >= 1
+            else ""
+        )
+        return (
+            f"DONE REFUSED ({kept['why']}) at call {kept['at_call']}{running}. Nothing was "
+            "handed over. Its reply, which says what it found and what to do before `done` "
+            f"again:\n\n{_quoted(str(kept['reply']))}\n\n"
+            "Next: take those steps first, then `done` again. " + DONE_KEPT + ends
+        )
+
     def ask_due(self) -> Ending | None:
         """`ask_unsent`, where an ask has stood drafted and unsent since its first draft for
         `ask_unsent_calls` calls or `ask_unsent_compactions` compactions: a person sees it at
@@ -2392,6 +2593,8 @@ class Run:
         parts = [
             # Led by an ask drawn and not sent, until it goes (mqucifer/print-shop#410).
             self.drafted_said(),
+            # And by `done`'s last refusal, until a `done` runs (mqucifer/print-shop#417).
+            self.done_refused_said(),
             # Led by the needs a note reopened, until `needs` is taken (mqucifer/print-shop#79).
             stuck.REOPENED if self.state.reopened else "",
             # Led by the facts listed beside a person's word, until they're marked
@@ -3566,7 +3769,7 @@ class Run:
             failing,
         )
 
-    def done(self, args: dict[str, Any]) -> Judged:
+    def _done(self, args: dict[str, Any]) -> Judged:
         if not self.state.needs:
             reply = "There are no needs yet, so there's nothing to check it against: `needs` first."
             return Judged("done", "failed", reply, "no_needs")
@@ -6252,6 +6455,24 @@ def _on_bed(given: Any, part: list[str]) -> dict[str, str] | str:
     return found
 
 
+def _refusal_key(why: str, reply: str) -> str:
+    """What makes two of `done`'s refusals the same: its kind and its words, with each call, ask
+    and round's number left out, as those move while what it names stays."""
+    return f"{why}\n{NUMBERED.sub(lambda m: m.group(1) + ' #', reply)}"
+
+
+def _quoted(reply: str) -> str:
+    """A refusal as the note quotes it: whole, or its start and its end, where its next steps
+    are, with what's left out said."""
+    if len(reply) <= DONE_REFUSED_HEAD + DONE_REFUSED_TAIL:
+        return reply
+    left = len(reply) - DONE_REFUSED_HEAD - DONE_REFUSED_TAIL
+    return (
+        f"{reply[:DONE_REFUSED_HEAD]}\n[… {left} characters left out …]\n"
+        f"{reply[-DONE_REFUSED_TAIL:]}"
+    )
+
+
 def what_next(run: Run, ending: Ending) -> str:
     """What a person does now, in a line."""
     name = run.state.name
@@ -6297,6 +6518,26 @@ def what_next(run: Run, ending: Ending) -> str:
             f'"{ending.said["question"]}". The draft is in {run.folder / "state.json"}, and '
             f"nothing went out. Then: scripts/rounds.py resume {name} --note FILE, saying what "
             "to do with it; the count starts again from the resume"
+        )
+    if ending.name == DONE_STUCK:
+        return (
+            f"ended: {DONE_STUCK}: {ending.said['why']}. The refusal, as the model was told it:\n\n"
+            f"{ending.said['reply']}\n\nNothing was handed over. Then: scripts/rounds.py resume "
+            f"{name} --note FILE, saying what to do about it; the count starts again from the "
+            "resume"
+        )
+    if ending.name == THRASHING:
+        refused = ending.said.get("done_refused") or {}
+        last = (
+            f" `done`'s last refusal, `{refused['refusal']}` at call {refused['at_calls'][-1]}, "
+            "stands."
+            if refused
+            else ""
+        )
+        return (
+            f"ended: {THRASHING}: {ending.said['why']}.{last} The ledger and records are in "
+            f"{run.folder}. Then: scripts/rounds.py resume {name} --note FILE, saying what to "
+            "do next; compactions before the resume don't count again"
         )
     said = json.dumps(ending.said)
     return f"ended: {ending.name} {said}. The ledger and records are in {run.folder}"

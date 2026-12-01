@@ -101,6 +101,9 @@ class Desk:
     def done(self, args: dict[str, Any]) -> Judged:
         return Judged("done", "ok", "not met yet")
 
+    def done_kept(self) -> dict[str, Any] | None:
+        return None
+
     def set_aside(self, args: dict[str, Any]) -> Judged:
         return Judged("set_aside", "ok", "set aside")
 

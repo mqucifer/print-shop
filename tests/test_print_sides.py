@@ -25,7 +25,7 @@ import trimesh
 from print_shop.bench.refine import MARK, ON_BED
 from print_shop.rounds import downward, needs, print_sides
 from print_shop.rounds.box import Ran
-from print_shop.rounds.run import Run
+from print_shop.rounds.run import DONE_KEPT, Run
 from tests.rounds_fakes import Scripted, tool
 from tests.test_holding import Answers, replies
 
@@ -344,7 +344,7 @@ def test_done_refuses_a_printed_file_with_no_side_and_says_what_the_assembly_giv
         "`slice FILE --at AXIS=AT` a layer (0.2 mm) in from the face that goes down, as `info` "
         "gives its box, shows what's on the bed and what isn't. Then send `done` again with "
         '`on_bed` giving each file its side as your script stores it, `-z` too: {"lid.step": '
-        '"+z"}.'
+        '"+z"}.\n\n' + DONE_KEPT
     )
     assert sent["outcome"] == "ok", sent["reply"]
 
