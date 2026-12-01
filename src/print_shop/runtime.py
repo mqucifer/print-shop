@@ -25,6 +25,7 @@ from print_shop.orchestrator.daemon import Daemon
 from print_shop.orchestrator.live import Step
 from print_shop.orchestrator.outcome import end_name
 from print_shop.orchestrator.print_queue import AT_ONCE, Preparing, PrintQueue
+from print_shop.orchestrator.sending import Adding, Sending, send
 from print_shop.outcome_words import outcome_words
 from print_shop.printer.camera import camera_for_prints
 from print_shop.printer.centauri import (
@@ -119,6 +120,28 @@ def sliced_reader(
         return SlicedJob.of(file, material=material, compared=compared, compared_note=note)
 
     return read
+
+
+def send_files(
+    adding: list[Adding], *, by: str, note: str, settings: Path, workdir: Path,
+    store_root: Path = STORE_DIR,
+) -> Sending:
+    """Files sent to the queue as `scripts/send.py` sends them (mqucifer/print-shop#226): to the
+    jobs folder `workdir`, with the ledger and the plate the settings name, each part's profiles
+    for its spool, and each file sliced by hand read for its spool. Nothing is prepared,
+    approved, armed or started."""
+    ledger = ledger_path(settings)
+    bed = bed_type(load_env(settings))
+
+    def profiles(material: Material | None, into: Path) -> SlicerProfiles:
+        if material is None:
+            raise ValueError("the stock isn't set up (`scripts/stock.py`), so the spool it's for "
+                             "isn't known: set it up, then send it")
+        return job_profiles(material, into, bed=bed, store_root=store_root)
+
+    return send(adding, by=by, note=note, workdir=workdir,
+                ledger_path=ledger if ledger.is_file() else None, profiles_for=profiles,
+                sliced_for=sliced_reader(settings, store_root))
 
 
 def bed_type(env: dict[str, str]) -> BedType:

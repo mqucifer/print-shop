@@ -281,7 +281,8 @@ class Sliced:
                 "base_grams": self.base_grams, "band_mm": self.band_mm,
                 "walls_mm": self.walls_mm, "print": self.printed, "regions": self.regions,
                 "bands": self.band_said(), "unbuilt": self.unbuilt, "unread": self.unread,
-                "project": str(self.project) if self.project else None}
+                "project": str(self.project) if self.project else None,
+                "gcode": str(self.gcode) if self.gcode else None}
 
 
 @dataclass

@@ -51,6 +51,10 @@ its `reprint_of` the run it came from, and its record says what was changed, how
 differed from that run's and what was suggested. Each print keeps the sha256 of the G-code it
 sent (`gcode_sha256`), which a print again is checked by; a row from before has none.
 
+**A settings study's candidate, printed** (mqucifer/print-shop#419), is a hand-sliced print whose
+record and `sliced_prints.study_id` keep the study's id, so its outcome, recorded on the same
+row, can be read against the study's prediction (`settings_studies`). Only the link is kept.
+
 The file lives outside every checkout, at `~/print-shop/ledger.sqlite`, and is
 archived nightly by mqucifer/infra#36.
 """
@@ -471,9 +475,15 @@ CREATE TABLE IF NOT EXISTS sliced_prints (
     sliced        TEXT NOT NULL,           -- 'by hand': nothing here was chosen by the loop
     gcode_sha256  TEXT NOT NULL,           -- of the bytes sent
     reprint_of    TEXT,                    -- the job this one prints again
-    record        TEXT NOT NULL            -- JSON SlicedRecord: settings, differences, overrides
+    record        TEXT NOT NULL,           -- JSON SlicedRecord: settings, differences, overrides
+    study_id      TEXT                     -- the settings study it came from, if it did
 );
 """
+
+#: Columns added to `sliced_prints` if missing, as `ADDED` adds to `prints`. A row from before
+#: has NULL. `study_id`: the settings study whose candidate it prints (mqucifer/print-shop#419),
+#: kept beside the print so its outcome can be read against the study's prediction.
+SLICED_ADDED = (("study_id", "TEXT"),)
 
 #: Each object of a job of several parts (mqucifer/print-shop#109), in a table of its own, created
 #: if missing, without moving the schema version: a job's only part has no row here. `plate_job`
@@ -588,6 +598,10 @@ class Ledger:
         self._conn.executescript(FRAMES_MISSED_SCHEMA)
         self._conn.executescript(UNPRINTED_SCHEMA)
         self._conn.executescript(SLICED_SCHEMA)
+        held = {r["name"] for r in self._conn.execute("PRAGMA table_info(sliced_prints)")}
+        for column, kind in SLICED_ADDED:
+            if column not in held:
+                self._conn.execute(f"ALTER TABLE sliced_prints ADD COLUMN {column} {kind}")
         self._conn.executescript(PLATES_SCHEMA)
         self._conn.executescript(ARMED_SCHEMA)
         # A part's settings studies and their lessons (mqucifer/print-shop#339): no print.
@@ -798,10 +812,11 @@ class Ledger:
             )
         if record.sliced is not None:
             db.execute(
-                "INSERT INTO sliced_prints (job_id, sliced, gcode_sha256, reprint_of, record)"
-                " VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO sliced_prints (job_id, sliced, gcode_sha256, reprint_of, record,"
+                " study_id) VALUES (?, ?, ?, ?, ?, ?)",
                 (record.job_id, record.sliced.sliced, record.sliced.gcode_sha256,
-                 record.sliced.reprint_of, record.sliced.model_dump_json()),
+                 record.sliced.reprint_of, record.sliced.model_dump_json(),
+                 record.sliced.study),
             )
         if record.plate is not None:
             db.execute(

@@ -64,6 +64,21 @@ Each comment is a line of its own: the settings' reader takes all of a line afte
 
 **Each `load` is a bench job** (`bench.job`): its command, the files it reads in a folder of their own, and its limits, a unit any host with the same image could run, returning its reply and the files it saved into that folder. Here they run on this host (`run_here`); a runner for another host is ROADMAP M12's job runner (mqucifer/project-print), and nothing here assumes one host. The rounds harness's own bench calls are as they were.
 
+## Put out for review, and sent to the queue
+
+mqucifer/print-shop#419. The Sponsor, 2026-11-30: "The first output can be orca projects for me to review". So a study goes to the Sponsor to review before anything is queued (`study.review`):
+
+- **Put out as it ends.** The recommended candidate's Orca project (`regions.3mf`, or `part.3mf`), its G-code, as `PART-NAME.gcode`, and `study.md` are copied to `~/print-shop/review/PART/STUDY/` (`--review DIR` elsewhere), STUDY the ledger's id for it. `study.md`'s links to every other candidate's project are taken to the study's own folder, so each still opens from there. A `README.md` says in plain words the part, the recommended settings and why, the predicted reading under each load case against its limit, what was tried, and what the study couldn't say: an ending other than a recommendation, a case with no answer, a core below its tests' densities, the infill model unchecked against this printer, joints read solid, what it didn't try, and where the reads disagreed. `review.json` keeps what was put out and each file's sha256. A study with no recommendation puts out its README and `study.md`, and nothing to print. The folder holds the Sponsor's part files, so it stays under `~/print-shop`, never in a repository.
+- **The person is told once,** in one line naming the folder: on the study's own output, which for a queued study is its worker's log, `ROOT/studies.log`; and appended to `--notices FILE`, which the worker gives as `ROOT/notices`. The operator watches those and relays the line. There's no Home Assistant notice or push from here: a notification channel is the Sponsor's choice (project-print's ADR 0007), and a study is for information. A study put out again isn't told again, and one whose files can't be put out says so in that line instead.
+- **A reviewed candidate goes to the queue by command:**
+
+  ```
+  uv run python scripts/settings_study.py send STUDY [--candidate NAME] [--spool S] [--by WHO] [--note N]
+  ```
+
+  STUDY is its id or its review folder. It queues that candidate's G-code with its Orca project through `send.py`'s own hand-sliced path (`runtime.send_files`): never sliced again, so what was analysed is what prints. The recommended one is the review folder's copy, refused where it changed since it was put out; another is the study's own `candidates/NAME/`, and its note says what the study found of it, as `doesn't pass: standing FAIL`. The job carries the study's id, and its note says it came from the study, which candidate, and whether it's the one recommended. It only queues: the look at what it prints, the Start and the print are the person's at the queue, and `PRINT_AGENT_ALLOW_HARDWARE` is ignored, as `send.py` ignores it.
+- **The print links back to its study.** The print's row keeps the study's id with its hand-sliced record (`sliced_prints.study_id`, and the record's `study`), so its outcome, recorded on the same row, can be read against the study's prediction later. Only the link is kept: the comparison is later work.
+
 ## Queued by itself, from an approved design run
 
 mqucifer/print-shop#359. The Sponsor, 2026-11-27: the study "is what print shop should be doing, learning from it", and of which: "Everything with a load case to start with the option to include flagged designs." So (`study.orders`):

@@ -19,6 +19,8 @@ mqucifer/print-shop#339. On the Mac, with Orca installed and the bench's second 
     uv run python scripts/settings_study.py edit ID --by "reviewer: WHO" [--text T] \\
         [--keys K,K] --why W
     uv run python scripts/settings_study.py reject ID --by "reviewer: WHO" --why W
+    uv run python scripts/settings_study.py send STUDY [--candidate NAME] [--spool S] \\
+        [--by WHO] [--note N]
 
 `PART.stl` is the part in its own file's axes, the same solid as its STEP file in the assembly
 file, which `load` reads (`docs/bench.md`, "The assembly file"); `--part` names it there. The
@@ -43,6 +45,15 @@ armed or sent to the queue. It writes, in `--out` (a new folder under the system
 one by default): `study.md`, the table and recommendation for the gate; `study.json`; and a
 folder for each candidate with its Orca project, G-code and `load` replies. The ledger (the
 Mac's, unless `--ledger`) keeps the study and its lessons as candidates for a reviewer.
+
+As it ends, its recommended candidate's Orca project and G-code, and `study.md`, are put out for
+review in `~/print-shop/review/PART/STUDY/` (`--review`), with a short README, and the person is
+told once, in one line naming the folder: on this command's output, and in `--notices FILE` too,
+as a queued study's worker gives its root's `notices` (mqucifer/print-shop#419, `study.review`).
+`send STUDY` queues a reviewed candidate, the recommended one unless `--candidate` names
+another, as it was analysed: its G-code and its Orca project through `send.py`'s hand-sliced
+path, never sliced again, with the study's id, which the print's row keeps. It only queues: the
+look, the Start and the print are the person's at the queue.
 """
 
 from __future__ import annotations
@@ -52,6 +63,7 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 import shlex
 import signal
 import sqlite3
@@ -64,6 +76,7 @@ from types import FrameType
 
 import trimesh
 
+from print_shop.arming import ALLOW_HARDWARE_ENV
 from print_shop.bench import remote
 from print_shop.bench.assembly import MATERIALS, Assembly
 from print_shop.bench.assembly import read as read_assembly
@@ -76,14 +89,15 @@ from print_shop.env import SETTINGS_PATH, load_env
 from print_shop.expert.client import LLMConfig
 from print_shop.ingest.orientation import AXIS_ALIGNED, scored
 from print_shop.ledger import Ledger, ledger_path
+from print_shop.orchestrator.sending import Adding
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.lessons import Refused
-from print_shop.runtime import bed_type, job_profiles
+from print_shop.runtime import WORK_DIR, bed_type, job_profiles, send_files
 from print_shop.setup.context import read_context
 from print_shop.setup.model import setup_llm
 from print_shop.slicer.regions import Bed, Pose, degrees_said, turned_to_fit
-from print_shop.slicer.store import NoChoice
-from print_shop.study import lessons
+from print_shop.slicer.store import STORE_DIR, NoChoice
+from print_shop.study import lessons, review
 from print_shop.study import orders as study_orders
 from print_shop.study.candidate import Shaper, study_poses, unfit
 from print_shop.study.known import LedgerKnown
@@ -100,9 +114,30 @@ from print_shop.study.reading import (
 from print_shop.study.strategy import MOST_READS, Strategy
 from print_shop.study.table import as_plain, table
 
+#: A root's notices, one line each, beside its worker's log: the operator relays them.
+NOTICES = "notices"
+
 
 def _interrupted(_signal: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
+
+
+def hand_over(out: Path, study_id: str, root: Path = review.REVIEW_DIR,
+              notices: Path | None = None) -> None:
+    """The study in `out` put out for review under `root`, and the person told once, in one line
+    (`study.review`): on this output, and appended to `notices` where it's given. A study that
+    couldn't be put out says so in that line instead: the study stands as it was recorded."""
+    def notify(line: str) -> None:
+        print(line, flush=True)
+        if notices is not None:
+            with notices.open("a", encoding="utf-8") as kept:
+                kept.write(f"{datetime.now(UTC).isoformat(timespec='seconds')} {line}\n")
+
+    try:
+        review.put_out(out, study_id, notify, root)
+    except (ValueError, OSError, KeyError) as exc:
+        notify(f"the settings study {study_id} ended, in {out}, and couldn't be put out for "
+               f"review: {exc}")
 
 
 def _say_left(slots: Slots | Pool) -> None:
@@ -353,11 +388,40 @@ def study(args: argparse.Namespace) -> int:
             cases=[{"name": c.name, "args": list(c.args), "number": c.number,
                     "at_most": c.at_most, "at_least": c.at_least} for c in cases],
             result=result, started_at=started)
+    # Its id beside it, so what's put out and sent from it names the ledger's study.
+    (out / "study.json").write_text(json.dumps({"id": study_id, **as_plain(result, part_name)},
+                                               indent=1))
     print((out / "study.md").read_text())
     print(f"the ledger keeps it as {study_id}, with {len(made)} lessons for a reviewer "
           f"(settings_study.py lessons {study_id})")
     print(f"written in {out}: study.md, study.json, candidates/")
+    hand_over(out, study_id, args.review, args.notices)
     return 0
+
+
+def send_study(args: argparse.Namespace) -> int:
+    """A reviewed candidate of a study queued as it was analysed: its G-code and its Orca
+    project, through `send.py`'s hand-sliced path, with the study's id (`study.review.to_send`).
+    Nothing is sliced, armed or started."""
+    try:
+        folder = review.find(args.study, args.review)
+        files, put, found = review.to_send(folder, args.candidate)
+    except (ValueError, OSError, KeyError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if os.environ.get(ALLOW_HARDWARE_ENV):
+        print(f"{ALLOW_HARDWARE_ENV} is set, and sending ignores it: nothing is armed, "
+              "approved or started by sending.")
+    which = ("the one it recommended" if files.candidate == put["recommended"]
+             else f"not the one it recommended ({put['recommended'] or 'none'})")
+    note = (f"from the settings study {put['study']} of {put['part']}: candidate "
+            f"{files.candidate}, {which}; {found}" + (f". {args.note}" if args.note else ""))
+    done = send_files(
+        [Adding(files.gcode, spool_id=args.spool, project=files.project, study=put["study"])],
+        by=args.by, note=note, settings=args.settings, workdir=WORK_DIR, store_root=STORE_DIR)
+    for line in done.lines():
+        print(line)
+    return 0 if done.queued else 2
 
 
 def _orders(args: argparse.Namespace) -> int:
@@ -456,6 +520,8 @@ def work(root: Path, design: DesignLedger, once: bool = False, ledger: Path | No
             print(f"order {order.id}: studying {order.run} {order.part}", flush=True)
             try:
                 words = study_orders.prepare(order, folder, env)
+                # Told once as it's put out for review: on this log, and in the root's notices.
+                words += ["--notices", str(root / NOTICES)]
                 if ledger is not None:
                     words += ["--ledger", str(ledger)]
                 code = run_study(words)
@@ -526,6 +592,24 @@ def main(argv: list[str] | None = None) -> int:
                     help="a part of the assembly identical to it, which shares its study")
     go.add_argument("--keep-pose", action="store_true",
                     help="the request fixes the side it lies on: no turn is a candidate")
+    go.add_argument("--review", type=Path, default=review.REVIEW_DIR,
+                    help="where it's put out for review as it ends: ~/print-shop/review")
+    go.add_argument("--notices", type=Path,
+                    help="a file the one line telling the person is appended to, besides this "
+                         "output")
+    sending = sub.add_parser("send", help="queue a reviewed candidate of a study, as analysed")
+    sending.add_argument("study", help="the study's id, or its review folder")
+    sending.add_argument("--candidate", metavar="NAME",
+                         help="the candidate: the one it recommended, unless given")
+    sending.add_argument("--spool", type=int, metavar="S",
+                         help="the stock's spool it's for: the loaded one, unless given")
+    sending.add_argument("--by", default="settings_study.py send",
+                         help="who sends it, as the person will see it")
+    sending.add_argument("--note", default="", help="a note for the person, beside it")
+    sending.add_argument("--review", type=Path, default=review.REVIEW_DIR,
+                         help="where studies are put out for review: ~/print-shop/review")
+    sending.add_argument("--settings", type=Path, default=SETTINGS_PATH,
+                         help="the settings file, for the ledger and the plate")
     listing = sub.add_parser("lessons", help="every study lesson, or one study's")
     listing.add_argument("study", nargs="?")
     listing.add_argument("--ledger", type=Path)
@@ -569,6 +653,8 @@ def main(argv: list[str] | None = None) -> int:
         # on each remote host, and the table so far is written (`study.loop.run`).
         signal.signal(signal.SIGTERM, _interrupted)
         return study(args)
+    if args.command == "send":
+        return send_study(args)
     if args.command == "orders-format":
         # What a worker started from this checkout can run (`orders.start_worker`).
         print(study_orders.ORDERS_FORMAT)
