@@ -114,6 +114,7 @@ from print_shop.study.strategy import (
     NOISE,
     PLACE_MM,
     THIN_MARGIN,
+    UNCHECKED,
     Choice,
     GivesFirst,
     Strategy,
@@ -123,6 +124,7 @@ from print_shop.study.strategy import (
     moves,
     stronger_at,
     thin,
+    unchecked_margin,
 )
 
 __all__ = [
@@ -1193,7 +1195,8 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
             margin = min(max(JOINT_MARGIN_MM, math.ceil(10 * depth + 5) / 10), 20.0)
             found.append((f"{on} with a region round {', '.join(named)}, {said}", region(
                 setting, value, {"joints": named, "margin": margin})))
-        if first.at is not None and (cylinder := _round(part, first.at)) is not None:
+        if first.at is not None and (
+                cylinder := _round(part, first.at, base.candidate.turn)) is not None:
             found.append((f"{on} with a cylinder {BOX_MM:g} mm in radius round "
                           f"({', '.join(f'{v:g}' for v in first.at)}), {said}", region(
                               setting, value, {"name": f"study-{len(state.built) + 1}",
@@ -1201,13 +1204,16 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
     return found
 
 
-def _round(part: StudyPart, at: tuple[float, float, float]) -> dict[str, Any] | None:
-    """A cylinder `BOX_MM` in radius round a place, along the part's layers' axis and
-    `BOX_MM` each way along it, within the part's own bounds: that place's region. A cylinder,
-    not a box: the reader of a region's depth (`regions.walls_held`) reads the circles on its
-    section's ridge, and a square's ridge is its middle alone. None where the layers' axis isn't
-    known."""
-    axis = (part.defaults.up or "").lstrip("+-")
+def _round(part: StudyPart, at: tuple[float, float, float],
+           turn: tuple[float, float, float]) -> dict[str, Any] | None:
+    """A cylinder `BOX_MM` in radius round a place, along the layers' axis of the pose `turn`
+    (the candidate's it's built on, which may not be the part's own) and `BOX_MM` each way
+    along it, within the part's own bounds: that place's region. A cylinder, not a box: the
+    reader of a region's depth (`regions.walls_held`) reads the circles on its section's ridge,
+    and a square's ridge is its middle alone. None where the pose stands no own axis up."""
+    from print_shop.slicer.regions import Pose
+
+    axis = Pose.of(part.shaper.mesh, turn).layers() or ""
     if axis not in ("x", "y", "z"):
         return None
     k = "xyz".index(axis)
@@ -1279,7 +1285,9 @@ def _worst_said(reading: Reading) -> tuple[str, Any]:
     case, worst = max(found, key=lambda cw: cw[1].share)
     share = (f"{100 * worst.share:.0f}% of its limit" if math.isfinite(worst.share)
              else "past its limit")
-    return f"{worst.what} under {case}, {share}", worst
+    # As a figure says it (`Figure.said`): no published test reaches its density.
+    rests = f" [infill model, {UNCHECKED}]" if worst.unchecked else ""
+    return f"{worst.what} under {case}, {share}{rests}", worst
 
 
 def _modifiers_said(part: StudyPart, candidate: Candidate, aims: list[GivesFirst]) -> list[str]:
@@ -1323,7 +1331,8 @@ def _choice_plain(loop: StudyLoop, part: StudyPart, state: _State,
             "grams": sliced.grams, "time_s": sliced.time_s, "worst": said,
             "share": worst.share if worst is not None and math.isfinite(worst.share) else None,
             "margin": worst.margin if worst is not None and math.isfinite(worst.share) else None,
-            "thin": thin(reading, strategy.thin_margin), "modifiers": modifiers,
+            "thin": thin(reading, strategy.thin_margin),
+            "unchecked": unchecked_margin(reading), "modifiers": modifiers,
             "project": str(sliced.project) if sliced.project else None})
     return {"thin_margin": strategy.thin_margin, "modifier_at": strategy.modifier_at,
             "rule": strategy.rule(), "chosen": choice.chosen.candidate.name

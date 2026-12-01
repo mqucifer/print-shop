@@ -68,6 +68,7 @@ __all__ = [
     "ORDERED",
     "PLACE_MM",
     "THIN_MARGIN",
+    "UNCHECKED",
     "Choice",
     "GivesFirst",
     "Step",
@@ -78,6 +79,7 @@ __all__ = [
     "reaches",
     "stronger_at",
     "thin",
+    "unchecked_margin",
 ]
 
 #: The most strength reads a study makes of one part, the defaults' among them.
@@ -751,41 +753,71 @@ def _pct(share: float) -> str:
     return f"{100 * share:.0f}%"
 
 
+def unchecked_margin(reading: Reading) -> bool:
+    """Whether a reading's margin rests on a figure no published test checks: its worst is below
+    the densities the tests of its pattern reach (`reading.unchecked`)."""
+    worst = reading.worst
+    return worst is not None and worst.unchecked
+
+
+#: What a pass's worst figure resting on no test says, as a figure says it (`Figure.said`).
+UNCHECKED = "unchecked: below its tests' densities"
+
+
 def choose(readings: Sequence[Reading], thin_margin: float = THIN_MARGIN) -> Choice:
     """The passes read and the one the rule recommends: the lightest pass whose worst figure
-    leaves at least `thin_margin` of its limit; where none does, the pass with the most margin.
-    With no load cases there's no margin, and it's the lightest. Why, in words."""
+    leaves at least `thin_margin` of its limit, checked by the tests; where none does, the pass
+    with the most margin. A pass with no figure against a limit has a margin not known, not a
+    whole one, so it's counted for neither; and one whose worst figure is below its tests'
+    densities isn't counted as having the margin, as no test checks it. With no figure at all,
+    as with no load cases, it's the lightest. Passes of the same grams and time go by their
+    margin. Why, in words."""
     passing = sorted((r for r in readings if r.passes and r.sliced is not None
                       and r.sliced.grams is not None and r.sliced.time_s is not None),
                      key=lambda r: (float(r.sliced.grams or 0),  # type: ignore[union-attr]
-                                    int(r.sliced.time_s or 0)))  # type: ignore[union-attr]
+                                    int(r.sliced.time_s or 0),  # type: ignore[union-attr]
+                                    _share(r) if _share(r) is not None else math.inf))
     found = Choice(tuple(passing), thin_margin, None, "nothing read passes")
     lightest, most = found.lightest, found.most
     if lightest is None or most is None:
         return found
-    need = _pct(thin_margin)
-    if _share(lightest) is None:
+    if all(_share(r) is None for r in passing):
         return replace(found, chosen=lightest,
                        why=f"{lightest.candidate.name} is the lightest pass; with no figure "
                            "against a limit there's no margin to weigh")
-    wide = [r for r in passing if _share(r) is not None and not thin(r, thin_margin)]
-    head = (f"{lightest.candidate.name} is the lightest pass, its worst figure at "
-            f"{_pct(_share(lightest) or 0)} of its limit")
-    if wide and wide[0] is lightest:
-        return replace(found, chosen=lightest,
-                       why=f"{head}, a margin of {_pct(1 - (_share(lightest) or 0))}: at least "
-                           f"the {need} the rule asks")
-    if wide:
-        chosen = wide[0]
-        return replace(found, chosen=chosen, why=(
-            f"{head}, a margin under the {need} the rule asks; {chosen.candidate.name} is the "
-            f"lightest pass with at least that, its worst at {_pct(_share(chosen) or 0)}"
-            + _costs(chosen, lightest)))
-    return replace(found, chosen=most, why=(
-        f"no pass has a margin of {need}: " + (
-            f"{head}, and it has the most margin of them" if most is lightest else
-            f"{head}; {most.candidate.name} has the most margin, its worst at "
-            f"{_pct(_share(most) or 0)}" + _costs(most, lightest))))
+    need = _pct(thin_margin)
+    wide = [r for r in passing if _share(r) is not None and not thin(r, thin_margin)
+            and not unchecked_margin(r)]
+    chosen = wide[0] if wide else most
+    # Each pass lighter than the one chosen, and why it isn't: thin, no figure, or unchecked.
+    lighter = []
+    for r in passing[:passing.index(chosen)]:
+        share = _share(r)
+        name = r.candidate.name
+        if share is None:
+            lighter.append(f"{name} has no figure against a limit, so its margin isn't known")
+        elif unchecked_margin(r) and not thin(r, thin_margin):
+            lighter.append(f"{name}'s worst figure, at {_pct(share)} of its limit, is "
+                           f"{UNCHECKED}, so its margin isn't counted")
+        elif r is lightest:
+            lighter.append(f"{name} is the lightest pass, its worst figure at {_pct(share)} of "
+                           f"its limit" + (f", {UNCHECKED}" if unchecked_margin(r) else "")
+                           + f", a margin under the {need} the rule asks")
+    share = _share(chosen) or 0.0
+    tag = f", {UNCHECKED}" if unchecked_margin(chosen) else ""
+    if wide and chosen is lightest:
+        why = (f"{chosen.candidate.name} is the lightest pass, its worst figure at "
+               f"{_pct(share)} of its limit, a margin of {_pct(1 - share)}: at least the {need} "
+               "the rule asks")
+    elif wide:
+        why = ("; ".join(lighter) + f"; {chosen.candidate.name} is the lightest pass with at "
+               f"least that, its worst at {_pct(share)}" + _costs(chosen, lightest))
+    else:
+        why = (f"no pass has a margin of {need} that the tests check: "
+               + "; ".join(lighter) + ("; " if lighter else "")
+               + f"{chosen.candidate.name} has the most margin, its worst at {_pct(share)}{tag}"
+               + (_costs(chosen, lightest) if chosen is not lightest else ""))
+    return replace(found, chosen=chosen, why=why)
 
 
 def _costs(chosen: Reading, lightest: Reading) -> str:

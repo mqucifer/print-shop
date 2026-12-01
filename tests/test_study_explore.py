@@ -362,3 +362,103 @@ def test_the_readme_and_study_md_show_both_options_and_recommend_by_the_rule(
     assert "By the rule, the lightest pass with a margin of at least 20%, or with none, the pass " \
         "with the most margin: c1 is the lightest pass, its worst figure at 88% of its limit, a " \
         "margin under the 20% the rule asks; c3 is the lightest pass with at least that" in readme
+
+
+# --------------------------------------------------------------------------
+# The rule: unchecked figures, passes with no figure, ties (the review of
+# mqucifer/print-shop#435)
+# --------------------------------------------------------------------------
+
+
+def _figured(name: str, grams: float, shares: list[float], unchecked: bool = False,
+             time_s: int | None = None) -> Reading:
+    """A pass of made-up figures: none where `shares` is empty, as a case read OK can be."""
+    reading = Reading(Candidate(name, Settings()),
+                      Sliced(time_s if time_s is not None else int(60 * grams), grams, OWN, {}))
+    reading.cases = [CaseRead("standing", "OK", "", [
+        Figure("its core", share, 1.0, "%", share, infill=True, unchecked=unchecked)
+        for share in shares])]
+    return reading
+
+
+def test_a_margin_resting_on_an_unchecked_figure_isnt_counted() -> None:
+    """The lightest pass has a 50% margin, but its worst figure is below its tests' densities:
+    the rule takes the lightest checked pass with the margin, and says why; where every pass is
+    unchecked, the one with the most margin, said unchecked."""
+    loose = _figured("a", 20, [0.5], unchecked=True)
+    checked = _figured("b", 24, [0.7])
+    found = choose([checked, loose])
+    assert found.chosen is checked
+    assert "a's worst figure, at 50% of its limit, is unchecked: below its tests' densities, so " \
+        "its margin isn't counted; b is the lightest pass with at least that" in found.why
+    alone = choose([loose, _figured("c", 26, [0.6], unchecked=True)])
+    assert alone.chosen is loose
+    assert alone.why.startswith("no pass has a margin of 20% that the tests check")
+    assert "a has the most margin, its worst at 50%, unchecked: below its tests' densities" in \
+        alone.why
+
+
+def test_a_pass_with_no_figure_has_no_margin_known() -> None:
+    """A lighter pass whose cases read OK with no figure doesn't beat one with a margin of 90%:
+    its margin isn't known, and that's said."""
+    blank, wide = _figured("a", 18, []), _figured("b", 30, [0.1])
+    found = choose([blank, wide])
+    assert found.lightest is blank and found.most is wide and found.chosen is wide
+    assert "a has no figure against a limit, so its margin isn't known" in found.why
+    assert choose([blank]).chosen is blank, "with no figure at all, the lightest"
+
+
+def test_passes_of_the_same_grams_and_time_go_by_their_margin() -> None:
+    thin_one, wide = _figured("a", 20, [0.9], time_s=600), _figured("b", 20, [0.5], time_s=600)
+    found = choose([thin_one, wide])
+    assert found.lightest is wide and found.chosen is wide
+    assert found.options() == [("the lightest, and the most margin", wide)]
+
+
+def test_the_choice_and_the_readme_say_an_unchecked_figure() -> None:
+    from print_shop.study.loop import _worst_said
+
+    said, _ = _worst_said(_figured("a", 20, [0.5], unchecked=True))
+    assert said == ("its core under standing, 50% of its limit [infill model, unchecked: below "
+                    "its tests' densities]")
+    plain = {"choice": {"rule": "the rule", "chosen": "b", "why": "why", "thin_margin": 0.2,
+                        "options": [
+                            {"name": "a", "role": "the lightest", "said": "10% infill",
+                             "grams": 20, "time_s": 1200, "worst": said, "margin": 0.5,
+                             "thin": False, "unchecked": True, "modifiers": [],
+                             "project": None},
+                            {"name": "b", "role": "the most margin", "said": "20% infill",
+                             "grams": 24, "time_s": 1300, "worst": "its core, 30%",
+                             "margin": 0.7, "thin": False, "unchecked": False,
+                             "modifiers": [], "project": None}]}}
+    lines = review._choice(plain, Path("study"), None)
+    (lightest,) = [line for line in lines if line.startswith("| the lightest |")]
+    assert "[infill model, unchecked: below its tests' densities]" in lightest
+    assert "50%, unchecked by any test, so not counted" in lightest
+
+
+def test_the_studys_own_modifier_lies_along_the_layers_of_the_pose_it_builds_on(
+    part: StudyPart,
+) -> None:
+    """The lightest pass prints on its side, turned 90 degrees about x, its layers along its own
+    y: the study's cylinder at a deep place runs along y, in that pose, not along the part's own
+    pose's z."""
+    from print_shop.slicer.regions import Pose
+    from print_shop.study.loop import _proposals, _State, _Target
+    from print_shop.study.solid import SOLID
+    from print_shop.study.strategy import GivesFirst
+
+    turn = AXIS_ALIGNED[2]
+    assert Pose.of(part.shaper.mesh, turn).layers() == "y"
+    side = _figured("c1", 20, [0.5])
+    side.candidate = Candidate("c1", Settings(), turn=turn)
+    state = _State(readings=[side], calls=[])
+    state.finished.add("c1")
+    place = GivesFirst(SOLID, "core", "along", "standing", 0.8, "one", DEEP, solid=True)
+    said, make = _proposals(StudyLoop(chat=Script()), part, state,
+                            _Target("modifier at deep", "modifier", 0.8, (place,)))[0]
+    assert said.startswith("c1 with a cylinder 5 mm in radius round (40, 10, 5), infill 25")
+    made = make("c2")
+    (region,) = made.regions
+    assert made.turn == turn and region.shape.axis == (0.0, 1.0, 0.0)  # type: ignore[union-attr]
+    assert region.contains(DEEP)

@@ -184,9 +184,12 @@ def _choice(plain: dict[str, Any], study: Path, folder: Path | None) -> list[str
            "|---|---|---|---|---|---|---|---|"]
     for option in options:
         margin = option.get("margin")
-        said = (f"{100 * margin:.0f}%" if isinstance(margin, int | float) else "-")
+        said = (f"{100 * margin:.0f}%" if isinstance(margin, int | float)
+                else "not known: no figure against a limit")
         if option.get("thin"):
             said += f", under the {100 * float(choice.get('thin_margin') or 0):g}% asked"
+        if option.get("unchecked"):
+            said += ", unchecked by any test, so not counted"
         project = _own(study, option["name"], option.get("project"), 1)
         link = "-"
         if project is not None:

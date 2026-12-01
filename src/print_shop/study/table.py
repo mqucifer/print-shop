@@ -283,9 +283,12 @@ def _choice(result: StudyResult, where: Path | None) -> list[str]:
     for option in options:
         reading = by_name[option["name"]]
         margin = option.get("margin")
-        said = margin_said(margin) if margin is not None else "-"
+        said = (margin_said(margin) if margin is not None
+                else "not known: no figure against a limit")
         if option.get("thin"):
             said += f", under {100 * float(choice['thin_margin']):g}%"
+        if option.get("unchecked"):
+            said += ", unchecked by any test, so not counted"
         role = option["role"] + (" (recommended)" if option["name"] == result.recommended
                                  else " (the rule's)" if option["name"] == choice.get("chosen")
                                  else "")
