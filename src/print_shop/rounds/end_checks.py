@@ -16,6 +16,12 @@ slide a settled need runs, or else the latest one the model ran, or else, for a 
 fact gives its way in, that part against the model's own files. `fit-on` reads that file onto
 those, `--from clear`.
 
+**A stained-glass pane's way in, at the pause** (mqucifer/print-shop#424). The frame's lip is
+printed over a pane after it's dropped in, so the finished frame traps it, as its hold reads, and
+read against that frame its way on is always blocked. A pane `glass` declares is read dropped onto
+its frame as printed up to the pause, from the run's own `pause` reading (`at_pause`), and a flush
+pane as its file where it sits, not its laid file. One that can't go in even then still fails.
+
 **The bend, for every place `fit-on` reads `BLOCKED`.** What's in the way has to move. The arm is
 looked for on each printed part of the two, by `bench/arm.py` in the second image, from the
 place and that part's shape: its box, its root plane and the way it's pushed. `bend` then reads
@@ -58,6 +64,7 @@ import numpy as np
 from print_shop.bench import arm as arm_module
 from print_shop.bench import placed as placed_module
 from print_shop.rounds import holds, judge, placing
+from print_shop.rounds import standing as glass_checks
 from print_shop.rounds.box import Box
 from print_shop.rounds.needs import UNSURE, Need
 
@@ -75,6 +82,9 @@ ALONG = 1e-3
 AXES = ("x", "y", "z")
 STEP = (".step", ".stp")
 WHY_CHARS = 600
+#: A pocket's ceiling under the pause's top by more than this, in mm, is where the frame is
+#: printed up to when the panes go in: `pause` gives its heights to a ten-thousandth.
+PAUSE_LEVEL = 1e-3
 #: Who the send-back and the lesson are by: never taken for the Sponsor's.
 BY = "harness"
 
@@ -92,12 +102,29 @@ class Way:
     #: The part of the assembly it's read as, where the assembly names the moving file in
     #: several parts: one way for each (mqucifer/print-shop#343).
     moving_as: str = ""
+    #: A stained-glass pane's way in, read at the pause (mqucifer/print-shop#424): its frame,
+    #: the height it's printed up to when the pane is dropped in, and how that was found.
+    paused: tuple[str, float, str] | None = None
 
     @property
     def command(self) -> str:
         onto = " ".join(shlex.quote(f) for f in self.onto)
         found = f"fit-on {shlex.quote(self.moving)} --onto {onto} --along {self.along} --from clear"
+        if self.paused:
+            frame, height, _ = self.paused
+            found += f" --printed-to {shlex.quote(f'{frame}={height:g}')}"
         return f"{found} --as {shlex.quote(self.moving_as)}" if self.moving_as else found
+
+    @property
+    def at_pause(self) -> str:
+        """The way in at the pause in words, or nothing where it's read onto finished files."""
+        if not self.paused:
+            return ""
+        frame, height, how = self.paused
+        return (
+            f"read at the pause, as the pane is dropped in: `{frame}` as it's printed up to "
+            f"z={height:g} in its file, {how}"
+        )
 
     @property
     def moved(self) -> str:
@@ -170,6 +197,7 @@ class Checked:
             "part": self.way.part,
             "command": self.way.command,
             "source": self.way.source,
+            "at_pause": self.way.at_pause,
             "verdict": self.verdict,
             "why": self.why,
             "unsure": self.unsure,
@@ -255,6 +283,74 @@ def ways(
         if not any((w.moving, w.onto, w.along) == (way.moving, way.onto, way.along) for w in found):
             found.append(way)
     return found, unread
+
+
+def pause_height(frame: str, read: Sequence[judge.Standing]) -> tuple[float | None, str]:
+    """The height a frame is printed up to when its panes are dropped in, from the run's own
+    `pause` reading of it, and how that was found; or None, and why there's none, or nothing
+    where nothing closes over its pockets and a pane goes in once it's printed."""
+    paused = [one for one in read if one.check == glass_checks.INSERT and one.file == frame]
+    if not paused:
+        return None, f"the harness's `pause` wasn't read on `{frame}`"
+    rows = [r for r in paused[0].numbers.get("openings") or [] if isinstance(r, dict)]
+    closing = [r for r in rows if isinstance(r.get("pause_top_z"), int | float)]
+    if not closing:
+        if rows and paused[0].passed and all(r.get("pause_after_layer") is None for r in rows):
+            return None, ""
+        return None, f"`{paused[0].command}` gave no height to pause at: {paused[0].why}"
+    top = min(float(r["pause_top_z"]) for r in closing)
+    after = min(int(r["pause_after_layer"]) for r in closing)
+    pause = f"the pause `{paused[0].command}` reads, after layer {after}"
+    ceilings = [
+        float(r["pocket_ceiling_z"])
+        for r in closing
+        if isinstance(r.get("pocket_ceiling_z"), int | float)
+    ]
+    # The last layer before the pause takes its outline from its mid-height: where a pocket's
+    # ceiling is under the pause's top, none of the lip over it is printed yet.
+    if ceilings and min(ceilings) < top - PAUSE_LEVEL:
+        return min(ceilings), (
+            f"its pockets' ceiling, under {pause} at z={top:g}: the last layer before the pause "
+            "takes its outline from below the ceiling, so none of the lip is printed yet"
+        )
+    return top, f"at {pause}"
+
+
+def at_pause(
+    found: list[Way], glass: Sequence[glass_checks.Glass], read: Sequence[judge.Standing]
+) -> tuple[list[Way], list[str]]:
+    """Each way, with a stained-glass pane's read as it really goes in (mqucifer/print-shop#424):
+    dropped along its way onto its frame as printed up to the pause, its flush pane as the file
+    where it sits, the body with the face that goes down through the opening, not its laid file,
+    which is only how it prints. The finished frame traps the pane, as its hold reads, so read
+    against it the way in is always blocked. And each pane whose pause gave no height, unread."""
+    kept: list[Way] = []
+    unread: list[str] = []
+    for way in found:
+        one = next(
+            (
+                g
+                for g in glass
+                if g.frame in way.onto
+                and (way.moving in g.panes or way.moving in g.prints_from().values())
+            ),
+            None,
+        )
+        if one is None:
+            kept.append(way)
+            continue
+        seated = {laid: sits for sits, laid in one.laid}.get(way.moving, way.moving)
+        height, how = pause_height(one.frame, read)
+        if height is None and how:
+            unread.append(
+                f"- {way.part}: its way in at the pause wasn't read, from {way.source}: {how}"
+            )
+            continue
+        paused = (one.frame, height, how) if height is not None else None
+        moved = replace(way, moving=seated, paused=paused)
+        if moved not in kept:
+            kept.append(moved)
+    return kept, unread
 
 
 def _axis(vector: Any) -> str:
@@ -612,8 +708,8 @@ def said(
         named = way.part if way.part == way.moved else f"{way.part} (`{way.moved}`)"
         lines.append(
             f"- {named} onto {', '.join(f'`{f}`' for f in way.onto)}, its way out {way.along} "
-            f"from {way.source}, {mark}: `{way.command}` reads {one.verdict or 'no verdict'}: "
-            f"{one.why}"
+            f"from {way.source}" + (f", {way.at_pause}" if way.at_pause else "") + f", {mark}: "
+            f"`{way.command}` reads {one.verdict or 'no verdict'}: {one.why}"
         )
         shown = failing if only_failing else one.places
         lines += [place_said(way, place, accepted) for place in shown]
