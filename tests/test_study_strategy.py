@@ -146,13 +146,13 @@ def _settings(reading: Reading) -> Settings:
 
 #: The strategy's halving step, as `wait` says it.
 STEP = re.compile(r"- (\w+) between \S+ \(\w+, fails\) and \S+ \(\w+, passes\): (\S+) halves it")
-BEST = re.compile(r"recommend the best pass, (\w+)")
+BEST = re.compile(r"recommend (\w+), the pass the rule picks")
 
 
 def narrowing(first: dict[str, Any], lighter: dict[str, Any]) -> Callable[..., dict[str, Any]]:
     """A model that keeps to the strategy: it reads `first`, then each step the strategy says
-    halves a gap, then `lighter`, and recommends the best pass once the budget is spent, or the
-    lightest it was told of."""
+    halves a gap, then `lighter`, and recommends the pass the rule picks once the budget is spent
+    (mqucifer/print-shop#433)."""
     done = {"first": False, "lighter": False}
     calls = {"n": 0}
 
@@ -250,7 +250,9 @@ def test_a_skin_limited_part_reaches_its_lightest_pass_within_the_budget(
 ) -> None:
     """Its skin gives first, spread: walls, never infill, are made stronger; walls are halved
     between 2, which fails, and 8, which passes, to 5; and its infill, with margin, made
-    lighter. The lightest that passes, 5 walls at 10%, within 6 strength reads."""
+    lighter. The lightest that passes, 5 walls at 10%, within 6 strength reads; its margin is
+    thin, so the rule recommends 8 walls, the lightest pass with a 20% margin
+    (mqucifer/print-shop#433)."""
     loading, sliced = _with(part, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=narrowing({"walls": 8}, {"walls": 5, "infill": 10})), part)
     walls = [int(_settings(r).walls or 0) for r in result.readings]
@@ -259,7 +261,9 @@ def test_a_skin_limited_part_reaches_its_lightest_pass_within_the_budget(
     best = result.best
     assert best is not None and (best.candidate.settings.over(OWN).walls,
                                  best.candidate.settings.over(OWN).infill) == (5, 10.0)
-    assert result.recommended == best.candidate.name
+    assert result.recommendation is not None and _settings(result.recommendation).walls == 8
+    assert result.choice["chosen"] == result.recommended and "a margin under the 20%" in \
+        result.choice["why"]
     # Lighter than every other pass, which no candidate within the bounds and the strategy's
     # least saving beats: walls 4 fails at any infill, as its skin is its walls'.
     assert all(grams_of(s) >= grams_of(_settings(best)) for s in _passes(result))
@@ -276,7 +280,8 @@ def test_a_core_limited_part_reaches_its_lightest_pass_within_the_budget(
 ) -> None:
     """Its core gives first: infill is halved between 15, which fails, and 30, which passes, to
     20; the step to 19 would save under 3% and isn't read; and its walls, with margin, made
-    lighter: 1 wall at 20%, within 6 strength reads."""
+    lighter: 1 wall at 20%, within 6 strength reads. Its margin is none, so the rule
+    recommends 30%, the lightest pass with a 20% margin (mqucifer/print-shop#433)."""
     loading, sliced = _with(part, skin=0.6, core=20.0)
     result = run(StudyLoop(chat=narrowing({"infill": 30}, {"walls": 1, "infill": 20})), part)
     infill = [float(_settings(r).infill or 0) for r in result.readings]
@@ -289,7 +294,7 @@ def test_a_core_limited_part_reaches_its_lightest_pass_within_the_budget(
     assert result.strength_reads == 6
     best = result.best
     assert best is not None and (_settings(best).walls, _settings(best).infill) == (1, 20.0)
-    assert result.recommended == best.candidate.name
+    assert result.recommendation is not None and _settings(result.recommendation).infill == 30
     assert result.gives_first[0]["what"] == "core"
     text = table(result, "bar", [c.name for c in CASES])
     assert "## The strategy" in text and "Sliced, and given no strength read:" in text
@@ -375,7 +380,7 @@ def test_a_joint_is_targeted_by_a_region_round_it_and_a_turn_only_where_allowed(
     _with(part, skin=4.4, core=3.0, across_hole=True)
     kept = run(StudyLoop(chat=Script(
         ("read", {"why": "turned on its side", "turn": list(AXIS_ALIGNED[2])}),
-        ("read", {"why": "more walls", "settings": {"walls": 5}}), ("wait", {}),
+        ("read", {"why": "more walls", "settings": {"walls": 6}}), ("wait", {}),
         ("read", {"why": "fewer walls", "settings": {"walls": 4}}), ("wait", {}),
         ("recommend", {"candidate": "c1", "reason": "passes"}))), part)
     (refused,) = _refused(kept)
@@ -395,7 +400,7 @@ def test_a_candidate_the_reads_so_far_settle_is_never_read(part: StudyPart) -> N
         ("read", {"why": "lighter than a fail", "settings": {"walls": 2, "infill": 12}}),
         ("read", {"why": "heavier than a pass", "settings": {"walls": 9}}),
         ("read", {"why": "between", "settings": {"walls": 5}}), ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "lighter, and passes"}))), part)
+        ("recommend", {"candidate": "c1", "reason": "the lightest with the margin"}))), part)
     lighter, heavier = _refused(result)
     assert lighter.startswith("refused: not read, as it's settled by defaults: it's no stronger "
                               "than defaults on any setting, and defaults fails (standing: its "
@@ -435,10 +440,10 @@ def test_a_candidate_heavier_and_slower_than_a_pass_is_sliced_and_dropped_withou
 ) -> None:
     loading, sliced = _with(part, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 5}}), ("wait", {}),
+        ("read", {"why": "more walls", "settings": {"walls": 6}}), ("wait", {}),
         # More walls at a thinner infill: not settled by c1, as its infill is under c1's, but
-        # heavier and slower than it.
-        ("read", {"why": "more walls, less infill", "settings": {"walls": 6, "infill": 12}}),
+        # heavier and slower than it; and c1's margin isn't thin, so nothing's open.
+        ("read", {"why": "more walls, less infill", "settings": {"walls": 7, "infill": 12}}),
         ("wait", {}),
         ("read", {"why": "fewer walls", "settings": {"walls": 4, "infill": 15}}), ("wait", {}),
         ("recommend", {"candidate": "c1", "reason": "the lightest pass"}))), part)
@@ -465,10 +470,10 @@ def test_a_budget_spent_ends_with_its_best_pass_and_says_what_it_didnt_try(
         ("read", {"why": "more walls", "settings": {"walls": 8}}), ("wait", {}),
         ("read", {"why": "halving", "settings": {"walls": 5}}), ("wait", {}),
         ("read", {"why": "halving", "settings": {"walls": 3}}),
-        ("recommend", {"candidate": "c2", "reason": "the lightest pass"}))), part)
+        ("recommend", {"candidate": "c1", "reason": "the lightest with the margin"}))), part)
     (refused,) = _refused(result)
-    assert refused == ("refused: the budget of 3 strength reads is spent: recommend the best "
-                       "pass, c2, or another that passes")
+    assert refused == ("refused: the budget of 3 strength reads is spent: recommend c1, the "
+                       "pass the rule picks")
     assert result.strength_reads == 3 and len({n for n, _ in loading.seen}) == 3
     assert result.best is not None and result.best.candidate.name == "c2"
     assert result.untried == [
@@ -626,11 +631,11 @@ def test_a_pose_the_request_holds_is_never_turned_whatever_the_strategy_knows(
         ("read", {"why": "turned", "turn": list(AXIS_ALIGNED[1])}),
         ("read", {"why": "more walls", "settings": {"walls": 3}}), ("wait", {}),
         ("read", {"why": "fewer walls", "settings": {"walls": 1}}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "passes"}))), part)
+        ("recommend", {"candidate": "c2", "reason": "passes"}))), part)
     refused = _refused(result)
     assert refused and refused[0].startswith("refused: the request holds the part in its pose")
     assert all(tuple(r.candidate.turn) == tuple(part.turn) for r in result.readings)
-    assert result.recommended == "c1"
+    assert result.recommended == "c2"
 
 
 def test_a_later_fail_at_a_new_place_is_what_gives_first_there_too(part: StudyPart) -> None:

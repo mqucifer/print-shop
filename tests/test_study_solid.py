@@ -251,7 +251,9 @@ def test_the_budget_doesnt_count_the_solid_pass(part: StudyPart) -> None:
 def test_a_disagreement_is_said_and_adds_the_as_printed_worst_place(part: StudyPart) -> None:
     """The solid pass names only the far end's top; the as-printed defaults' worst is its core
     mid-bar, 35 mm away: that's said, in the strategy the model's told and in the table, and
-    the core there is targeted too, by a region there and by the whole part's infill."""
+    the core there is targeted too, by a region there and by the whole part's infill. The model
+    puts no modifier at the solid pass's own place, so the study reads one there itself before
+    it ends (mqucifer/print-shop#433)."""
     solid = SolidLoad(part, {"standing": (0.8, FAR_END), "lifted": (0.7, FAR_END)})
     _set(part, solid, skin=0.6, core=20.0)
     script = Script(
@@ -259,17 +261,22 @@ def test_a_disagreement_is_said_and_adds_the_as_printed_worst_place(part: StudyP
             {"box": _box(CORE_AT[0], 3.0), "infill": 40}]}),
         ("read", {"why": "denser", "settings": {"infill": 30}}),
         ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c2", "reason": "it passes"}),
+        ("wait", {}),
         ("recommend", {"candidate": "c2", "reason": "it passes"}))
     result = run(StudyLoop(chat=script), part)
-    assert not _refused(result), [c.result for c in result.calls]
+    (own,) = _refused(result)
+    assert own.startswith("refused: the study isn't done") and "c3, a modifier region at " \
+        "(5, 10, 10)" in own
+    assert result.readings[3].candidate.why.startswith("the study's own")
     # Each as-printed read's worst, the core mid-bar, lies there: each is said, once.
-    assert [d["reading"] for d in result.disagree] == [DEFAULTS, "c1", "c2"]
+    assert [d["reading"] for d in result.disagree] == [DEFAULTS, "c1", "c2", "c3"]
     said = result.disagree[0]
     assert said["nearest_mm"] == pytest.approx(35.4, abs=0.1)
     assert "the reads disagree, so its place is targeted too" in said["said"]
     assert [(g["of"], g["what"]) for g in result.gives_first] == [(SOLID, "skin"),
                                                                    (DEFAULTS, "core")]
-    c1, c2 = result.readings[1:]
+    c1, c2, _ = result.readings[1:]
     assert c1.candidate.aim.startswith("region region-1: 40% infill strengthens its core (its "
                                        "infill), which gives first in defaults")
     assert c2.candidate.aim.startswith("infill 15 to 30 strengthens its core")
@@ -345,8 +352,15 @@ def test_a_joint_figure_of_the_solid_pass_agrees_with_an_as_printed_worst_at_its
             {"joints": ["bar+post-bolt-1"], "margin": 4, "walls": 3}]}),
         ("read", {"why": "more walls", "settings": {"walls": 5}}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "it passes"}))), part)
-    assert not _refused(result), [c.result for c in result.calls]
+        ("recommend", {"candidate": "c2", "reason": "it passes"}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c3", "reason": "the margin"}))), part)
+    # c2 passes thin, at 88%, and the far end's place has no modifier: the study reads a
+    # stronger c2 and one there, each once (mqucifer/print-shop#433).
+    (own,) = _refused(result)
+    assert own.startswith("refused: the study isn't done"), own
+    assert [r.candidate.name for r in result.readings] == [DEFAULTS, "c1", "c2", "c3", "c4"]
+    assert result.recommended == "c3"
     assert result.disagree == [], "the as-printed worst at the hole is at the joint it named"
     assert result.readings[1].candidate.aim.startswith("region bar+post-bolt-1: 3 walls "
                                                        "strengthens the joint bar+post")
@@ -364,8 +378,14 @@ def test_a_disagreement_in_kind_is_said_and_the_as_printed_kind_chooses_there(
         ("read", {"why": "denser", "settings": {"infill": 30}}),
         ("read", {"why": "more walls", "settings": {"walls": 4}}),
         ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "it passes"}),
+        ("wait", {}),
         ("recommend", {"candidate": "c1", "reason": "it passes"})), least_own=1), part)
-    (walls,) = _refused(result)
+    walls, own = _refused(result)
+    # No modifier at the solid pass's place: the study's own there takes the as-printed kind,
+    # infill +10 points deep (mqucifer/print-shop#433).
+    assert own.startswith("refused: the study isn't done")
+    assert result.readings[2].candidate.regions[0].settings.infill == 40
     assert walls.startswith("refused: walls 2 to 4 would strengthen what doesn't give first")
     (said,) = [d for d in result.disagree if d["reading"] == DEFAULTS]
     assert said["kind"] == "kind" and said["nearest_mm"] == pytest.approx(7.1, abs=0.1)
@@ -393,8 +413,13 @@ def test_a_case_the_solid_pass_had_no_answer_under_is_read_as_before(part: Study
         ("read", {"why": "a modifier at lifted's worst", "regions": [
             {"box": _box(CORE_AT[1], 0.5), "infill": 40}]}),
         ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "it passes"}),
+        ("wait", {}),
         ("recommend", {"candidate": "c1", "reason": "it passes"}))), part)
-    assert not _refused(result), [c.result for c in result.calls]
+    # c2's box lies off the solid pass's place, so the study reads one there itself
+    # (mqucifer/print-shop#433).
+    (own,) = _refused(result)
+    assert own.startswith("refused: the study isn't done") and "c3" in own
     assert [(g["of"], g["what"], g["case"]) for g in result.gives_first] == [
         (SOLID, "core", "standing"), (DEFAULTS, "core", "lifted")]
     assert result.disagree == [], "under standing, the as-printed core lies where it read one"
