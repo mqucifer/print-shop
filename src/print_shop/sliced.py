@@ -348,13 +348,17 @@ class SlicedRecord(BaseModel):
     loaded_ok: str = ""
     #: A run print-shop sliced, printed again (mqucifer/print-shop#216): `sliced` is then AGAIN.
     reprinted: Reprinted | None = None
+    #: The settings study whose candidate this is (mqucifer/print-shop#419), or None.
+    study: str | None = None
 
     def lines(self) -> list[str]:
         """What was kept of the file, as `--list` and the desk say it."""
         if self.reprinted is not None:
             return [f"a print again of job {self.reprint_of}: {line}" if n == 0 else line
                     for n, line in enumerate(self.reprinted.lines())]
-        out = [f"profiles: {self.machine} / {self.process} / {self.filament}, as Orca named them"]
+        out = [f"from the settings study {self.study}"] if self.study else []
+        out.append(
+            f"profiles: {self.machine} / {self.process} / {self.filament}, as Orca named them")
         if self.compared is None:
             out.append(f"not compared with a tuning: {self.compared_note or 'none was found'}")
         elif not self.compared.differs:
@@ -394,6 +398,9 @@ class SlicedJob(BaseModel):
     #: BY_HAND, or AGAIN for a run print-shop sliced, printed again (mqucifer/print-shop#216).
     sliced: str = BY_HAND
     reprinted: Reprinted | None = None
+    #: The settings study whose candidate it is (mqucifer/print-shop#419): sent by
+    #: `settings_study.py send`, and kept with the print.
+    study: str | None = None
 
     @classmethod
     def of(
@@ -445,6 +452,7 @@ class SlicedJob(BaseModel):
             compared_note=self.compared_note, objects=f.objects, overrides=f.overrides,
             overrides_from=f.overrides_from, print_time_s=f.print_time_s,
             filament_g=f.filament_g, filament_cm3=f.filament_cm3, loaded_ok=self.loaded_ok,
+            study=self.study,
         )
 
 

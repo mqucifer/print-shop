@@ -45,13 +45,9 @@ import sys
 from pathlib import Path
 
 from print_shop.arming import ALLOW_HARDWARE_ENV
-from print_shop.env import SETTINGS_PATH, load_env
-from print_shop.inventory import Material
-from print_shop.ledger import ledger_path
-from print_shop.orchestrator.sending import send
+from print_shop.env import SETTINGS_PATH
 from print_shop.queue_terminal import parse_adding
-from print_shop.runtime import WORK_DIR, bed_type, job_profiles, sliced_reader
-from print_shop.slicer.orca import SlicerProfiles
+from print_shop.runtime import WORK_DIR, send_files
 from print_shop.slicer.store import STORE_DIR
 
 
@@ -75,18 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get(ALLOW_HARDWARE_ENV):
         print(f"{ALLOW_HARDWARE_ENV} is set, and sending ignores it: nothing is armed, "
               "approved or started by sending.")
-    ledger = ledger_path(args.settings)
-    bed = bed_type(load_env(args.settings))
-
-    def profiles(material: Material | None, into: Path) -> SlicerProfiles:
-        if material is None:
-            raise ValueError("the stock isn't set up (`scripts/stock.py`), so the spool it's for "
-                             "isn't known: set it up, then send it")
-        return job_profiles(material, into, bed=bed, store_root=STORE_DIR)
-
-    done = send(adding, by=args.by, note=args.note, workdir=WORK_DIR,
-                ledger_path=ledger if ledger.is_file() else None, profiles_for=profiles,
-                sliced_for=sliced_reader(args.settings, STORE_DIR))
+    done = send_files(adding, by=args.by, note=args.note, settings=args.settings,
+                      workdir=WORK_DIR, store_root=STORE_DIR)
     for line in done.lines():
         print(line)
     if not done.queued:

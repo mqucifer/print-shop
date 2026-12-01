@@ -196,7 +196,8 @@ class Figure:
                 "share": round(self.share, 4), "where": list(self.where or ()),
                 "way": self.way, "infill": self.infill, "unchecked": self.unchecked,
                 "held": self.held, "words": self.words, "kind": self.kind,
-                "across": self.across, "cell": self.cell, "name": self.name}
+                "across": self.across, "cell": self.cell, "name": self.name,
+                "joint": self.joint}
 
 
 @dataclass
@@ -281,7 +282,8 @@ class Sliced:
                 "base_grams": self.base_grams, "band_mm": self.band_mm,
                 "walls_mm": self.walls_mm, "print": self.printed, "regions": self.regions,
                 "bands": self.band_said(), "unbuilt": self.unbuilt, "unread": self.unread,
-                "project": str(self.project) if self.project else None}
+                "project": str(self.project) if self.project else None,
+                "gcode": str(self.gcode) if self.gcode else None}
 
 
 @dataclass

@@ -99,6 +99,9 @@ class Adding:
     #: A finished run printed again (mqucifer/print-shop#216): `path` is its kept file, or a
     #: change's new slice, read as a hand-sliced file is and linked to that run, by its name.
     again: sliced.Again | None = None
+    #: The settings study whose candidate a G-code is (mqucifer/print-shop#419): the job carries
+    #: it, and the print's row keeps it.
+    study: str | None = None
 
 
 @dataclass
@@ -213,6 +216,9 @@ def queue_one(
         else:
             if one.project is not None:
                 raise NotQueued("project= is for a file sliced by hand: a part is sliced here")
+            if one.study is not None:
+                raise NotQueued("a settings study's candidate is sent as its G-code, as it was "
+                                "analysed: a part is sliced here")
             profiles = profiles_for(material, workdir / job_id)
             given, said = _part(one, path, copy, folder, sent.by)
             came += said
@@ -355,6 +361,11 @@ def _sliced(
         came.append("not taken: what it's for, what's seen and suggested settings: a file "
                     "sliced by hand is sent as it is, with nothing asked or proposed")
     job = sliced_for(copy, material)
+    if one.study is not None:
+        if one.again is not None:
+            raise NotQueued("a print again is linked to its run, not to a settings study")
+        job = job.model_copy(update={"study": one.study})
+        came.append(f"from the settings study {one.study}: the print's row keeps its id")
     if one.again is not None:
         # A finished run printed again: what its record carries goes with it, its objects'
         # overrides included, and nothing is looked for beside the file (mqucifer/print-shop#216).
