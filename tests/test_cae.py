@@ -2342,18 +2342,21 @@ def test_the_stool_reads_the_same_in_freecad_s_order_as_by_the_old_guess(cae: An
         assert [b["pull_n"] for b in joint["bolts"]] == [b["pull_n"] for b in before["bolts"]]
 
 
-#: How the made-up glass panel (`cae_cases/glass_panel.py`) is built: a frame 6 mm thick round
-#: panes 3 mm thick, two lips sized by --min-visible, a 12 mm border.
-GLASS_BUILD = ("--thickness", "6", "--pane", "3", "--lip", "1.2,0.6", "--min-visible", "50",
-               "--play", "0.25", "--border", "12")  # fmt: skip
+#: How the made-up glass panel (`cae_cases/glass_panel.py`) is built: a frame `GLASS_THICK` mm
+#: thick, unless it's given another, round panes 3 mm thick, two lips sized by --min-visible, a
+#: 12 mm border.
+GLASS_THICK = 6
+GLASS_BUILD = ("--pane", "3", "--lip", "1.2,0.6", "--min-visible", "50", "--play", "0.25",
+               "--border", "12")  # fmt: skip
 
 
-def glass_built(cae: Any, width: int) -> Path:
+def glass_built(cae: Any, width: int, thick: int = GLASS_THICK) -> Path:
     """The made-up panel `width` mm wide drawn, traced and built by `pieces build` in the first
-    image, its map fixed as the build's own refusals say, as a run does: each piece it says to
-    split split along the line it gives, and each it says to merge merged into the first
-    neighbour that takes it. Then the frame bored and laid on a block in the second image, all
-    in the folder `glass-WIDTH`."""
+    image, its frame `thick` mm thick, its map fixed as the build's own refusals say, as a run
+    does: each piece it says to split split along the line it gives, and each it says to merge
+    merged into the first neighbour that takes it. Then the frame bored and laid on a block in
+    the second image, all in the folder `glass-WIDTH`, or `glass-WIDTH-THICK` where it isn't
+    `GLASS_THICK` mm thick."""
     if host.image_id() is None:
         pytest.fail(f"{host.missing(host.IMAGE)} first")
     work = cae.work
@@ -2361,12 +2364,14 @@ def glass_built(cae: Any, width: int) -> Path:
         shutil.copy(CASES / script, work / script)
     drawn = host.run(["glass_panel.py", str(width)], work, python=True)
     assert drawn.returncode == 0, drawn.stdout + drawn.stderr
-    stem = f"panel{width}"
+    named = f"{width}" if thick == GLASS_THICK else f"{width}-{thick}"
+    stem = f"panel{named}"
     traced = cae("pieces", "trace", "panel.png", "--width", str(width), "--to", f"{stem}-0.json")
     assert traced.verdict == "OK", traced.text
     current = f"{stem}-0.json"
     for step in range(1, 12):
-        built = cae("pieces", "build", current, *GLASS_BUILD, "--build-out", f"{stem}-frame")
+        built = cae("pieces", "build", current, "--thickness", str(thick), *GLASS_BUILD,
+                    "--build-out", f"{stem}-frame")  # fmt: skip
         if built.verdict == "OK":
             break
         refused = built.numbers["unbuildable"][0]
@@ -2386,7 +2391,7 @@ def glass_built(cae: Any, width: int) -> Path:
         assert done.verdict == "OK", done.text
         current = following
     assert built.verdict == "OK", built.text
-    folder = f"glass-{width}"
+    folder = f"glass-{named}"
     made = host.run(
         ["glass_joined.py", f"{stem}-frame/frame.step", folder], work, python=True,
         image=host.CAE_IMAGE,
@@ -2444,34 +2449,63 @@ def test_a_traced_glass_frame_reads_alone_with_its_elements_straight(
     assert without["numbers"]["moves_mm"] > answer.numbers["moves_mm"]
 
 
+#: The made-up panel bolted to a block for its band's lower bound, its width and its frame's
+#: thickness, in mm, the mesh it's read at, and a weight's place on its -x border, half way up
+#: (mqucifer/print-shop#427). Thicker than the others, and read finer than its own mesh, its whole
+#: is past the container's 3 GiB at fewer elements than the 160 mm frame's at its own, so the
+#: one pass's try, mostly FreeCAD writing CalculiX's input, takes less: about three-quarters as
+#: long. Given 8 GiB, its whole held 3.85 GiB, so it's well past the 3 GiB: at 3 mm it held 3.31,
+#: too near to rely on, and 14 mm thick at 3.5 mm it read whole.
+JOINED_W, JOINED_THICK, JOINED_MESH = 120, 10, "2.75"
+JOINED_AT = f"-6,{0.625 * JOINED_W / 2:g},{JOINED_THICK}"
+
+
+@pytest.fixture(scope="module")
+def joined_glass(cae: Any) -> Path:
+    return glass_built(cae, JOINED_W, JOINED_THICK)
+
+
 @pytest.mark.assembly
 @pytest.mark.glass
 def test_a_glass_frame_bolted_to_a_block_reads_as_a_lower_bound_with_its_band_left_out(
-    cae: Any, glass: Path
+    cae: Any, joined_glass: Path
 ) -> None:
-    """The same frame bored and bolted down through its border onto a block by three M5
-    through-bolts. Whole, its mesh is past what the container's 3 GiB solves, and the reply says
-    so. The frame names its glass band, the panel inside its border, so it's read again with
-    the band left out, a lower bound: the reply leads with that, names the frame and says why,
-    and every bolt and the plastic round it is read as any through joint's is. The joint's
-    force is the load beyond it, by statics. Two passes are tried first
-    (mqucifer/print-shop#301): with its band in, gmsh gives the block no element of its own, so
-    they can't read it, and the reply says that too."""
-    # Under the bench's 600 s, as #318 read it on both machines: given it, nothing longer is
-    # offered. On CI's runner the one pass's try takes 263 s, so under the hour two passes would
-    # run on into it, past the job's 30 minutes (mqucifer/print-shop#325).
-    answer = cae(
-        "load", f"{glass.name}/joined.json", "--weight", "1", "--at", "-6,50,6",
-        timeout=host.TIMEOUT,
+    """A traced frame, as above, bored and bolted down through its border onto a block by three
+    M5 through-bolts. Whole, its mesh is past what the container's 3 GiB solves, and the reply
+    says so. The frame names its glass band, the panel inside its border, so it's read again
+    with the band left out, a lower bound: the reply leads with that, names the frame and says
+    why, and every bolt and the plastic round it is read as any through joint's is. The joint's
+    force is the load beyond it, by statics.
+
+    Two passes are tried first (mqucifer/print-shop#301), and here they're stopped by their
+    clock before the first pass, as if the time kept for the band took the rest
+    (`cae_cases/late_forced.py`): the one pass's try and the band's read are `load`'s own.
+    Given the hour, two passes read the 160 mm frame bolted down whole, so unforced, whether they
+    stopped short of it was left to the runner's speed, and a slow one's try took so long that
+    the band's clock refused its read (mqucifer/print-shop#427). So no test reads two passes' own
+    timing against a band's: a test of it would pass or fail with the runner's speed, not with
+    `load`. Two passes stopped by their clock are forced, as here, by
+    `test_two_passes_that_can_t_end_in_time_leave_a_glass_band_its_lower_bound`."""
+    # Under the bench's 600 s: given it, nothing longer is offered (mqucifer/print-shop#325).
+    shutil.copy(CASES / "late_forced.py", cae.work / "late_forced.py")
+    done = host.run(
+        ["late_forced.py", "load", f"{joined_glass.name}/joined.json", "--weight", "1",
+         "--at", JOINED_AT, "--mesh", JOINED_MESH],
+        cae.work, python=True, image=host.CAE_IMAGE, timeout=host.TIMEOUT,
     )  # fmt: skip
+    found = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
+    assert found, done.stdout + done.stderr
+    record = json.loads((cae.work / f"{found.group(1)}.json").read_text())
+    answer = Answer(done.returncode, done.stdout, record)
     assert answer.verdict == "OK", answer.text
     assert answer.record["why"].startswith("read as a lower bound, frame with its glass band left")
     lower = answer.numbers["lower_bound"]
     assert lower["parts"] == ["frame"]
     assert "it met the container's memory, 3 GiB, and the kernel stopped it" in lower["why"]
-    # Two passes were tried first. On the Mac, the straight-sided mesh gives the block no element
-    # of its own and they're refused; on CI's runner it parts them, and they run past the time
-    # kept for the band. Either way the band's read fits in what's kept for it.
+    # Two passes were tried first, and stopped by their clock, forced, before the first pass, for
+    # the time kept for the band; and the band's read fits in what's kept for it. (Unforced, on
+    # the Mac the straight-sided mesh once gave the block no element of its own and they were
+    # refused, the first way this allows: forced, they stop before any mesh.)
     assert ("; and in two passes, the mesh gives block no element of its own" in lower["why"]
             or "kept for a glass band's lower bound" in lower["why"]), lower["why"]  # fmt: skip
     assert lower["band_s"] <= 1.25 * lower["tried_s"], lower
