@@ -123,6 +123,10 @@ class Candidate:
     #: What the strategy found it targets, and why (`study.strategy`, mqucifer/print-shop#384):
     #: what it makes stronger of what gives first, and what lighter.
     aim: str = ""
+    #: The study's open targets it takes, where it takes one (mqucifer/print-shop#433): a
+    #: stronger read where the lightest pass's margin is thin, or a modifier at a place the
+    #: solid pass found loaded. Such a candidate is read though it's heavier than a pass.
+    explores: str = ""
 
     def key(self) -> str:
         """What it asks, as one string: two candidates that ask the same are read once."""
@@ -148,7 +152,7 @@ class Candidate:
         return {"name": self.name, "why": self.why, "said": self.said(),
                 "print": as_json(self.printed()), "turn": list(self.turn),
                 "wall_sequence": self.wall_sequence, "notes": list(self.notes),
-                "aim": self.aim}
+                "aim": self.aim, "explores": self.explores}
 
 
 def _number(raw: Any, where: str, low: float, high: float, whole: bool = False) -> float:
