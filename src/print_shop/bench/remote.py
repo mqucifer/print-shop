@@ -242,7 +242,33 @@ def stated(env: dict[str, str]) -> list[RemoteHost]:
 
 class NoRoom(RuntimeError):
     """A host's free memory or disk, read now, holds no more of this job: its message says
-    why."""
+    why, and its figures what it needs and has (mqucifer/print-shop#429). By memory: `free_mb`,
+    the MemFree read, and `need_mb`, the least that holds it: its floor (`floor_mb`), the job's
+    limit (`job_mb`), what this process's other jobs there may take yet (`pending_mb`) and what
+    other bench containers there hold (`others_mb`), each in MiB. By disk (`disk`): the GB free
+    on its Docker disk, `free_gb`, and the least that holds it, `need_gb`."""
+
+    def __init__(self, message: str, *, free_mb: int = 0, need_mb: int = 0, floor_mb: int = 0,
+                 job_mb: int = 0, pending_mb: int = 0, others_mb: int = 0, disk: bool = False,
+                 free_gb: float = 0.0, need_gb: float = 0.0) -> None:
+        super().__init__(message)
+        self.free_mb, self.need_mb, self.floor_mb, self.job_mb = free_mb, need_mb, floor_mb, job_mb
+        self.pending_mb, self.others_mb = pending_mb, others_mb
+        self.disk, self.free_gb, self.need_gb = disk, free_gb, need_gb
+
+    def needs(self) -> str:
+        """What it needs and has, plainly: `needs MemFree 24.0 GiB, has 20.4`, and what makes up
+        the need."""
+        if self.disk:
+            return (f"needs {self.need_gb:.1f} GB free on its Docker disk, has "
+                    f"{self.free_gb:.1f}")
+        parts = [f"its floor {self.floor_mb / 1024:.1f} GiB", f"the job's {self.job_mb / 1024:.1f}"]
+        if self.pending_mb:
+            parts.append(f"{self.pending_mb / 1024:.1f} this study's other jobs there may take yet")
+        if self.others_mb:
+            parts.append(f"{self.others_mb / 1024:.1f} other bench containers there hold")
+        return (f"needs MemFree {self.need_mb / 1024:.1f} GiB, has {self.free_mb / 1024:.1f} "
+                f"({' plus '.join(parts)})")
 
 
 class RanPastThere(HostLost):
@@ -644,13 +670,15 @@ class Remote:
                          f"of {self.host.floor_mb / 1024:.1f} GiB plus the job's "
                          f"{memory_mb / 1024:.1f} GiB, {pending / 1024:.1f} GiB this "
                          f"study's other jobs there may take yet and {others[0] / 1024:.1f} "
-                         "GiB other bench containers there hold")
+                         "GiB other bench containers there hold", free_mb=free, need_mb=need,
+                         floor_mb=self.host.floor_mb, job_mb=memory_mb, pending_mb=pending,
+                         others_mb=others[0])
         room = host.FLOOR_GB + WORK_GB * jobs + others[1]
         if disk < room:
             raise NoRoom(f"{self.name}'s Docker disk has {disk:.1f} GB free, under its "
                          f"floor of {host.FLOOR_GB} GB plus {WORK_GB:.1f} GB for each of "
                          f"this study's jobs there and {others[1]:.1f} GB other bench jobs "
-                         "there may write")
+                         "there may write", disk=True, free_gb=disk, need_gb=room)
 
     def _hold(self, name: str, memory_mb: int) -> None:
         """A container that holds a job's memory and disk on the host, by its labels, until the

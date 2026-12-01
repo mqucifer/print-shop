@@ -71,7 +71,7 @@ from print_shop.bench.assembly import Material
 from print_shop.bench.budget import LOAD_CORES, SLICE_CORES, Budget, Slots, megabytes
 from print_shop.bench.job import HostLost
 from print_shop.bench.job import Stopped as JobStopped
-from print_shop.bench.pool import NoPlace, Pool
+from print_shop.bench.pool import NoPlace, NoRoomInTime, Pool
 from print_shop.bench.printed import Settings
 from print_shop.core.state import Orientation
 from print_shop.expert.client import CutOff, LLMConfig, Stopped, TimedOut, chat_with_tools
@@ -377,6 +377,9 @@ class StudyResult:
     #: The passes the person chooses between, side by side, and the one the rule recommends
     #: (`study.strategy.choose`, mqucifer/print-shop#433): {} where the part has no load cases.
     choice: dict[str, Any] = field(default_factory=dict)
+    #: Each host whose room a read waits for now, and what it needs and has there
+    #: (`Pool.waiting`, mqucifer/print-shop#429).
+    waiting: list[str] = field(default_factory=list)
 
     @property
     def best(self) -> Reading | None:
@@ -504,6 +507,11 @@ def read_candidate(part: StudyPart, candidate: Candidate,
     return reading
 
 
+def _waiting(part: StudyPart) -> list[str]:
+    """Each host whose room a read waits for now, said (`Pool.waiting`)."""
+    return part.slots.waiting() if isinstance(part.slots, Pool) else []
+
+
 def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kind: str,
             group: str, largest: int, cancel: threading.Event | None,
             larger: int | None = None, on_stated: bool = False
@@ -532,6 +540,10 @@ def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kin
         except JobStopped:
             # Stopped before it began: cut off with the study, never the part's answer.
             return None
+        except NoRoomInTime as exc:
+            # Waited its bound for a host's own room (mqucifer/print-shop#429): NO ROOM, never
+            # read in a smaller memory or on a host that can't hold it in its place.
+            return f"not read: NO ROOM for its {case.name}: {exc}"[:600]
         except NoPlace as exc:
             if (stated or grouped) and isinstance(part.slots, Pool):
                 # No host that states it takes it, down or too slow for it: read in its own
@@ -1425,6 +1437,12 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
     solid = (solid_reads.submit(read_solid, part, state.cancel, _placing(part, state))
              if loop.strategy is not None and part.cases and part.solid is not None else None)
     part.larger = {}
+    if progress is not None:
+        # The table from the start, every row reading: so a wait for a host's room before the
+        # first reading lands is in study.md too (mqucifer/print-shop#429).
+        progress(StudyResult("reading", state.readings, state.calls, 0, 0.0, loop.model,
+                             budget=part.slots.said(), most_at_once=part.slots.most,
+                             limits=part.limits.said(), waiting=_waiting(part)))
 
     def solid_read() -> None:
         assert solid is not None
@@ -1476,7 +1494,8 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                            strength_reads=state.reads_made, untried=untried,
                            solid=state.solid.plain() if state.solid is not None else {},
                            disagree=[d.plain() for d in state.disagree.values()],
-                           choice=_choice_plain(loop, part, state, aims))
+                           choice=_choice_plain(loop, part, state, aims),
+                           waiting=_waiting(part))
 
     def so_far() -> None:
         assert progress is not None
@@ -1504,9 +1523,11 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         base.ruled_out = "; ".join(w for w in (base.ruled_out, f"the profile's own: {exc}") if w)
     if base.error:
         # The part and the profiles are every candidate's: what refuses the defaults, such as a
-        # plate that won't take the filament, refuses them all.
-        return ended(f"the profile's own settings couldn't be sliced, so nothing was studied: "
-                     f"{base.error}"[:600])
+        # plate that won't take the filament, refuses them all. One no host could take, as one
+        # that waited its bound for a host's room, wasn't read (mqucifer/print-shop#429).
+        how = "weren't read" if base.error.startswith("not read") else "couldn't be sliced"
+        return ended(f"the profile's own settings {how}, so nothing was studied: "
+                     f"{base.error}"[:800])
     try:
         while True:
             if stop is not None and stop.is_set():

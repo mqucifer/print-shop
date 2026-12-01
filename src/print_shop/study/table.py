@@ -121,6 +121,8 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
               else "with no load cases, for time, grams and finish only, ")
            + f"by {result.model}, "
            f"in {result.seconds / 60:.0f} min: {result.ended}. Nothing was printed or armed.",
+           # A wait for a host's room, said while it lasts (mqucifer/print-shop#429).
+           *[line for text in result.waiting for line in ("", f"**Waiting:** {text}.")],
            *(["", f"The Sponsor's limits, binding on it: {result.limits}."]
              if result.limits else []),
            "", f"Read within the host's budget, {result.budget or 'one job at a time'}: at most "
