@@ -158,3 +158,66 @@ def test_a_ray_that_crosses_a_mesh_an_odd_number_of_times_is_dropped_and_counted
     assert odd == 2
     assert (low[0, 0], high[0, 0]) == (1.0, 3.0)
     assert np.isnan(low[1:]).all() and np.isnan(high[1:]).all()
+
+
+def joined(*meshes: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Closed meshes as one, each its own shell."""
+    points, facets, at = [], [], 0
+    for p, f in meshes:
+        points.append(p)
+        facets.append(f + at)
+        at += len(p)
+    return np.concatenate(points), np.concatenate(facets)
+
+
+def reach(
+    moving: tuple[np.ndarray, np.ndarray], other: tuple[np.ndarray, np.ndarray], sign: int,
+    start: float,
+) -> list[tuple[float, float]]:
+    """Where along the way the two can meet, by `fit-on`'s own rule (mqucifer/print-shop#430)."""
+    boxes = [(m[0].min(axis=0), m[0].max(axis=0)) for m in (moving, other)]
+    grid = fit_on.reach_grid(boxes[0], boxes[1:], 2)
+    assert grid is not None
+    pad = fit_on.CHORD + 1e-6
+    mine = fit_on.heights(moving, grid, pad)
+    return fit_on.meeting(mine, fit_on.heights(other, grid, pad), sign, start)
+
+
+#: An angle-section leg 600 tall, flanges 5 thick and 30 wide, and its way out down, -z.
+LEG = joined(block((0, 0, 0), (5, 30, 600)), block((5, 0, 0), (30, 5, 600)))
+
+
+def test_a_tall_part_passing_a_short_one_inside_its_box_but_not_its_material_meets_it_nowhere(
+) -> None:
+    """A block in the angle's notch, 1 mm clear of both flanges, near the leg's foot: inside the
+    leg's box seen from above, never under its material. Going out down the whole 598 mm the
+    leg meets it nowhere, where the boxes alone said everywhere."""
+    notch = block((6, 6, 2), (16, 16, 12))
+    assert reach(LEG, notch, -1, 598.25) == []
+
+
+def test_a_short_part_touching_a_tall_one_meets_it_all_along() -> None:
+    """The block against the flange: they touch the whole way, and something thin could be
+    anywhere on it, so it's in the way until the leg's top passes the block's foot, 598 mm out."""
+    touching = block((5, 6, 2), (15, 16, 12))
+    ((lo, hi),) = reach(LEG, touching, -1, 598.25)
+    assert lo == 0 and hi == pytest.approx(598 + 2 * (fit_on.CHORD + 1e-6))
+
+
+def test_a_thin_lip_is_met_only_where_the_part_passes_it() -> None:
+    """A shelf 1.5 thick going up past a lip from z 10 to 10.5 meets it from 6.5 to 8.5 mm out,
+    the chords' pad on each end; under the shelf, its floor only touches it."""
+    shelf = block((-27.8, -25, 2), (27.8, 25, 3.5))
+    lip = joined(block((-30, -30, 0), (30, 30, 2)), block((-28, -30, 10), (-27.5, 30, 10.5)))
+    found = reach(shelf, lip, 1, 600.25)
+    pad = 2 * (fit_on.CHORD + 1e-6)
+    assert found[-1] == pytest.approx((6.5 - pad, 8.5 + pad))
+    assert all(hi <= pad + 1e-9 for lo, hi in found[:-1]), "the floor, touching"
+
+
+def test_stretches_in_a_cell_that_meet_are_one() -> None:
+    cells, low, high = fit_on.merged_cells(
+        np.array([3, 1, 3, 3, 1]), np.array([0.0, 5, 1, 9, 0]), np.array([2.0, 6, 4, 10, 1])
+    )
+    assert cells.tolist() == [1, 1, 3, 3]
+    assert low.tolist() == [0, 5, 0, 9] and high.tolist() == [1, 6, 4, 10]

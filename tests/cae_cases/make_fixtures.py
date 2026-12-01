@@ -84,7 +84,9 @@ micro-arc no print has.
 
 `tall/` (mqucifer/print-shop#430): a shelf on the floor of a case whose walls stand 600 mm over
 it, lifted out the whole way; with a lip 0.5 mm thick 0.3 mm over the shelf, 6.5 mm above it;
-and with a post up the case's middle through a hole in the shelf.
+and with a post up the case's middle through a hole in the shelf it fits. An angle-section leg
+600 tall going out down past a shelf's corner in its notch; and a disc in a tube 600 tall, with
+and without a tab 0.3 mm over its edge.
 """
 
 from __future__ import annotations
@@ -1426,6 +1428,8 @@ def capped() -> None:
 #: The tall case (mqucifer/print-shop#430): its walls' top, the shelf's top, the lip's foot and
 #: its top, and how far the lip stands in from its wall, in mm.
 TALL_TOP, TALL_SHELF_TOP, TALL_LIP_LOW, TALL_LIP_HIGH, TALL_LIP_IN = 602.0, 3.5, 10.0, 10.5, 0.5
+#: How far the tube's tab reaches over the disc's edge, in mm.
+TALL_TAB_IN = 0.3
 
 
 def tall() -> None:
@@ -1434,7 +1438,13 @@ def tall() -> None:
     wall. Lifted out along +z, its box is past the case's 600 mm out. In the case with a lip, a
     wall 0.5 mm thick from z 10 inside the -x wall reaches 0.5 mm in, 0.3 mm over the shelf, which
     passes it from 6.5 mm out to 8.5. In the case with a post, one 4 x 4 stands up its middle to
-    the walls' top, through a hole 5 x 5 in the shelf: in the shelf's way the whole 600 mm."""
+    the walls' top, through a hole 4 x 4 in the shelf that it touches all the way.
+
+    And a tall part past a short one inside its box: an angle-section leg 600 tall, its flanges 5
+    thick and 30 wide, and a shelf's corner 10 thick in its notch, 1 mm clear of both flanges,
+    2 mm over the leg's foot; the leg goes out down. A disc 60 across and 1.5 thick on the floor
+    of a tube 61 across inside and 600 tall over it; and the tube with a tab 0.5 mm thick from
+    z 10 inside its +x wall, 0.3 mm over the disc's edge."""
     out = Path("tall")
     floor = box((-30, -30, 0), (30, 30, 2))
     walls = box((-30, -30, 0), (-28, 30, TALL_TOP)).fuse(box((28, -30, 0), (30, 30, TALL_TOP)))
@@ -1446,7 +1456,17 @@ def tall() -> None:
     save(case.fuse(post).removeSplitter(), out / "case-post.step")
     shelf = box((-27.8, -25, 2), (27.8, 25, TALL_SHELF_TOP))
     save(shelf, out / "shelf.step")
-    save(shelf.cut(box((-2.5, -2.5, 1), (2.5, 2.5, 5))), out / "shelf-holed.step")
+    save(shelf.cut(box((-2, -2, 1), (2, 2, 5))), out / "shelf-holed.step")
+    leg = box((0, 0, 0), (5, 30, 600)).fuse(box((5, 0, 0), (30, 5, 600))).removeSplitter()
+    save(leg, out / "leg.step")
+    save(box((6, 6, 2), (60, 60, 12)), out / "corner.step")
+    tube = Part.makeCylinder(32, TALL_TOP).cut(
+        Part.makeCylinder(30.5, TALL_TOP, App.Vector(0, 0, 2))
+    )
+    save(tube, out / "tube.step")
+    tab = box((30.0 - TALL_TAB_IN, -3, TALL_LIP_LOW), (31, 3, TALL_LIP_HIGH))
+    save(tube.fuse(tab).removeSplitter(), out / "tube-tab.step")
+    save(Part.makeCylinder(30, 1.5, App.Vector(0, 0, 2)), out / "disc.step")
 
 
 def main() -> None:
