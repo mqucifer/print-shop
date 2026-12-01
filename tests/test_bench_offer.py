@@ -1097,6 +1097,10 @@ def test_a_queued_studys_reads_go_to_the_remote_hosts_the_settings_name(
     env = {**ENV, **SETTINGS}
     monkeypatch.setattr(script, "load_env", lambda _path=None: dict(env))
     monkeypatch.setattr(Budget, "docker", classmethod(lambda cls, *_: Budget(3 * 1024, 4)))
+    # This host's own Docker is never asked: what other processes' bench containers hold here,
+    # another worktree's tests or a real run's, would change where the first read goes, and a
+    # `docker ps` slow under load would fail it. Their count is test_study_parallel.py's.
+    monkeypatch.setattr(script, "others_mb", lambda mine: 0)
     worded: list[list[str]] = []
 
     def study(words: list[str]) -> int:

@@ -35,17 +35,33 @@ floor as any job is, and its record names the host, its limit and what it met wh
 (`report.offered_said`). Where no host states more, or none takes it, the first answer stands,
 and the budget line says why.
 
+**A read that waits for a host's room says so, and waits only so long** (mqucifer/print-shop#429).
+Where every host a job may go to has refused it for its free memory or disk (`remote.NoRoom`), and
+none of this process's jobs is there to end and make room, what holds it is the host's own: a job
+stated a load's memory, and as much one with none that only a remote may take, as a group set
+there or one too large for here's budget. Each waiting job's wait is said once, in its own line
+(`on_said`, and `waiting` while it lasts), with the host, its MemFree as read, its floor and the
+job's memory, and again only where those change by a GiB or more, or every hour. After
+`room_wait` (`ROOM_WAIT_KEY` in the settings, else `ROOM_WAIT`), it ends as NO ROOM
+(`NoRoomInTime`), said with the figures, and is never read on a host that can't hold it in its
+place: a host's floor is the person's. Each job keeps its own bound. A host that ended a wait
+so isn't waited for again until it takes a job: a job that comes later and that it alone may take
+looks again once, its MemFree read afresh, and ends so too.
+
 Standard library only: this runs outside the image.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import itertools
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 # By its own name: `scripts/check_addresses.py` reads a dotted `.local` as an mDNS host.
 from threading import local as per_thread
@@ -68,11 +84,61 @@ from .job import (
 )
 from .remote import NoRoom, RanPastThere, Remote, stated
 
-__all__ = ["NoPlace", "Offered", "Offers", "Place", "Pool"]
+__all__ = ["ROOM_WAIT", "ROOM_WAIT_KEY", "NoPlace", "NoRoomInTime", "Offered", "Offers", "Place",
+           "Pool", "room_wait"]
+
+#: How long a job waits for a host's room, its own memory, in s, before it ends as NO ROOM
+#: (mqucifer/print-shop#429): a few hours, unless the settings state it, in hours.
+ROOM_WAIT = 3 * 3600.0
+ROOM_WAIT_KEY = "BENCH_ROOM_WAIT_HOURS"
+#: A wait is said again where its figures move by this much, in MiB, or after `SAY_AGAIN` s.
+MATERIAL_MB = 1024
+SAY_AGAIN = 3600.0
+
+
+def room_wait(env: dict[str, str]) -> float:
+    """How long a job waits for a host's room, in s: `ROOM_WAIT_KEY`'s hours, else `ROOM_WAIT`.
+
+    Raises:
+        ValueError: If it's stated and isn't a number of hours over 0.
+    """
+    given = env.get(ROOM_WAIT_KEY, "").strip()
+    if not given:
+        return ROOM_WAIT
+    try:
+        hours = float(given)
+    except ValueError:
+        hours = 0.0
+    if not 0 < hours < float("inf"):
+        raise ValueError(f"{ROOM_WAIT_KEY} is {given!r}: how long a read waits for a host's room, "
+                         "in hours over 0, as 3; to keep the default, leave it out")
+    return hours * 3600
+
+
+def _for(seconds: float) -> str:
+    return f"{seconds / 3600:.1f} h" if seconds >= 2 * 3600 else f"{seconds / 60:.0f} min"
 
 
 class NoPlace(ValueError):
     """No host's budget holds a job at all: the study's, never the part's answer."""
+
+
+class NoRoomInTime(NoPlace):
+    """A job waited `Pool.room_wait` for a host's room and found none: NO ROOM, its message the
+    figures (mqucifer/print-shop#429). Never read on a host that can't hold it in its place."""
+
+
+@dataclass(frozen=True)
+class _Wait:
+    """A job's wait for a host's room, as its line last said it: said again only where the
+    host's MemFree moves by `MATERIAL_MB`, its need or its kind (memory or disk) changes, or
+    `SAY_AGAIN` passes."""
+
+    line: str
+    at: float
+    free_mb: int
+    need_mb: int
+    disk: bool
 
 
 @dataclass
@@ -90,12 +156,20 @@ class Place:
     #: Where its free memory last held no more: not asked again until then, or a job there ends.
     no_room_until: float = 0.0
     no_room: str = ""
+    refused: NoRoom | None = None
     refusals: int = 0
+    #: The jobs waiting for its room now, each by its take, with the line last said of it
+    #: (mqucifer/print-shop#429). And when a wait for it first ended as NO ROOM since it last
+    #: took a job: a job that comes after isn't waited for until it takes one.
+    waits: dict[int, _Wait] = field(default_factory=dict)
+    ran_out_at: float | None = None
     #: Jobs that ran past their limit there, each read again on another host.
     ran_past: int = 0
     #: Jobs started there in its stated memory for a load, as projected past their own
     #: (mqucifer/print-shop#423).
     started_larger: int = 0
+    #: This process's jobs placed there now, `take`'s and `offer`'s: room may come as one ends.
+    holding: int = 0
 
     def mean(self, kind: str) -> float | None:
         found = self.seconds.get(kind)
@@ -139,7 +213,7 @@ class Pool:
     """This host's slots and each remote's, and the runner that runs a job where its slot is."""
 
     def __init__(self, here: Slots, remotes: list[Remote] | None = None,
-                 here_runner: Runner = run_here) -> None:
+                 here_runner: Runner = run_here, room_wait: float = ROOM_WAIT) -> None:
         self.places = [Place(HERE, here)]
         for remote in remotes or ():
             stated = remote.host
@@ -166,6 +240,11 @@ class Pool:
         self._stopping = threading.Event()
         #: The last offer's outcome, by kinds alone, for a probe to say (`Offered`).
         self.last_offer: Offered | None = None
+        #: How long a job waits for a host's room, in s, and who's told each line of a wait as
+        #: it's said, as a study's log (mqucifer/print-shop#429).
+        self.room_wait = room_wait
+        self.on_said: Callable[[str], None] | None = None
+        self._takes = itertools.count(1)
 
     @property
     def budget(self) -> Budget:
@@ -185,7 +264,10 @@ class Pool:
 
         return [p for _, p in sorted(enumerate(places), key=key)]
 
-    def _try(self, place: Place, memory_mb: int, cpus: int, kind: str | None) -> _Held | None:
+    def _try(self, place: Place, memory_mb: int, cpus: int, kind: str | None,
+             refused: set[str] | None = None) -> _Held | None:
+        """A slot on `place` where it holds the job now, else None; and where its reservation
+        was refused for the host's room as read now, its name added to `refused`."""
         if place.remote is not None and time.monotonic() < place.no_room_until:
             return None
         cores = place.slots.hold(memory_mb, cpus)
@@ -199,7 +281,10 @@ class Pool:
             place.slots.let_go(memory_mb, cpus, cores)
             with self._lock:
                 place.no_room, place.refusals = str(exc), place.refusals + 1
+                place.refused = exc
                 place.no_room_until = time.monotonic() + LOOK_AGAIN
+            if refused is not None:
+                refused.add(place.name)
             return None
         except HostLost as exc:
             place.slots.let_go(memory_mb, cpus, cores)
@@ -270,54 +355,193 @@ class Pool:
         held.place.slots.let_go(held.memory_mb, held.cpus, held.cores)
         with self._lock:
             held.place.no_room_until = 0.0
+            held.place.holding -= 1
             self._lock.notify_all()
 
     def _place(self, memory_mb: int, cpus: int, kind: str | None, group: str | None,
                group_mb: int, stated: bool = False, group_stated: bool = False) -> _Held:
-        while True:
-            avoid = self._avoided()
-            with self._lock:
-                seen = sum(p.slots.ended for p in self.places)
-                pinned = self._groups.get(group) if group is not None else None
-                usable = [p for p in self.places if not p.down and p.name not in avoid
-                          and (kind is not None or p.remote is None)
-                          and memory_mb <= p.slots.budget.free_memory_mb
-                          and p.slots.budget.free_cpus >= 1
-                          and (not stated or (p.remote is not None
-                                              and p.remote.host.load_mb >= memory_mb))
-                          and (not group_stated or (p.remote is not None
-                                                    and p.remote.host.load_mb >= group_mb))]
-                places = [p for p in usable if p.name == pinned]
-                if not places:
-                    # Not set yet, or its host can't take this one: set where every job of the
-                    # group fits, else wherever this one does, said as it moves (`said`).
-                    places = ([p for p in usable if group_mb <= p.slots.budget.free_memory_mb]
-                              if group is not None else usable) or usable
-            if not places and (stated or group_stated):
-                raise NoPlace(f"no host that states a load's memory of {memory_mb} MiB takes "
-                              "it: each is down, or it ran past its limit there")
+        token = next(self._takes)
+        arrived = time.monotonic()
+        what = (f"{group}'s `{kind}`" if group and kind else f"`{kind}`" if kind
+                else f"a job of {memory_mb / 1024:.1f} GiB")
+        #: Since when it has waited for a host's own room, by the clock: None while it doesn't.
+        began: float | None = None
+        try:
+            while True:
+                held, began = self._look(memory_mb, cpus, kind, group, group_mb, stated,
+                                         group_stated, (token, arrived), what, began)
+                if held is not None:
+                    return held
+        finally:
+            self._not_waiting(token)
+
+    def _look(self, memory_mb: int, cpus: int, kind: str | None, group: str | None,
+              group_mb: int, stated: bool, group_stated: bool, take: tuple[int, float],
+              what: str, began: float | None) -> tuple[_Held | None, float | None]:
+        """One look for a place, and a wait where none takes it: the slot it holds, else None,
+        and since when it has waited for a host's own room (`_waiting`). `take` is the job's
+        token and when it came."""
+        token = take[0]
+        avoid = self._avoided()
+        with self._lock:
+            seen = sum(p.slots.ended for p in self.places)
+            pinned = self._groups.get(group) if group is not None else None
+            usable = [p for p in self.places if not p.down and p.name not in avoid
+                      and (kind is not None or p.remote is None)
+                      and memory_mb <= p.slots.budget.free_memory_mb
+                      and p.slots.budget.free_cpus >= 1
+                      and (not stated or (p.remote is not None
+                                          and p.remote.host.load_mb >= memory_mb))
+                      and (not group_stated or (p.remote is not None
+                                                and p.remote.host.load_mb >= group_mb))]
+            places = [p for p in usable if p.name == pinned]
             if not places:
-                try:
-                    self.places[0].slots.refuse_past(memory_mb)
-                except ValueError as exc:
-                    raise NoPlace(str(exc)) from exc
-                raise NoPlace(f"no host takes a job of {memory_mb} MiB: "
-                              + "; ".join(f"{p.name} {p.down}" for p in self.places[1:]))
-            held = next((h for p in self._order(places, kind)
-                         if (h := self._try(p, memory_mb, cpus, kind)) is not None), None)
-            if held is not None:
-                if group is not None:
-                    held.group = group
-                    with self._lock:
-                        self._groups[group] = held.place.name
-                        self._ran_on.setdefault(group, set()).add(held.place.name)
-                        if stated or group_stated:
-                            # Moved for its memory, as an offered read is, never as failed.
-                            self._offered_groups.add(group)
-                return held
+                # Not set yet, or its host can't take this one: set where every job of the
+                # group fits, else wherever this one does, said as it moves (`said`).
+                places = ([p for p in usable if group_mb <= p.slots.budget.free_memory_mb]
+                          if group is not None else usable) or usable
+        if not places and (stated or group_stated):
+            raise NoPlace(f"no host that states a load's memory of {memory_mb} MiB takes "
+                          "it: each is down, or it ran past its limit there")
+        if not places:
+            try:
+                self.places[0].slots.refuse_past(memory_mb)
+            except ValueError as exc:
+                raise NoPlace(str(exc)) from exc
+            raise NoPlace(f"no host takes a job of {memory_mb} MiB: "
+                          + "; ".join(f"{p.name} {p.down}" for p in self.places[1:]))
+        #: The places whose reservation this look itself refused, the host's room read now.
+        fresh: set[str] = set()
+        held = next((h for p in self._order(places, kind)
+                     if (h := self._try(p, memory_mb, cpus, kind, fresh)) is not None), None)
+        if held is not None:
+            if group is not None:
+                held.group = group
+                with self._lock:
+                    self._groups[group] = held.place.name
+                    self._ran_on.setdefault(group, set()).add(held.place.name)
+                    if stated or group_stated:
+                        # Moved for its memory, as an offered read is, never as failed.
+                        self._offered_groups.add(group)
             with self._lock:
-                if sum(p.slots.ended for p in self.places) == seen:
-                    self._lock.wait(timeout=LOOK_AGAIN)
+                held.place.ran_out_at, held.place.refused = None, None
+                held.place.holding += 1
+            self._not_waiting(token)
+            if began is not None:
+                self._tell(f"{what} waited {_for(time.monotonic() - began)} for room, and "
+                           f"was placed on {held.place.name}")
+            return held, None
+        began = self._waiting(places, take, what, began, fresh)
+        with self._lock:
+            if sum(p.slots.ended for p in self.places) == seen:
+                self._lock.wait(timeout=LOOK_AGAIN)
+        return None, began
+
+    def _waiting(self, places: list[Place], take: tuple[int, float], what: str,
+                 began: float | None, fresh: set[str]) -> float | None:
+        """Since when the job has waited for a host's own room, where every place it may go to
+        refused it for its free memory or disk with none of this process's jobs there to end
+        and make room, or None: said once, again on a material change or hourly, and ended as
+        NO ROOM past `room_wait` (mqucifer/print-shop#429). `take` is the job's token and when
+        it came; `fresh` the places whose reservation this look itself refused.
+
+        Raises:
+            NoRoomInTime: Where this look's own reservation was refused on each place, past
+                `room_wait`, or where each ended a wait so before the job came and hasn't taken
+                a job since.
+        """
+        token, arrived = take
+        now = time.monotonic()
+        text = ""
+        told: list[str] = []
+        with self._lock:
+            # Its last reservation's refusal stands until it takes a job: a look that found its
+            # budget held for a moment by another job reserving there read no MemFree.
+            refused = [p for p in places if p.remote is not None and p.refused is not None]
+            # By the jobs placed there alone: another job's hold as it's only reserving isn't
+            # one that will end and make room.
+            mine = not places or len(refused) < len(places) or any(p.holding for p in refused)
+        if mine:
+            # Room may come as a job of this process's ends: a wait like any other.
+            self._not_waiting(token)
+            return None
+        with self._lock:
+            # Ended only where this look's own reservation was refused on each, against the
+            # room it read there now: never on another's refusal while a job reserving there
+            # holds its budget for a moment (mqucifer/print-shop#431's review).
+            own = all(p.name in fresh for p in refused)
+            # A host that ended a wait as NO ROOM before this job came isn't waited for past
+            # one such refusal of its own. A job waiting already as it ran out keeps its own
+            # bound.
+            before = [p.ran_out_at is not None and p.ran_out_at <= arrived for p in refused]
+            ran_out = own and all(before)
+            began = now if began is None else began
+            if own and now - began >= self.room_wait or ran_out:
+                for place in refused:
+                    place.ran_out_at = min(now, place.ran_out_at or now)
+                    self._leave(place, token)
+                said = "; ".join(f"{p.name} {p.refused.needs()}" for p in refused
+                                 if p.refused is not None)
+                why = (f"found no room, as {'each' if len(refused) > 1 else 'it'} had none for "
+                       f"{_for(self.room_wait)} already" if ran_out and now - began < self.room_wait
+                       else f"waited {_for(now - began)} for room")
+                text = (f"{what} ended as NO ROOM: it {why} on "
+                        f"{', '.join(p.name for p in refused)}, the only "
+                        f"{'hosts' if len(refused) > 1 else 'host'} it may be read on: {said}. "
+                        "It isn't read on a host that can't hold it")
+            elif not all(before):
+                # Where each ran out before it came, it looks once more and ends: no wait to say.
+                # Else each job's own line, said once, and again on a material change or hourly.
+                ends = datetime.now(UTC) + timedelta(seconds=self.room_wait - (now - began))
+                for place in refused:
+                    assert place.refused is not None
+                    found = place.refused
+                    last = place.waits.get(token)
+                    if last is not None and now - last.at < SAY_AGAIN \
+                            and found.disk == last.disk and found.need_mb == last.need_mb \
+                            and abs(found.free_mb - last.free_mb) < MATERIAL_MB:
+                        continue
+                    line = (f"{what} waits for room on {place.name}: it {found.needs()}. It's "
+                            f"read there once there's room, or ends as NO ROOM at {ends:%H:%M} "
+                            "UTC")
+                    place.waits[token] = _Wait(line, now, found.free_mb, found.need_mb,
+                                               found.disk)
+                    told.append(line)
+        if text:
+            self._tell(text)
+            raise NoRoomInTime(text)
+        for line in told:
+            self._tell(line, keep=False)
+        return began
+
+    def _leave(self, place: Place, token: int) -> bool:
+        """The job `token` waits no more for `place`'s room: its line goes, and whether it had
+        one. Under the lock."""
+        return place.waits.pop(token, None) is not None
+
+    def _not_waiting(self, token: int) -> None:
+        """The job `token` waits for no host's room now: where that ends a wait's line, it's
+        told, with nothing to say (`on_said`)."""
+        with self._lock:
+            gone = [self._leave(place, token) for place in self.places]
+        if any(gone):
+            self._tell("", keep=False)
+
+    def _tell(self, text: str, keep: bool = True) -> None:
+        """A line of a wait, said (`on_said`): kept in the budget line too, unless `keep` is
+        False, as a wait's own line is while it lasts (`waiting`). An empty one says only that
+        a wait's line went."""
+        if keep:
+            self._said(text)
+        if self.on_said is not None:
+            with contextlib.suppress(Exception):
+                self.on_said(text)
+
+    def waiting(self) -> list[str]:
+        """The line of each job waiting for a host's room now, by host, as each was last said
+        (mqucifer/print-shop#429)."""
+        with self._lock:
+            return [w.line for p in self.places for w in p.waits.values()]
 
     def _avoided(self) -> set[str]:
         """The hosts this thread's job ran past its limit on: it isn't placed there again."""
@@ -483,6 +707,8 @@ class Pool:
                     continue
                 offered = dataclasses.replace(job, memory=f"{memory_mb}m", offered=met)
                 there = f"{place.name}'s {memory_mb / 1024:.1f} GiB"
+                with self._lock:
+                    place.holding += 1
                 try:
                     done = place.remote.run(offered, cores, reserved)
                 except HostLost as exc:
@@ -509,6 +735,7 @@ class Pool:
                     place.remote.release(reserved)
                     place.slots.let_go(memory_mb, int(host.CPUS), cores)
                     with self._lock:
+                        place.holding -= 1
                         self._lock.notify_all()
                 with self._lock:
                     place.placed += 1
