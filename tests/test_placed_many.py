@@ -445,7 +445,10 @@ def test_done_takes_a_whole_assembly_need_and_reads_it_once_a_part(
             one = entry(part, degrees)
             one["file"] = f"references/{file}"
             parts.append(one)
-    (run.work / "table.json").write_text(json.dumps({"parts": parts}))
+    # Each goes on from above: with no joints, nothing else gives a step its way on, and a step
+    # with none sends the run back (mqucifer/print-shop#434).
+    order = [{"parts": [one["name"]], "way": "-z"} for one in parts]
+    (run.work / "table.json").write_text(json.dumps({"parts": parts, "steps": order}))
     ending = run.drive()
     events = [e for e in transcript.events_of(run.session.events) if e["kind"] == "tool"]
     done = [e for e in events if e["name"] == "done"][-1]
