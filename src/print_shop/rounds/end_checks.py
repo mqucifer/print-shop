@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import json
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -182,6 +182,25 @@ class Checked:
     #: and the reading says which to move. That's never a way it can't tell, as copies would go
     #: unread: it fails (mqucifer/print-shop#343).
     refused: bool = False
+    #: The solids `fit-on` moved, where the moving file is a given reference of several: a
+    #: piece of an orchestrated object slid as one body (mqucifer/print-shop#434). 0 otherwise.
+    pieces: int = 0
+
+    @property
+    def one_body(self) -> str:
+        """Where a given file of several pieces was slid as one body: that the order its
+        pieces go on in is the assembly run's to read, and isn't read here."""
+        if not self.pieces:
+            return ""
+        return (
+            f"`{self.way.moving}` is {self.pieces} pieces in one file, and `fit-on` slid them as "
+            "one body. Whether that's how it goes on depends on the order its pieces go together "
+            "in, each against what's in place by then, which this run doesn't read. An assembly "
+            "run reads that order where its assembly file names each piece as a part of its own, "
+            "its own file (mqucifer/print-shop#434); one file of several pieces is moved as one "
+            "body there too. A place on a printed arm of this run's own that bends over its "
+            "limit still doesn't pass"
+        )
 
     def failing(self, accepted: Sequence[str] = ()) -> list[Place]:
         """The places that fail, less those a person accepted for their pair of files."""
@@ -203,6 +222,7 @@ class Checked:
             "why": self.why,
             "unsure": self.unsure,
             "refused": self.refused,
+            "pieces": self.pieces,
             "places": [
                 {k: v for k, v in place.__dict__.items() if k != "numbers"}
                 | {"would_pass": place.numbers.get("would_pass")}
@@ -484,49 +504,139 @@ def _place(
             "its depth isn't across x, y or z, and `bend` takes a push along one of them"
         )
         return
-    for k, file in enumerate((place.file, way.moving)):
-        if file.startswith(holds.REFERENCES):
+    # Each placement is by the name it's read by (mqucifer/print-shop#343): the moving part's is
+    # `fit-on`'s `moving`.
+    sides = [
+        Side(place.file, place.read_as or place.file),
+        Side(way.moving, moving_as or way.moving, moves=True),
+    ]
+    found = arm_bent(
+        box,
+        sides,
+        place,
+        way.along,
+        placed or {},
+        lambda file: [(on_bed.get(file) or "-z")[1]],
+        where,
+        kept,
+        name,
+        bend_given=False,
+    )
+    place.no_arm += found.no_arm
+    if not found.command:
+        return
+    place.arm_file, place.arm, place.command = found.file, found.arm, found.command
+    place.verdict, place.why, place.numbers = found.verdict, found.why, found.numbers
+    if found.verdict == "OK":
+        place.status = TAKES
+    elif found.verdict == "FAIL":
+        # Whatever pushes past it, printed or given: the printed arm is over its limit.
+        place.status = OVER
+    else:
+        place.status = fallback
+
+
+@dataclass(frozen=True)
+class Side:
+    """A file of the two at a place: the file, the name `fit-on` read it by, and whether it's
+    the part that moves."""
+
+    file: str
+    copy: str
+    moves: bool = False
+
+
+@dataclass
+class Bent:
+    """The arm at a place, and `bend`'s reading of it: the worst, where it's read at several
+    layers. No command where no arm was found, with why on each file."""
+
+    file: str = ""
+    arm: dict[str, Any] = field(default_factory=dict)
+    command: str = ""
+    verdict: str = ""
+    why: str = ""
+    numbers: dict[str, Any] = field(default_factory=dict)
+    layers: str = ""
+    #: Each layers axis read and its verdict, where it's read at more than one.
+    every: list[dict[str, str]] = field(default_factory=list)
+    no_arm: list[str] = field(default_factory=list)
+
+
+def _worse(verdict: str) -> int:
+    """How bad a `bend` verdict is, worst first: over the limit, then no answer, then `OK`."""
+    return 0 if verdict == "FAIL" else 2 if verdict == "OK" else 1
+
+
+def arm_bent(
+    box: Box,
+    sides: Sequence[Side],
+    place: Place,
+    along: str,
+    placed: dict[str, Any],
+    layers: Callable[[str], Sequence[str]],
+    where: Path,
+    kept: Path,
+    name: str,
+    bend_given: bool,
+) -> Bent:
+    """The arm at a place, looked for on each file of `sides` in turn, and `bend` on the first
+    found: the end checks' reading, and an assembly run's steps' (mqucifer/print-shop#434), one
+    function with their two differences said.
+
+    - `bend_given`: whether a file under `references/` is looked at. The end checks never bend a
+      given file as PETG, a bought part being something else; an assembly run's given parts are
+      each a printed part another run approved, and are.
+    - `layers`: a file's layers axes to bend it at. The end checks give the one `on_bed` says;
+      the steps give the one its print pose records, or every axis where none does, and the
+      worst reading is taken, so no axis the model names makes a bend pass.
+
+    `along` is the moving part's way out: in its own file the place is back along it by its
+    `out_mm`. `placed` is each file `fit-on` read placed: the place is turned back into the
+    file's own frame, where `arm` and `bend` read it."""
+    found = Bent()
+    for side in sides:
+        if side.file.startswith(holds.REFERENCES) and not bend_given:
             continue
         corners = [list(place.box[0]), list(place.box[1])]
-        if k == 1:
+        if side.moves:
             # The place is where the part was `out_mm` out: in the part's own file it's back
             # along its way out by that much.
-            axis = AXES.index(way.along[1])
-            back = (1 if way.along[0] == "+" else -1) * place.out_mm
+            axis = AXES.index(along[1])
+            back = (1 if along[0] == "+" else -1) * place.out_mm
             for corner in corners:
                 corner[axis] -= back
         across = place.across
-        # Each placement is by the name it's read by (mqucifer/print-shop#343): the moving
-        # part's is `fit-on`'s `moving`.
-        copy = (moving_as or file) if k == 1 else (place.read_as or file)
-        if copy in (placed or {}):
-            corners, across = own_frame(corners, across, (placed or {})[copy])
+        if side.copy in placed:
+            corners, across = own_frame(corners, across, placed[side.copy])
             if not across:
-                place.no_arm.append(
-                    f"on `{file}`: its push isn't along an axis of the file as it's built, "
+                found.no_arm.append(
+                    f"on `{side.file}`: its push isn't along an axis of the file as it's built, "
                     "and `bend` takes a push along one of them"
                 )
                 continue
-        found = _find_arm(box, file, corners, across, where)
-        if not found.get("found"):
-            place.no_arm.append(f"on `{file}`: {found.get('why') or 'no arm was found'}")
+        arm = _find_arm(box, side.file, corners, across, where)
+        if not arm.get("found"):
+            found.no_arm.append(f"on `{side.file}`: {arm.get('why') or 'no arm was found'}")
             continue
-        layers = (on_bed.get(file) or "-z")[1]
-        place.arm_file, place.arm = file, found
-        place.command = bend_command(file, found, place.depth_mm, layers)
-        reading = _read(box, name, place.command, ["OK"], where, kept)
-        record = reading.record or {}
-        place.verdict = reading.verdict
-        place.why = str(record.get("why") or reading.why)[:WHY_CHARS]
-        place.numbers = dict(record.get("numbers") or {})
-        if reading.passed:
-            place.status = TAKES
-        elif reading.verdict == "FAIL":
-            # Whatever pushes past it, printed or given: the printed arm is over its limit.
-            place.status = OVER
-        else:
-            place.status = fallback
-        return
+        axes = list(dict.fromkeys(layers(side.file)))
+        for layer in axes:
+            command = bend_command(side.file, arm, place.depth_mm, layer)
+            label = name if len(axes) == 1 else f"{name}-{layer}"
+            reading = _read(box, label, command, ["OK"], where, kept)
+            record = reading.record or {}
+            verdict = reading.verdict if not reading.passed else "OK"
+            found.every.append({"layers": layer, "command": command, "verdict": verdict})
+            if found.command and _worse(verdict) >= _worse(found.verdict):
+                continue
+            found.file, found.arm, found.command, found.layers = side.file, arm, command, layer
+            found.verdict = verdict
+            found.why = str(record.get("why") or reading.why)[:WHY_CHARS]
+            found.numbers = dict(record.get("numbers") or {})
+        if len(axes) < 2:
+            found.every = []
+        return found
+    return found
 
 
 def copies(box: Box, found: list[Way], where: Path) -> list[Way]:
@@ -565,6 +675,9 @@ def read(
         checked.append(one)
         if reading.verdict != "BLOCKED":
             continue
+        solids = numbers.get("moving_solids")
+        if way.moving.startswith(holds.REFERENCES) and isinstance(solids, int) and solids > 1:
+            one.pieces = solids
         for k, read_place in enumerate(numbers.get("places") or []):
             place = Place(
                 k,
@@ -733,6 +846,8 @@ def said(
             if one.unsure
             else "DOESN'T PASS"
             if failing or one.refused
+            else "for the assembly run to read"
+            if one.pieces and any(p.status == PERSON for p in one.places)
             else "for a person to judge"
             if any(p.status == PERSON for p in one.places)
             else "accepted by a person"
@@ -745,6 +860,8 @@ def said(
             f"from {way.source}" + (f", {way.at_pause}" if way.at_pause else "") + f", {mark}: "
             f"`{way.command}` reads {one.verdict or 'no verdict'}: {one.why}"
         )
+        if one.one_body:
+            lines.append(f"  {one.one_body}.")
         shown = failing if only_failing else one.places
         lines += [place_said(way, place, accepted) for place in shown]
     if not only_failing:

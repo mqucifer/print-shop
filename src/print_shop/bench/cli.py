@@ -687,6 +687,17 @@ def parser() -> Parser:
         "could meet, where its file is in --onto too",
     )
     fit.add_argument(
+        "--with",
+        dest="moving_with",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="PART",
+        help="with --placed: other parts of the assembly that move with MOVING as one body, a "
+        "sub-assembly put together first: each part's own file, where it sits. They're never read "
+        "as what it goes onto",
+    )
+    fit.add_argument(
         "--along",
         required=True,
         type=_way,

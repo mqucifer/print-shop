@@ -173,6 +173,8 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "from_clear",
         "from_mm",
         "moving",
+        "moving_solids",
+        "moving_with",
         "onto",
         "placed",
         "places",
@@ -1028,6 +1030,10 @@ SHAPES: dict[str, dict[str, Any]] = {
             closed=True,
         ),
         "moving": TEXT,
+        # The solids that moved, and the parts that moved with it as one body, a sub-assembly
+        # (mqucifer/print-shop#434).
+        "moving_solids": NUMBER,
+        "moving_with": Rows(TEXT),
         # The stretches of the way read every `step_mm` where `--step` isn't given, from how far
         # out to how far (mqucifer/print-shop#430).
         "near_mm": Rows(Vector(2, NUMBER, ("from", "to"))),

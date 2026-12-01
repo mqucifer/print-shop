@@ -801,6 +801,9 @@ CREATE TABLE IF NOT EXISTS assemblies (
     made TEXT NOT NULL,
     met INTEGER NOT NULL,
     approval INTEGER,
+    -- The order its parts go together in, each step read against what's in place
+    -- (mqucifer/print-shop#434), or why none works.
+    steps TEXT,
     at TEXT NOT NULL,
     PRIMARY KEY (run, round)
 );
@@ -863,6 +866,8 @@ ADDED = (
     # The reasoning effort the run's alias sends, read through LiteLLM, or `unknown`, and how.
     ("runs", "reasoning_effort", "TEXT"),
     ("runs", "reasoning_effort_from", "TEXT"),
+    # An assembly run's steps (mqucifer/print-shop#434).
+    ("assemblies", "steps", "TEXT"),
     # Who gave intake's answers (mqucifer/print-shop#53): empty from before it was asked.
     ("questions", "answered_by", "TEXT"),
     # A part file the model set aside as no need reading it, with no command
@@ -1391,7 +1396,7 @@ class DesignLedger:
         with self._open() as db:
             db.execute(
                 "INSERT OR REPLACE INTO assemblies (run, round, at_call, assembly, assembly_sha, "
-                "given, placed, made, met, at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "given, placed, made, met, steps, at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run,
                     round_n,
@@ -1402,6 +1407,7 @@ class DesignLedger:
                     _json(facts["placed"]) if facts.get("placed") is not None else None,
                     _json(facts["made"]),
                     int(bool(facts["met"])),
+                    _json(facts["steps"]) if facts.get("steps") is not None else None,
                     now(),
                 ),
             )

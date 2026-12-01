@@ -70,6 +70,7 @@ from print_shop.rounds import (
 )
 from print_shop.rounds import request as forms
 from print_shop.rounds import standing as glass_checks
+from print_shop.rounds import steps as assembly_steps
 from print_shop.rounds.box import Box, Gone, Ran
 from print_shop.rounds.judge import SPONSOR, STAND_IN
 from print_shop.rounds.ledger import DesignLedger, now
@@ -4099,6 +4100,38 @@ class Run:
                 )
         end_failed = any(one.fails(list(accepted)) for one in ends)
         met = met and not end_failed
+        # An assembly run's steps: the order its parts go together in, each step's way on read
+        # against what's in place by then (`steps.py`, mqucifer/print-shop#434). A step that
+        # doesn't go on is never in it, and where no order works the run is sent back, as for
+        # any check that doesn't pass.
+        order: assembly_steps.Order | None = None
+        if met and given is not None:
+            judged = folder / "judged"
+            # Each given part's layers as its print pose records them, never the model's word.
+            approved = [(one.file, one.approved_in) for one in given.given]
+            poses = assembly_steps.print_poses(approved, judged, self.ledger)
+            order = assembly_steps.find(
+                self.box, judged, folder / "steps", given.assembly, poses
+            )
+            (folder / "steps.json").write_text(
+                json.dumps(order.plain(), indent=1), encoding="utf-8"
+            )
+            self._stood(
+                judge.Standing(
+                    assembly_steps.CHECK,
+                    given.assembly,
+                    "the order of steps",
+                    order.status == assembly_steps.WORKS,
+                    order.status == assembly_steps.UNSURE,
+                    order.status,
+                    " ".join(assembly_steps.said(order)[:1])[:600],
+                    {"readings": order.readings, "steps": len(order.steps)},
+                ),
+                "done",
+                judged,
+            )
+        steps_failed = order is not None and order.status == assembly_steps.SENT_BACK
+        met = met and not steps_failed
         files = paths.snapshot(self.work)
         diff = self._diff(folder)
         (folder / "diff.patch").write_text(diff, encoding="utf-8")
@@ -4133,6 +4166,7 @@ class Run:
                 placed=[one.plain() for one in placed_read] if placed_read else None,
                 made=part,
                 met=met,
+                steps=order.plain() if order is not None else None,
             )
         reply = self._said_of(judgement, wanted, met, standing, clashes)
         if assembly_wrong:
@@ -4140,6 +4174,13 @@ class Run:
         elif given is not None and judgement.met:
             others = sorted(self._references())
             reply += "\n" + "\n".join(_assembly_said(given, placed_read, others))
+            if order is not None:
+                said_steps = [f"{assembly_steps.HEADING}:", *assembly_steps.said(order)]
+                if steps_failed:
+                    said_steps.append(assembly_steps.SENT_BACK_SAID)
+                reply += "\n" + "\n".join(said_steps)
+        if steps_failed:
+            reply = reply.replace(OWN_CHECKS_DIDNT, assembly_steps.DIDNT)
         if only_faults:
             reply = reply.replace(OWN_CHECKS_DIDNT, "and a fault named to fix first still stands.")
         if faults_read:
@@ -4188,6 +4229,7 @@ class Run:
                 "unplaced": unplaced,
                 "assembly": given,
                 "placed": placed_read,
+                "steps": order,
             }
             self.state.end_sent = None
             return self._stop_for_approval(
@@ -4196,6 +4238,21 @@ class Run:
         if end_failed:
             return self._end_sent_back(reply, detail, ends, on_bed)
         return self._next_round(reply, detail)
+
+    def _steps_failing(self) -> list[str]:
+        """The latest `done`'s order of an assembly's steps, where it sent the run back: at the
+        top of an ask's question, so a person sees it (mqucifer/print-shop#434)."""
+        kept = sorted((self.folder / "rounds").glob("*/steps.json"))
+        if not kept:
+            return []
+        try:
+            read = json.loads(kept[-1].read_text(encoding="utf-8"))
+        except ValueError:
+            return []
+        if read.get("status") != assembly_steps.SENT_BACK:
+            return []
+        heading = f"## {assembly_steps.HEADING}: as the last `done` read it, it doesn't pass"
+        return [heading, "", *[str(line) for line in read.get("said") or []], ""]
 
     def _end_accepted(self) -> dict[str, dict[str, Any]]:
         """Each failing pair of files a person accepted at an ask that showed the end checks."""
@@ -4812,9 +4869,17 @@ class Run:
             sheet = stop / "sheet.png"
             sheet.write_bytes(image)
         (stop / "closing.md").write_text(closing + "\n", encoding="utf-8")
+        order: assembly_steps.Order | None = delivered.get("steps")
         lines = [
             f"# Round {self.state.round}: every need passed its check. It isn't approved yet.",
             "",
+            # An order that couldn't be told leads, before anything that passed
+            # (mqucifer/print-shop#434).
+            *(
+                [f"## {assembly_steps.UNTOLD}", "", *assembly_steps.said(order), ""]
+                if order is not None and order.status == assembly_steps.UNSURE
+                else []
+            ),
             f"The sheet: {sheet}" if sheet else f"The sheet couldn't be made: {why_not}",
             "",
             "## What the model said",
@@ -4834,6 +4899,12 @@ class Run:
                 lines += [f"- `{one.command}`: {one.why}" for one in delivered["placed"]]
             others = sorted(self._references())
             lines += ["", assembled.not_read_on_given(given, others)]
+        if order is not None:
+            # A picture a step, and the steps beside the assembly file, at the stop.
+            judged = folder / "judged"
+            order.pictures = assembly_steps.draw(self.box, judged, order, stop / "steps")
+            assembly_steps.keep(order, judged, stop)
+            lines += ["", *assembly_steps.at_stop(order)]
         lines += [
             "",
             "## Every file to be printed, by `thin`, whatever the needs say",
@@ -5765,6 +5836,7 @@ class Run:
                 "",
             ]
         lines += [draft["question"], ""]
+        lines += self._steps_failing()
         lines += self._eyes_said(draft)
         if about:
             lines += [about, ""]
