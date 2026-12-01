@@ -68,7 +68,8 @@ standing and placed by the one turn about z, exactly where it is, and by its `at
 `load/bowed*` (mqucifer/print-shop#356): a leg 20 x 10, straight for 40 mm and then curving
 25 mm over 80 on a B-spline tangent to it, bowing at 45° to its layers; a bar 120 x 20 x 10
 lofted through 9 sections bowing 25 mm along its layers, its flat sides B-spline as a loft makes
-them; and the leg bowing along its layers with a notch 6 x 4 in its flat side.
+them; and the leg bowing along its layers with a notch 6 x 4 in its flat side. The lofted bar
+printed with a box round its middle, as round a latch, of 4 walls or 50% (mqucifer/print-shop#441).
 
 `load/web*` (mqucifer/print-shop#363): two round bosses 12 across and 20 tall, 40 apart, joined
 by a web 1.75 thick, and 2.0 thick.
@@ -1172,6 +1173,8 @@ LEG_STRAIGHT, LEG_RISE, LEG_RUN, BOW = 40.0, 25.0, 80.0, 25.0
 NOTCH_AT, NOTCH_LONG, NOTCH_DEEP = 77.0, 6.0, 4.0
 #: Where each bowed bar is loaded: along x, over the middle of its section there.
 BOWED_AT = 110.0
+#: The box round the lofted bar's middle, 20 mm along it, past it every other way, in mm.
+LATCH_BOX = [[50.0, -1.0, -1.0], [70.0, BEAM_W + 1, BOW + BEAM_T + 1]]
 
 
 def bowed_leg(tilt: float) -> Part.Shape:
@@ -1251,6 +1254,14 @@ def bowed() -> None:
         for kind, extra in (("", {}), ("printed-", {"print": {**PRINT, "walls": 2, "infill": 20}})):
             row = {"name": "bar", "file": f"{name}.step", "layers": "z", **extra}
             assembly(out / f"{kind}{name}.json", [row], held=wall)
+    # The lofted bar with a box round its middle, as a joint's latch has one, of 4 walls or
+    # 50% (mqucifer/print-shop#441): OCCT's 2D cut of its core inside 4 walls kept strips of
+    # its shells, and the box's walls were held over the whole layer, far from the box.
+    for kind, given in (("walls", {"walls": 4}), ("infill", {"infill": 50})):
+        region = {"name": "latch", "box": LATCH_BOX, **given, "why": "round its latch"}
+        row = {"name": "bar", "file": "bowed-up.step", "layers": "z",
+               "print": {**PRINT, "walls": 2, "infill": 20, "regions": [region]}}
+        assembly(out / f"printed-bowed-up-{kind}.json", [row], held=wall)
     (out / "bowed-at.json").write_text(json.dumps(at))
 
 

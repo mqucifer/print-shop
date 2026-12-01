@@ -287,12 +287,16 @@ def layer_core(
     inner, outline = _inside_walls(part, layers, at, walls)
     if outline == 0:
         return None
-    inner = opened(inner, open_by, layers)
+    # As polygons, each `POLYGON` from its curves at most (`_polygonal`): OCCT's 2D cut of a
+    # face bounded by offset curves, the area inside 4 walls of a lofted bar's B-spline sides,
+    # by its shells kept strips 0.43 mm across of what they take, and the same faces cut as
+    # polygons were GEOS's to 0.003 mm (mqucifer/print-shop#441).
+    inner = [_polygonal(f) for f in opened(inner, open_by, layers)]
     left = Part.makeCompound(inner) if inner else None
     if margin > 0 and left is not None:
         # The shells' own, grown across the layer as Orca grows them (`_exposed`).
         for taken in _exposed(part, layers, at, top, bottom, up, margin):
-            left = left.cut(taken)
+            left = left.cut(Part.makeCompound([_polygonal(f) for f in taken.Faces]))
         return (left if left.Area > 1e-9 else None), outline
     for along in (top * up, -bottom * up):
         if along == 0 or left is None:

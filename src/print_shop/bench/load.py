@@ -1038,8 +1038,10 @@ class _Model:
             # The mesh held to Orca's layers, or nothing is read (mqucifer/print-shop#363's
             # review: computed and never enforced, a part would read stronger than printed).
             # And its rings themselves, held to OCCT's B-rep, apart from them (the review: the
-            # band check's "Orca's" side is the same rings, so it can't see them wrong).
-            rings = layered.against_brep()
+            # band check's "Orca's" side is the same rings, so it can't see them wrong). A
+            # region's rings where they're read: within it, and as far round it as an element
+            # read by them reaches (mqucifer/print-shop#441).
+            rings = layered.against_brep(classify.reach_of(own, layered.layers))
             wrong = bands.fails() or rings.fails()
             if wrong is not None:
                 raise NoAnswer(
@@ -1058,6 +1060,7 @@ class _Model:
             for c in np.unique(read.cells):
                 cell = layered.cells[int(c)]
                 in_cell = read.cells == c
+                own_rings = rings.cells.get(cell.name, rings)
                 said.append({
                     **infill.core(cell.settings, part.material).said(),
                     "cell": cell.name,
@@ -1112,12 +1115,15 @@ class _Model:
                     "faces": skin_layer.triangles, "part_wedges": len(skin_layer.wedges),
                     "band_short_pct": round(100 * bands.short, 2),
                     "band_over_pct": round(100 * bands.over, 2),
-                    "rings_layers": rings.layers,
-                    "rings_farthest_mm": round(rings.farthest_mm, 4),
-                    "rings_area_pct": round(rings.area_pct, 3),
-                    "rings_apart_mm": round(rings.apart_mm, 5),
-                    "rings_area_of_bound": round(rings.area_of_bound, 3),
+                    # Its own rings' figures: a region's within it (`Layered.place`).
+                    "rings_layers": own_rings.layers,
+                    "rings_farthest_mm": round(own_rings.farthest_mm, 4),
+                    "rings_area_pct": round(own_rings.area_pct, 3),
+                    "rings_apart_mm": round(own_rings.apart_mm, 5),
+                    "rings_area_of_bound": round(own_rings.area_of_bound, 3),
                     "rings_unchecked": rings.unchecked,
+                    "rings_reach_mm": None if own_rings.reach_mm is None
+                    else round(own_rings.reach_mm, 3),
                 })
             self.printed_cells[part.name] = said
         self.element_step = steps
@@ -5609,8 +5615,11 @@ def _as_printed(assembly: Assembly, report: Report, printed: dict[str, list[dict
                 f"{cell['band_short_pct']:.1f}% of a band at most, within "
                 f"{100 * as_printed.SHORT:.0f}%, and over by {cell['band_over_pct']:.1f}%, "
                 f"within {100 * as_printed.AGREE:.0f}%"
-                + (f"; its layers' rings OCCT's on its B-rep at {cell['rings_layers']} layers "
-                   f"within {cell['rings_farthest_mm']:.3f} mm at the farthest, held to "
+                + (f"; its layers' rings OCCT's on its B-rep at {cell['rings_layers']} layers"
+                   + (f", within its region and {cell['rings_reach_mm']:g} mm round it, as far "
+                      "as an element read by them reaches," if cell.get("rings_reach_mm")
+                      is not None else "")
+                   + f" within {cell['rings_farthest_mm']:.3f} mm at the farthest, held to "
                    f"{classify.RINGS_FARTHEST_MM:g} mm, their areas apart "
                    f"{cell['rings_area_of_bound']:.2f} of what that gap all round would make, "
                    f"held to 1, {cell['rings_apart_mm']:.4f} mm on the mean and "

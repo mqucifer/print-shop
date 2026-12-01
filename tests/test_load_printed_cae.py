@@ -310,6 +310,63 @@ def test_a_read_whose_layer_rings_are_wrong_is_refused(cae: Any) -> None:
     assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
 
 
+def bowed_up_at(cae: Any) -> str:
+    """Where the lofted bar is loaded, over the middle of its section at x 110."""
+    work: Path = cae.work
+    at = json.loads((work / "load/bowed-at.json").read_text())["bowed-up"]
+    return ",".join(f"{v:g}" for v in at)
+
+
+@pytest.mark.parametrize(("kind", "walls", "density"), [("walls", 4, 20), ("infill", 2, 50)])
+def test_a_bar_with_a_box_round_its_latch_reads_as_printed_the_box_s_rings_where_read(
+    cae: Any, kind: str, walls: int, density: int,
+) -> None:
+    """mqucifer/print-shop#441: the lofted bar, its sides B-spline, with a box round its
+    middle as round a latch, of 4 walls or 50%, reads as printed, OK, with the box's own
+    figures. With 4 walls it was refused, its rings 0.43 mm from OCCT's: OCCT's 2D cut of its
+    core inside 4 walls, bounded by offset curves, kept strips of its shells, where the same
+    faces cut as polygons were GEOS's; and the box's walls were held over the whole layer, where
+    no element is read by them. Each cell's rings are held where they're read: the part's own
+    over the whole layer, the box's 4 walls within the box and as far round it as an element
+    read by them reaches, and the box's 50%, rings the part's own, with the part's."""
+    answer = forced(cae, "unrefined", "load", f"load/printed-bowed-up-{kind}.json",
+                    "--weight", "1", "--at", bowed_up_at(cae))  # fmt: skip
+    assert answer.verdict == "OK" and answer.code == 0, answer.text
+    cells = {c["cell"]: c for c in answer.numbers["printed"]["bar"]}
+    assert set(cells) == {"latch", "the part"}
+    latch, own = cells["latch"], cells["the part"]
+    assert latch["walls_mm"] == pytest.approx(as_printed.wall_thickness(walls, 0.45, 0.2),
+                                              abs=1e-3)  # fmt: skip
+    assert own["walls_mm"] == pytest.approx(as_printed.wall_thickness(2, 0.45, 0.2), abs=1e-3)
+    cores = {c["cell"]: c for c in answer.numbers["parts"]["bar"]["cores"]}
+    assert cores["latch"]["density_pct"] == density and cores["the part"]["density_pct"] == 20
+    # The box holds 20 mm of the bar's 120 along it, and its core is its own.
+    assert 0 < latch["core_mm3"] < own["core_mm3"], (latch, own)
+    for cell in (latch, own):
+        held_to_its_layers(cell)
+        assert cell["rings_unchecked"] is None, cell
+        assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
+        assert cell["rings_area_of_bound"] <= 1, cell
+    assert own["rings_layers"] >= classify.RINGS_SAMPLES - 1 and own["rings_reach_mm"] is None
+    if walls == 2:
+        assert latch["rings_reach_mm"] is None, latch
+    else:
+        assert latch["rings_layers"] >= 1 and latch["rings_reach_mm"] > 0, latch
+        assert "within its region and" in answer.text, answer.text
+
+
+def test_a_bar_with_a_box_whose_mesh_is_shifted_is_refused(cae: Any) -> None:
+    """mqucifer/print-shop#441: the check holds each cell's rings where they're read, never
+    looser. The lofted bar with its box of 4 walls, the mesh its layers' rings are read from
+    moved `load_forced.SHIFT_MM` across its layers, as a mesh that doesn't hold to its B-rep:
+    its core the same in area, so the band check can't see it, and the rings check refuses
+    it."""
+    shifted = forced(cae, "shifted-mesh", "load", "load/printed-bowed-up-walls.json",
+                     "--weight", "1", "--at", bowed_up_at(cae))  # fmt: skip
+    assert shifted.verdict == "NO ANSWER", shifted.text
+    assert "core rings" in shifted.text and "OCCT's on its B-rep" in shifted.text, shifted.text
+
+
 #: How near the iterative solver, balanced to `load.RESIDUAL`, reads a planted part to the
 #: direct one: a part in a hundred thousand, as at 1e-6 the 2-20 beam and the joined halves
 #: read every figure the same as direct to all six it prints (the Sponsor's choice on

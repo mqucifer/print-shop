@@ -34,6 +34,9 @@ Nothing here changes how the bench reads anything else.
 - `wrong-rings`: each layer's core rings, as GEOS reads them from the mesh Orca slices, made
   0.1 mm smaller all round, as a wrong reading of them would be, which the band check, held
   to those same rings, can't see (mqucifer/print-shop#363's review);
+- `shifted-mesh`: the part's mesh each layer's core rings are read from, as Orca slices it,
+  moved `SHIFT_MM` across its layers, its regions' left where they are: its core the same in
+  area, so the band check can't see it (mqucifer/print-shop#441);
 - `mitred`: every square edge's wedges mitred, unrefined, the reference at an edge across the
   stress where the mitre stands, as at `load`'s own mesh;
 - `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
@@ -80,6 +83,8 @@ import FreeCAD  # noqa: E402
 load: Any = importlib.import_module("bench.load")
 main = importlib.import_module("bench.cli").main
 FORCED = "forced by the test, which reads the curved mesh beside this"
+#: How far `shifted-mesh` moves the mesh Orca slices, in mm: past `classify.RINGS_FARTHEST_MM`.
+SHIFT_MM = 0.1
 
 mode, given = sys.argv[1], sys.argv[2:]
 if given[:1] in (["--keep-meshes"], ["--meshes"]):
@@ -224,6 +229,20 @@ elif mode == "wrong-rings":
         return slices.rings_of(shape.buffer(-0.1))
 
     slices.layer_rings = shrunk
+elif mode == "shifted-mesh":
+    slices = importlib.import_module("bench.slices")
+    right = slices.layer_rings
+    moved: dict[int, tuple[Any, Any]] = {}
+
+    def shifted(mesh: Any, *args: Any, **kwargs: Any) -> Any:
+        # Kept with the mesh it's moved from, so that one's id is never another's.
+        if id(mesh) not in moved:
+            points = mesh.points.copy()
+            points[:, next(a for a in range(3) if a != mesh.axis)] += SHIFT_MM
+            moved[id(mesh)] = (mesh, slices.Mesh(points, mesh.triangles, mesh.axis))
+        return right(moved[id(mesh)][1], *args, **kwargs)
+
+    slices.layer_rings = shifted
 elif mode == "straight":
     solve = load._Model.solve
 

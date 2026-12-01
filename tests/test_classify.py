@@ -355,3 +355,46 @@ def test_a_parts_rings_are_held_to_the_b_rep_by_their_farthest_gap_and_its_area(
     assert lost.fails() is not None and "on the mean" in str(lost.fails())
     assert classify.RingsCheck(12, 0.1, 0.4, None, 0.1, 2.5).fails() is not None
     assert classify.RingsCheck(12, 0.03, 0.4, None, 0.03, 1.2).fails() is not None
+
+
+def test_a_region_s_rings_are_held_where_they_re_read_as_tight_as_the_whole_layer() -> None:
+    """mqucifer/print-shop#441: a region's rings are held within its place, not over the whole
+    layer, where nothing is read by them. A piece one side keeps and the other doesn't, far
+    from the place, isn't held there; the same piece within it is refused, as over the whole
+    layer. And within it each outline is its own, never the place's edge, where both are cut
+    alike: rings 0.05 mm small all round the place's core are refused by their farthest gap and
+    by their areas, past what 0.04 mm all round its own outline would make."""
+    import shapely
+
+    core = shapely.box(0, 0, 100, 20)
+    sliver = shapely.box(80, 5, 80.5, 15)
+    ours, theirs = core.difference(sliver), core
+    place = shapely.box(10, -5, 30, 25)
+    held = classify._Held()
+    held.add(ours, theirs, place)
+    assert held.check("latch", 5.0).fails() is None
+    whole = classify._Held()
+    whole.add(ours, theirs, None)
+    assert whole.check(None, None).fails() is not None
+    near = classify._Held()
+    near.add(ours, theirs, shapely.box(70, -5, 90, 25))
+    assert near.check("latch", 5.0).fails() is not None
+    # A core inside the place all round, its rings small by 0.05 mm: its own outline only.
+    inner = shapely.box(15, 5, 25, 15)
+    small = classify._Held()
+    small.add(inner.buffer(-0.05, join_style="mitre"), inner, place)
+    found = small.check("latch", 5.0)
+    assert found.farthest_mm == pytest.approx(0.05 * math.sqrt(2), rel=1e-6)
+    assert found.area_of_bound == pytest.approx((100 - 9.9**2) / (40 * 0.04), rel=1e-6)
+    said = classify.RingsCheck(12, 0.0, 0.0, None, cells={"the part": classify._Held().check(
+        None, None), "latch": found}).fails()  # fmt: skip
+    assert said is not None and "for latch's settings, within it and 5 mm round it" in said
+
+
+def test_an_element_reaches_its_corners_farthest_apart_across_its_layers() -> None:
+    """mqucifer/print-shop#441: how far past its section's middle an element read by its cell
+    may reach, by its corners across its layers, along z here: 3 and 4 apart, 5."""
+    corners = np.array([[[0.0, 0, 0], [3, 0, 0], [0, 4, 0], [0, 0, 9]]])
+    assert classify.reach_of(corners, 2) == pytest.approx(5.0)
+    assert classify.reach_of(corners, 0) == pytest.approx(math.hypot(4, 9))
+    assert classify.reach_of(np.zeros((0, 4, 3)), 2) == 0.0
