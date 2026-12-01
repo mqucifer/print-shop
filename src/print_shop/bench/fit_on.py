@@ -33,6 +33,15 @@ apart, a place the rays don't find, or an overlap only the rays find is `DISAGRE
 pause, where a pane is dropped in before the lip over it is printed. The finished frame traps the
 pane, so it always reads `BLOCKED` against it.
 
+**A long way on** (mqucifer/print-shop#430). A tall part's way from `--from clear` ran past
+`READINGS` at 0.25 mm, and the harness's end check could only say it couldn't tell. Where
+`--step` isn't given, it's read every `STEP` wherever anything of what it goes onto lies in its
+way, and coarser elsewhere. Seen along the way, the moving part only meets what's where its box
+and another's overlap: each other part is cut to the column over that overlap, and each solid
+left is in its way while the moving part's box overlaps it along the way. Past those stretches
+nothing can meet, and a coarser step steps over nothing. A `--step` given is read the whole way,
+as asked.
+
 **What it can't read:** friction, how hard the part has to be pushed, whether what's in the way
 can bend at all (that's `bend`), a way on that isn't one straight line, and anything thinner
 along the way than a step that passes something as thin.
@@ -75,6 +84,15 @@ SHOWN = 6
 #: Offsets, as shares of the spacing, that keep rays off the parts' edges: irrational, and
 #: different each way, so a ray lies on no edge at a round figure and on no diagonal.
 OFF = (0.3819660112501051, 0.2928932188134524)
+#: The step, in mm, where `--step` isn't given: wherever anything of the others lies in the way.
+STEP = 0.25
+#: The most readings a way is read at.
+READINGS = 2000
+#: Where `--step` isn't given, the readings further out, where nothing of the others lies in the
+#: way, are at most about this many, at a whole number of steps apart (mqucifer/print-shop#430).
+FAR = 100
+#: How far, in mm, the column over where the boxes overlap seen along the way reaches past it.
+COLUMN_PAD = 0.01
 
 
 def hull(points: np.ndarray) -> np.ndarray:
@@ -256,6 +274,52 @@ def offsets(start: float, step: float) -> list[float]:
     return out
 
 
+def planned(
+    start: float, step: float, near: list[tuple[float, float]], far: float
+) -> list[float]:
+    """How far out the part is at each reading where `--step` isn't given: every `step` over each
+    stretch in `near`, and a step past each end, and every `far` elsewhere, from `start` down to
+    0. Every reading is a whole number of `step`s out, but `start` itself."""
+    kept = {round(i * step, 9) for lo, hi in near for i in _between(lo - step, hi + step, step)}
+    for out in (round(i * far, 9) for i in range(int(math.floor(start / far + 1e-9)) + 1)):
+        kept.add(out)
+    kept = {out for out in kept if -1e-9 <= out <= start + 1e-9}
+    kept.update({0.0, start})
+    return sorted(kept, reverse=True)
+
+
+def _between(lo: float, hi: float, step: float) -> range:
+    """The whole numbers of steps from `lo` to `hi`, both ends in, and none under 0."""
+    return range(max(0, math.ceil(lo / step - 1e-9)), math.floor(hi / step + 1e-9) + 1)
+
+
+def merged(stretches: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Stretches of the way, those that meet or lie over each other made one, nearest first."""
+    out: list[tuple[float, float]] = []
+    for lo, hi in sorted(stretches):
+        if out and lo <= out[-1][1] + 1e-9:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def far_step(start: float, step: float, near: list[tuple[float, float]]) -> float:
+    """The step further out, where nothing of the others lies in the way: a whole number of
+    `step`s, enough to keep to about `FAR` readings there."""
+    far = max(0.0, start - sum(hi - lo for lo, hi in near))
+    return max(1, math.ceil(far / FAR / step - 1e-9)) * step
+
+
+def stretch(low: float, high: float, other: tuple[float, float], sign: int) -> tuple[float, float]:
+    """How far out, along a way out of `sign`, a part whose extent along it is `low` to `high`
+    can meet something whose extent along it is `other`: past either end, its box is clear of
+    it along the way, so nothing of the two can meet."""
+    if sign > 0:
+        return other[0] - high, other[1] - low
+    return low - other[1], high - other[0]
+
+
 def _xyz(point: Any) -> str:
     return "(" + ", ".join(f"{c:g}" for c in np.round(np.asarray(point, dtype=float), 3)) + ")"
 
@@ -309,9 +373,14 @@ class Way:
             if not name.lower().endswith((".step", ".stp")):
                 raise NoAnswer(f"fit-on reads STEP files, and {name} isn't one")
         clear = args.start == "clear"
-        if args.step <= 0 or (not clear and args.start <= 0):
+        #: Whether `--step` was given: then every reading is that far apart, as asked.
+        self.given_step = getattr(args, "step", None) is not None
+        #: The step wherever anything of the others lies in the way, and the whole way if given.
+        self.step = float(args.step) if self.given_step else STEP
+        if self.step <= 0 or (not clear and args.start <= 0):
             raise NoAnswer("--from and --step are distances, more than 0")
         self.vector = FreeCAD.Vector
+        self.part = Part
         # A part built flat is read where it sits among the others (mqucifer/print-shop#201),
         # and a file the assembly names in several parts once as each (mqucifer/print-shop#343).
         given = getattr(args, "placed", None)
@@ -375,13 +444,64 @@ class Way:
         self.across = tuple(a for a in range(3) if a != self.axis)
         #: Whether `--from` was `clear`, and so read off the boxes.
         self.cleared = clear
-        start = self.clear(args.step) if clear else float(args.start)
-        if start / args.step > 2000:
+        start = self.clear(self.step) if clear else float(args.start)
+        #: The stretches of the way read every `step`, nearest first, and the step elsewhere.
+        self.near: list[tuple[float, float]] = [(0.0, start)]
+        self.far = self.step
+        if self.given_step:
+            if start / self.step > READINGS:
+                raise NoAnswer(
+                    f"--from {start:g} in steps of {self.step:g} is over {READINGS} readings: "
+                    "give a larger --step"
+                )
+            self.offsets = offsets(start, self.step)
+            return
+        self.near = self.in_the_way(start)
+        self.far = far_step(start, self.step, self.near)
+        self.offsets = planned(start, self.step, self.near, self.far)
+        if len(self.offsets) > READINGS:
+            said = ", ".join(f"{lo:g} to {hi:g}" for lo, hi in self.near)
             raise NoAnswer(
-                f"--from {start:g} in steps of {args.step:g} is over 2000 readings: give a "
-                "larger --step"
+                f"--from {start:g}: something of what it goes onto lies in its way from {said} "
+                f"mm out, over {READINGS} readings in steps of {self.step:g}: give a larger "
+                "--step"
             )
-        self.offsets = offsets(start, args.step)
+
+    def in_the_way(self, start: float) -> list[tuple[float, float]]:
+        """The stretches of the way, from where it sits to `start`, where anything of the others
+        lies in its way (mqucifer/print-shop#430). Seen along the way, the moving part can only
+        meet what's where its box and another's overlap. So each other part is cut to the
+        column over that overlap, the whole way along, and each solid of what's left is in its
+        way while the moving part's box overlaps that solid's along the way. Past every such
+        stretch nothing of the two can meet, however far apart the readings are."""
+        low, high = _box(self.moving)
+        found = []
+        for other in self.onto:
+            other_low, other_high = _box(other)
+            lows, highs = np.maximum(low, other_low), np.minimum(high, other_high)
+            if any(highs[a] < lows[a] - 1e-9 for a in self.across):
+                continue
+            lows -= COLUMN_PAD
+            highs += COLUMN_PAD
+            lows[self.axis] = other_low[self.axis] - 1.0
+            highs[self.axis] = other_high[self.axis] + 1.0
+            column = self.part.makeBox(*(highs - lows), self.vector(*lows))
+            for solid in other.common(column).Solids:
+                if solid.Volume < VOLUME:
+                    continue
+                solid_low, solid_high = _box(solid)
+                lo, hi = stretch(
+                    low[self.axis],
+                    high[self.axis],
+                    (solid_low[self.axis], solid_high[self.axis]),
+                    self.sign,
+                )
+                # Where it's no length, the boxes only meet: the two touch at most, and where it
+                # sits and `start` are read whatever the stretches.
+                lo, hi = max(0.0, lo), min(start, hi)
+                if hi - lo > 1e-6:
+                    found.append((lo, hi))
+        return merged(found)
 
     def clear(self, step: float) -> float:
         """How far out the moving part's box is past every other file's along its way out, and a
@@ -572,7 +692,7 @@ def run(args: Any, report: Report) -> None:
     places = []
     for group in _places(every, way.across):
         outs = sorted({p["out_mm"] for p in group})
-        best = dict(_deepest(way, group, args.step))
+        best = dict(_deepest(way, group, way.step))
         best.update(first_mm=outs[-1], last_mm=outs[0], readings=len(outs), seated=outs[0] == 0)
         places.append(best)
     places.sort(key=lambda p: (-p["depth_mm"], -p["volume_mm3"]))
@@ -665,7 +785,10 @@ def _say(
     report.numbers["along"] = args.along
     report.numbers["from_mm"] = outs[0]
     report.numbers["from_clear"] = way.cleared
-    report.numbers["step_mm"] = args.step
+    report.numbers["step_mm"] = way.step
+    report.numbers["step_given"] = way.given_step
+    report.numbers["near_mm"] = [[lo, hi] for lo, hi in way.near]
+    report.numbers["far_step_mm"] = way.far
     report.numbers["readings"] = len(outs)
     report.numbers["places"] = places
     report.numbers["depth_mm"] = places[0]["depth_mm"] if places else 0.0
@@ -682,9 +805,27 @@ def _say(
             f"--printed-to: {name} as it's printed up to z={height:g} in its own frame, what's "
             "above taken off"
         )
-    read = (
-        f"from {outs[0]:g} mm out along {args.along} to where it sits, read every {args.step:g} mm"
-    )
+    read = f"from {outs[0]:g} mm out along {args.along} to where it sits, read every "
+    read += f"{way.step if way.near else way.far:g} mm"
+    if way.far > way.step and way.near:
+        near = ", ".join(f"{lo:g} to {hi:g}" for lo, hi in way.near)
+        read += (
+            f" wherever anything of what it goes onto lies in its way ({near} mm out), and every "
+            f"{way.far:g} mm elsewhere, where nothing does"
+        )
+        report.line(
+            f"--step not given: every {way.step:g} mm from {near} mm out, where something of "
+            f"what it goes onto lies in its way seen along {args.along}, over where their boxes "
+            f"overlap, and every {way.far:g} mm elsewhere, where nothing of it can meet "
+            f"{way.name}: {len(outs)} readings"
+        )
+    elif way.far > way.step:
+        read += ", as nothing of what it goes onto lies in its way over where their boxes overlap"
+        report.line(
+            f"--step not given: every {way.far:g} mm, as nothing of what it goes onto lies in "
+            f"{way.name}'s way, seen along {args.along} over where their boxes overlap: "
+            f"{len(outs)} readings"
+        )
     if way.cleared:
         report.line(
             f"--from clear: {outs[0]:g} mm out, where {way.name}'s box is past every other "

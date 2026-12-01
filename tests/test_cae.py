@@ -247,6 +247,77 @@ def test_a_way_on_that_cant_be_read_says_why(cae: Any, args: tuple[str, ...], sa
     assert answer.verdict == "NO ANSWER" and says in answer.record["why"], answer.text
 
 
+#: The shelf lifted out of the tall case from clear (mqucifer/print-shop#430): its box is past the
+#: walls' top 600 mm out, and a step more is 600.25, 2401 readings at 0.25 mm.
+TALL = ("--along", "+z", "--from", "clear")
+
+
+def test_a_600_mm_way_on_with_nothing_in_it_reads_clear_under_the_cap(cae: Any) -> None:
+    """Nothing of the case lies over the shelf, seen along its way, but the floor it sits on,
+    which it only touches: every reading is far, 6.25 mm apart, 600 / 6.25 + 1 of them and the
+    start."""
+    answer = cae("fit-on", "tall/shelf.step", "--onto", "tall/case.step", *TALL)
+    assert answer.verdict == "CLEAR" and answer.code == 0, answer.text
+    numbers = answer.numbers
+    assert numbers["from_mm"] == 600.25 and numbers["from_clear"] and not numbers["step_given"]
+    assert numbers["near_mm"] == [] and numbers["far_step_mm"] == 6.25
+    assert numbers["readings"] == 98 == len(numbers["steps"]) < 2000
+    far = [6.25 * k for k in range(96, -1, -1)]
+    assert [s["out_mm"] for s in numbers["steps"]] == [600.25, *far]
+    assert "--step not given: every 6.25 mm, as nothing of what it goes onto lies" in answer.text
+    assert not reports.unlike("fit-on", numbers), reports.unlike("fit-on", numbers)
+
+
+def test_a_thin_wall_near_the_seat_of_a_long_way_is_read_every_quarter_mm(cae: Any) -> None:
+    """The lip, 0.5 mm thick, and the shelf, 1.5, meet from 6.5 mm out to 8.5: thinner than the
+    far step together, so it's read every 0.25 mm from 6.25 to 8.75, a step past each end, and
+    blocked from 8.25 down to 6.75, 0.3 mm deep across x and 50 along. Read 6 mm apart, as given,
+    the readings at 6 and 12 pass either side of it, which is why the near stretch is fine."""
+    answer = cae("fit-on", "tall/shelf.step", "--onto", "tall/case-lip.step", *TALL)
+    assert answer.verdict == "BLOCKED" and answer.code == 1, answer.text
+    numbers = answer.numbers
+    ((lo, hi),) = numbers["near_mm"]
+    assert (lo, hi) == (pytest.approx(6.5, abs=1e-6), pytest.approx(8.5, abs=1e-6))
+    assert numbers["step_mm"] == 0.25 and numbers["far_step_mm"] == 6.0
+    near = [6.25 + 0.25 * k for k in range(11)]
+    outs = [s["out_mm"] for s in numbers["steps"]]
+    assert outs == sorted({600.25, *near, *(6.0 * k for k in range(101))}, reverse=True)
+    assert numbers["readings"] == len(outs) == 113 < 2000
+    (place,) = numbers["places"]
+    assert (place["first_mm"], place["last_mm"], place["readings"]) == (8.25, 6.75, 7)
+    assert place["depth_mm"] == pytest.approx(0.3, abs=1e-6) and not place["seated"]
+    assert place["along_mm"] == pytest.approx(50.0, abs=1e-6)
+    assert [abs(c) for c in place["across"]] == [1, 0, 0]
+    assert "read every 0.25 mm wherever anything of what it goes onto lies in its way" in (
+        answer.record["why"]
+    )
+    assert not reports.unlike("fit-on", numbers), reports.unlike("fit-on", numbers)
+    # A step given is read as asked, the whole way: 6 mm steps over it.
+    given = cae(
+        "fit-on", "tall/shelf.step", "--onto", "tall/case-lip.step", *TALL, "--step", "6"
+    )
+    assert given.verdict == "CLEAR" and given.numbers["step_given"], given.text
+    assert given.numbers["from_mm"] == 606 and given.numbers["readings"] == 102
+    assert given.numbers["near_mm"] == [[0, 606]] and given.numbers["far_step_mm"] == 6
+
+
+def test_a_long_way_with_something_in_it_all_along_says_where_and_a_given_step_as_asked(
+    cae: Any,
+) -> None:
+    """The post is in the holed shelf's way the whole 600 mm: 2400 readings at 0.25 mm, over
+    the cap, so it says where and asks for a larger step, and never steps coarser over it. And
+    the plain case with 0.25 given is read as asked, so over the cap too."""
+    post = cae("fit-on", "tall/shelf-holed.step", "--onto", "tall/case-post.step", *TALL)
+    assert post.verdict == "NO ANSWER", post.text
+    assert post.record["why"].startswith(
+        "--from 600.25: something of what it goes onto lies in its way from 0 to 600 mm out, "
+        "over 2000 readings in steps of 0.25: give a larger --step"
+    ), post.record["why"]
+    given = cae("fit-on", "tall/shelf.step", "--onto", "tall/case.step", *TALL, "--step", "0.25")
+    assert given.verdict == "NO ANSWER", given.text
+    assert "--from 600.25 in steps of 0.25 is over 2000 readings" in given.record["why"]
+
+
 def test_a_way_thats_no_axis_is_a_usage_error(cae: Any) -> None:
     done = host.run(
         ["fit-on", "snap/lid.step", "--onto", "snap/box.step", "--along", "up", "--from", "6"],

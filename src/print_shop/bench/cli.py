@@ -707,9 +707,11 @@ def parser() -> Parser:
     fit.add_argument(
         "--step",
         type=float,
-        default=0.25,
-        help="how far it moves between readings, in mm (0.25 unless given): something thinner "
-        "than this along the way, passing something as thin, can be stepped over",
+        default=None,
+        help="how far it moves between readings, in mm, the whole way: something thinner than "
+        "this along the way, passing something as thin, can be stepped over. Unless given, 0.25 "
+        "wherever anything of what it goes onto lies in its way, and coarser further out, where "
+        "nothing does",
     )
     fit.add_argument(
         "--printed-to",

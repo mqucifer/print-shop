@@ -57,6 +57,47 @@ def test_readings_run_from_out_to_seated_and_start_where_asked() -> None:
     assert fit_on.offsets(0.1, 0.25) == [0.1, 0.0]
 
 
+def test_where_a_part_can_meet_something_is_where_their_extents_overlap_along_the_way() -> None:
+    """A part from z 2 to 3.5 and a lip from 10 to 10.5 (mqucifer/print-shop#430). Going out
+    along +z it meets the lip from 6.5 mm out to 8.5; along -z, never, as the stretch is before
+    where it sits."""
+    assert fit_on.stretch(2, 3.5, (10, 10.5), 1) == (6.5, 8.5)
+    assert fit_on.stretch(2, 3.5, (10, 10.5), -1) == (-8.5, -6.5)
+    assert fit_on.stretch(2, 3.5, (-5, -4), -1) == (6, 8.5)
+
+
+def test_stretches_that_meet_are_one() -> None:
+    assert fit_on.merged([(6, 8), (0, 1), (7.5, 9), (9, 10)]) == [(0, 1), (6, 10)]
+    assert fit_on.merged([]) == []
+
+
+def test_a_long_way_is_read_fine_where_something_lies_in_it_and_coarse_elsewhere() -> None:
+    """600.25 mm from clear with a lip in the way from 6.5 to 8.5: every 0.25 mm from a step
+    before it to a step past it, and 6 mm apart elsewhere, so 600 mm is 113 readings, not 2402.
+    Nothing in the way: 6.25 mm apart, and the start. Short, each 0.25, as before."""
+    near = [(6.5, 8.5)]
+    far = fit_on.far_step(600.25, 0.25, near)
+    assert far == 6.0
+    outs = fit_on.planned(600.25, 0.25, near, far)
+    assert outs[:3] == [600.25, 600.0, 594.0] and outs[-1] == 0.0
+    fine = [o for o in outs if 6 < o < 12]
+    assert fine == [6.25 + 0.25 * k for k in range(10, -1, -1)]
+    assert len(outs) == 113 < fit_on.READINGS
+    assert all(abs(o / far - round(o / far)) < 1e-9 for o in outs if o > 12 and o != 600.25)
+    assert fit_on.far_step(600.25, 0.25, []) == 6.25
+    assert len(fit_on.planned(600.25, 0.25, [], 6.25)) == 600 / 6.25 + 2
+    assert fit_on.far_step(6, 0.25, [(0, 4)]) == 0.25
+    assert fit_on.planned(6, 0.25, [(0, 4)], 0.25) == fit_on.offsets(6, 0.25)
+
+
+def test_a_far_step_keeps_any_length_of_way_near_the_far_readings() -> None:
+    for start in (30.25, 600.25, 5000.0, 12345.5):
+        far = fit_on.far_step(start, 0.25, [(0, 10)])
+        assert far / 0.25 == round(far / 0.25), "a whole number of steps"
+        count = len(fit_on.planned(start, 0.25, [(0, 10)], far))
+        assert count <= 10 / 0.25 + 3 + fit_on.FAR + 2, (start, count)
+
+
 def test_rays_read_how_far_a_block_is_inside_another_at_each_step() -> None:
     """A block 2 x 0.6 mm, 3 mm tall, sitting 1 mm into the top of a block 10 x 10 x 5. Moved
     up by less than 1 mm it's still inside by what's left, and at 1 mm it isn't."""

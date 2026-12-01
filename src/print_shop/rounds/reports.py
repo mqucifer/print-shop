@@ -176,9 +176,12 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "onto",
         "placed",
         "places",
+        "far_step_mm",
+        "near_mm",
         "printed_to",
         "rays",
         "readings",
+        "step_given",
         "step_mm",
         "steps",
     ),
@@ -1008,9 +1011,13 @@ SHAPES: dict[str, dict[str, Any]] = {
     "fit-on": {
         "along": TEXT,
         "depth_mm": NUMBER,
+        "far_step_mm": NUMBER,
         "from_clear": FLAG,
         "from_mm": NUMBER,
         "moving": TEXT,
+        # The stretches of the way read every `step_mm` where `--step` isn't given, from how far
+        # out to how far (mqucifer/print-shop#430).
+        "near_mm": Rows(Vector(2, NUMBER, ("from", "to"))),
         "onto": Rows(TEXT),
         "placed": PLACED,
         "places": Rows(
@@ -1037,6 +1044,7 @@ SHAPES: dict[str, dict[str, Any]] = {
         # Each file read as printed up to a height, by its name (mqucifer/print-shop#424).
         "printed_to": Keyed(NUMBER),
         "readings": NUMBER,
+        "step_given": FLAG,
         "step_mm": NUMBER,
         "steps": Rows(
             Row(

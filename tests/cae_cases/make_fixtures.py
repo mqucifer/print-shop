@@ -81,6 +81,10 @@ pocket in its top and a boss in the pocket against its wall.
 turned 15° about its axis so its seam isn't the counterbore's: 0.15 mm of play, a fit's, and
 0.2 µm, a hair, which no mesh parts; and with the top's corner at the origin rounded 0.03 mm, a
 micro-arc no print has.
+
+`tall/` (mqucifer/print-shop#430): a shelf on the floor of a case whose walls stand 600 mm over
+it, lifted out the whole way; with a lip 0.5 mm thick 0.3 mm over the shelf, 6.5 mm above it;
+and with a post up the case's middle through a hole in the shelf.
 """
 
 from __future__ import annotations
@@ -1419,6 +1423,32 @@ def capped() -> None:
              [{"plane": "z=0", "how": "fixed"}])  # fmt: skip
 
 
+#: The tall case (mqucifer/print-shop#430): its walls' top, the shelf's top, the lip's foot and
+#: its top, and how far the lip stands in from its wall, in mm.
+TALL_TOP, TALL_SHELF_TOP, TALL_LIP_LOW, TALL_LIP_HIGH, TALL_LIP_IN = 602.0, 3.5, 10.0, 10.5, 0.5
+
+
+def tall() -> None:
+    """A long way on (mqucifer/print-shop#430). A case: a floor 60 x 60 x 2 and two walls 2 thick
+    up to z 602 at x ±28 to ±30, and a shelf 55.6 x 50 x 1.5 on the floor, 0.2 mm clear of each
+    wall. Lifted out along +z, its box is past the case's 600 mm out. In the case with a lip, a
+    wall 0.5 mm thick from z 10 inside the -x wall reaches 0.5 mm in, 0.3 mm over the shelf, which
+    passes it from 6.5 mm out to 8.5. In the case with a post, one 4 x 4 stands up its middle to
+    the walls' top, through a hole 5 x 5 in the shelf: in the shelf's way the whole 600 mm."""
+    out = Path("tall")
+    floor = box((-30, -30, 0), (30, 30, 2))
+    walls = box((-30, -30, 0), (-28, 30, TALL_TOP)).fuse(box((28, -30, 0), (30, 30, TALL_TOP)))
+    case = floor.fuse(walls).removeSplitter()
+    save(case, out / "case.step")
+    lip = box((-28, -30, TALL_LIP_LOW), (-28 + TALL_LIP_IN, 30, TALL_LIP_HIGH))
+    save(case.fuse(lip).removeSplitter(), out / "case-lip.step")
+    post = box((-2, -2, 2), (2, 2, TALL_TOP))
+    save(case.fuse(post).removeSplitter(), out / "case-post.step")
+    shelf = box((-27.8, -25, 2), (27.8, 25, TALL_SHELF_TOP))
+    save(shelf, out / "shelf.step")
+    save(shelf.cut(box((-2.5, -2.5, 1), (2.5, 2.5, 5))), out / "shelf-holed.step")
+
+
 def main() -> None:
     loads()
     capped()
@@ -1441,6 +1471,7 @@ def main() -> None:
     large()
     stool()
     sleeved()
+    tall()
     out = Path("snap")
     seated = WALL_Y + ROOM
     save(base(seated), out / "box.step")
