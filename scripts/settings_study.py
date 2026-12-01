@@ -60,6 +60,7 @@ look, the Start and the print are the person's at the queue.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -70,6 +71,7 @@ import signal
 import sqlite3
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -84,7 +86,7 @@ from print_shop.bench.assembly import read as read_assembly
 from print_shop.bench.budget import Budget, Slots, megabytes, others_mb, reserved
 from print_shop.bench.host import memory_for
 from print_shop.bench.job import run_here, running_here
-from print_shop.bench.pool import Pool
+from print_shop.bench.pool import Pool, room_wait
 from print_shop.bench.report import NoAnswer
 from print_shop.env import SETTINGS_PATH, load_env
 from print_shop.expert.client import LLMConfig
@@ -155,6 +157,25 @@ def hand_over(out: Path, study_id: str, root: Path = review.REVIEW_DIR,
                    f"for review: {exc}")
 
 
+def _said_waiting(line: str, pool: Pool, out: Path, latest: list[StudyResult],
+                  writing: threading.Lock, render: Callable[[StudyResult], str]) -> None:
+    """A line of a wait for a host's room, said (mqucifer/print-shop#429): on the study's own
+    output, which for a queued study is its worker's log; in study.md, written again with it;
+    and, while a read waits, in the study's `WAITING` file, which `queued` shows its order by."""
+    if line:
+        print(line, flush=True)
+    waiting = pool.waiting()
+    with writing:
+        kept = out / study_orders.WAITING
+        if waiting:
+            kept.write_text("\n".join(waiting) + "\n")
+        else:
+            kept.unlink(missing_ok=True)
+        if latest:
+            now = dataclasses.replace(latest[0], budget=pool.said(), waiting=waiting)
+            (out / "study.md").write_text(render(now))
+
+
 def _say_left(slots: Slots | Pool) -> None:
     """Say each remote host's volumes this study couldn't remove, however it ended."""
     if isinstance(slots, Pool):
@@ -170,7 +191,13 @@ def _with_remotes(here: Slots | Pool, env: dict[str, str],
     """This host's slots, and each remote host's the settings name (`BENCH_HOSTS`,
     `bench.remote`) that has this host's images: a pool, where there's one. A host that's
     refused is said, and the study goes on without it. `remote_of` makes each host's Docker:
-    over SSH, unless a test gives another."""
+    over SSH, unless a test gives another. A read waits for a host's room only so long, as the
+    settings state it, then ends as NO ROOM (`pool.room_wait`, mqucifer/print-shop#429).
+
+    Raises:
+        ValueError: If a host's settings, or how long a read waits for room, aren't whole.
+    """
+    wait = room_wait(env)
     remotes = []
     for stated in remote.stated(env):
         found = (remote_of or remote.Remote)(stated)
@@ -187,7 +214,8 @@ def _with_remotes(here: Slots | Pool, env: dict[str, str],
             print(f"couldn't remove {volume} on {stated.name}, left by an earlier study: "
                   "remove it there with `docker volume rm`", file=sys.stderr, flush=True)
         remotes.append(found)
-    return Pool(here, remotes) if remotes and isinstance(here, Slots) else here
+    return (Pool(here, remotes, room_wait=wait) if remotes and isinstance(here, Slots)
+            else here)
 
 
 def _slots(args: argparse.Namespace, env: dict[str, str], cases: list[Case],
@@ -403,14 +431,23 @@ def study(args: argparse.Namespace) -> int:
     names = [c.name for c in cases]
     label = part_name + (f" (and {', '.join(also)}, identical to it)" if also else "")
 
+    latest: list[StudyResult] = []
+    writing = threading.Lock()
+
     def landed(so_far: StudyResult) -> None:
         # The table as it fills in, each reading as it lands.
-        (out / "study.md").write_text(table(so_far, label, names, where=out))
+        with writing:
+            latest[:] = [so_far]
+            (out / "study.md").write_text(table(so_far, label, names, where=out))
 
+    if isinstance(slots, Pool):
+        slots.on_said = lambda line: _said_waiting(line, slots, out, latest, writing,
+                                                   lambda r: table(r, label, names, where=out))
     try:
         result = run(loop, part, progress=landed)
     finally:
         _say_left(slots)
+        (out / study_orders.WAITING).unlink(missing_ok=True)
     (out / "study.md").write_text(table(result, label, names, where=out))
     (out / "study.json").write_text(json.dumps(as_plain(result, part_name), indent=1))
     with Ledger(where) as ledger:
@@ -560,8 +597,10 @@ def work(root: Path, design: DesignLedger, once: bool = False, ledger: Path | No
                     words += ["--ledger", str(ledger)]
                 if here_only:
                     words.append("--here-only")
-                code = run_study(words)
                 out = Path(words[words.index("--out") + 1])
+                # Kept as it starts, so `queued` can say what it waits for.
+                study_orders.started(design, order, out)
+                code = run_study(words)
                 if code == 0:
                     study_orders.finish(design, order, "done",
                                         f"its table is {out / 'study.md'}", out)
