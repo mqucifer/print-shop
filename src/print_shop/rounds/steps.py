@@ -16,41 +16,55 @@ With no `steps`, each part is a step, in the assembly's order.
 
 **Each step's way on** is from its joints with what's in place: a dovetail's `slides`, its tail
 going in along it and its socket against it. Where no dovetail joins it to a part in place it's the
-step's own `way`, or the way of the sub-assembly it was split from. With neither, it isn't read:
-nothing gives it, and it's never taken as clear.
+step's own `way`, or the way of the sub-assembly it was split from. A bolt says where it is, not
+which way its parts come together. With no way, the step isn't read, and the run is sent back to
+give one: it's never taken as clear.
 
 **Each step is read against only the parts in place at that step**, by `fit-on <first part's file>
 --as <it> --with <the rest> --onto <the files in place> --part <the parts in place> --placed
-<assembly> --along <its way out> --from clear`. The first step goes onto nothing, and isn't read; a
-sub-assembly's own parts are read going together first, each onto those before it. **A step that
-doesn't read `CLEAR` is never in an order.** The proposal is read first. Where a step of it
-doesn't read `CLEAR`, each step in turn is tried next, as it is or, a sub-assembly, split into its
-parts where it stands, its own order first, until every step reads `CLEAR`: so the proposal's
-order is kept as far as anything keeps it, and the first found is the nearest to it. Splitting
-before reordering matters: on the planted post, the plate first, then the upper piece on it, then
-the lower pushed up from under both also reads clear, and nobody builds it so. Every order is
-tried before none is said to work. A part blocked against what's in place is blocked against
-more, and one clear against more is clear against less, so a reading is used again for those
-(`fit-on` reads every step of the way from past every box, so what it reads against fewer parts
-is a part of what it reads against more). At most `MOST_READS` readings: past them, no order was
-found, and it's said.
+<assembly> --along <its way out> --from clear`, at `fit-on`'s own steps: finely wherever the parts
+can meet, coarsely elsewhere, within its cap (mqucifer/print-shop#432). The first step goes onto
+nothing, and isn't read; a sub-assembly's own parts are read going together first, each onto those
+before it.
 
-**Where no order works,** it's said: the proposal's first step that doesn't read `CLEAR`, its parts
-and what's in place, and where it's blocked, deepest first; and at its deepest place, the arm
-`bench/arm.py` finds there bent by `bend`, as the end checks read one, on each part's file of the
-two: what would have to give way. A bend that reads `OK` is said, and the step still isn't taken.
+**A step goes on where it reads `CLEAR`, or where it's a snap:** it reads `BLOCKED`, and at every
+place it passes, deepest first, an arm gives way that `bend` reads `OK`, as the end checks pass one
+(a dovetail's latch is meant to be `BLOCKED`): the arm `bench/arm.py` finds at the place, on the
+file in the way and then on the part that moves, and `bend` on the first found, its layers the
+part's own. A place where the parts overlap as they sit, where no arm is found, or where `bend`
+reads anything but `OK` stops the step, and the places after it aren't bent. **Never otherwise.**
+
+**The search.** The proposal is read first. Where a step of it doesn't go on, it's mended there: a
+sub-assembly is split into its parts where it stands, and a part blocked by parts already in place
+is moved to go before the first of them, and the order walked again, reading only what's new. On
+twenty blocks with one pair the wrong way round that's about a reading a part. Where mending comes
+round to an order it's had, or a step has nothing in place to go before, every order is tried:
+each step in turn next, as it is or, a sub-assembly, split where it stands, so the proposal's order
+is kept as far as anything keeps it. Splitting before reordering matters: on the planted post, the
+plate first, then the upper piece on it, then the lower pushed up from under both also reads clear,
+and nobody builds it so. A part blocked against what's in place is blocked against more, and one
+clear against more is clear against less, so a reading is used again for those (`fit-on` reads
+every step of the way from past every box, so what it reads against fewer parts is a part of what
+it reads against more). At most `MOST_READS` readings, or `PER_PART` a part where that's more:
+past them, no order was found, "can't tell".
+
+**What it comes to** (`Order.status`). An order that works is said at the stop for approval. Where
+none works, a step has no way on, or the `steps` can't be read, the run is sent back to the model,
+as for any check that doesn't pass: the round isn't met, the reply says the proposal's first step
+that doesn't go on, what's in place, each place it's blocked and what was bent there, and how to
+change the `steps`. If the given parts can't go together in any order, the model asks a person, and
+the question shows the reading at its top. Past the most readings, or where the bench had no answer
+at the step that stops it, it's "can't tell", said at the stop.
 
 **It's said, and it's kept.** `done`'s reply and the stop for approval give the order as numbered
 steps in plain words, each with its joints and what read it, and a picture a step, the part going
 on in orange among those in place (`draw`). `steps.json`, beside a copy of the assembly file, keeps
-it at the stop, and the ledger's `assemblies` row keeps it too. Where none works, it's said at the
-stop as a check that doesn't pass, with the picture of the step that blocks: the given parts are
-each approved, so what's changed, the steps or a part, is a person's to say.
+it at the stop, `rounds/nnn/steps.json` each `done`'s, the ledger's `assemblies` row its `steps`,
+and its `standing` row whether it passed.
 
 **Not in it:** a part's `with` files, such as a frame's panes, which go with it and aren't read
-here; a way on that isn't one straight line; something thinner along the way than `STEP`, 1 mm,
-passing something as thin, which the end checks' 0.25 mm reads; and whether a part is held up by
-anything while the next goes on, or which way up the person holds it.
+here; a way on that isn't one straight line; a sub-assembly's own arms where it moves as one; and
+whether a part is held up by anything while the next goes on, or which way up the person holds it.
 """
 
 from __future__ import annotations
@@ -81,11 +95,6 @@ FIRST = "first"
 #: How each step is drawn: the part going on, and what's in place.
 MOVING, IN_PLACE = "orange", "grey"
 VIEWS = ("iso",)
-#: How far a step's part moves between readings, in mm: `fit-on`'s own 0.25 reads a whole leg's
-#: way on in more than its 2000 readings. Something thinner than this along the way, passing
-#: something as thin, can be stepped over. To move to `fit-on`'s own once its readings are cheaper
-#: (mqucifer/print-shop#432).
-STEP = 1.0
 #: What an order comes to: it works; it doesn't, which sends the run back to the model, as every
 #: check that doesn't pass does; or it can't be told, said at the stop.
 WORKS, SENT_BACK, UNSURE = "works", "sent back", "can't tell"
@@ -342,7 +351,9 @@ class Steps:
         if len(parts) > 1:
             words += ["--with", *parts[1:]]
         words += ["--onto", *files, "--part", *onto, "--placed", self.shape.assembly]
-        words += ["--along", opposite(way), "--from", "clear", "--step", f"{STEP:g}"]
+        # No `--step`: `fit-on` reads finely wherever parts can meet, coarsely elsewhere, within
+        # its cap (mqucifer/print-shop#432), so a whole leg's way on reads as a lid's does.
+        words += ["--along", opposite(way), "--from", "clear"]
         return shlex.join(words)
 
     def known(self, parts: tuple[str, ...], way: str, in_place: frozenset[str]) -> Read | None:

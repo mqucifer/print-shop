@@ -156,3 +156,30 @@ def test_a_dovetail_s_latch_reads_blocked_bends_past_and_goes_on_as_a_snap(
     )
     assert bent["verdict"] == "OK"
     assert "It's a snap" in "\n".join(steps.said(order))
+
+
+def test_a_long_leg_slid_through_a_shelf_reads_its_whole_way_on(
+    planted: Path, tmp_path: Path
+) -> None:
+    """About 350 mm of way on, read at `fit-on`'s own steps (mqucifer/print-shop#432): finely
+    only where the leg can meet the shelf, within its cap of readings."""
+    order = steps.find(Box(planted), planted, tmp_path, "long/table.json")
+    assert order.works, steps.said(order)
+    (read,) = order.steps[1].reads
+    assert (read.verdict, "--step" in read.command) == ("CLEAR", False)
+    assert read.numbers["from_mm"] > 350
+
+
+def test_a_thin_bead_just_before_the_seat_still_reads_blocked_on_a_long_leg(
+    planted: Path, tmp_path: Path
+) -> None:
+    """The bead and the lip are each 0.4 mm along the way, and meet for 0.8 mm of about 350:
+    read finely there, it's BLOCKED 0.2 mm deep, and with no arm that bends past it, the leg
+    doesn't go on."""
+    order = steps.find(Box(planted), planted, tmp_path, "long/bead.json")
+    assert not order.works and order.status == steps.SENT_BACK, steps.said(order)
+    read = order.blocked
+    assert read is not None and read.verdict == "BLOCKED" and not read.snaps
+    place = read.places[0]
+    assert place["depth_mm"] == pytest.approx(0.2, abs=0.01)
+    assert not place["seated"] and 1.0 <= place["out_mm"] <= 1.8

@@ -247,6 +247,187 @@ def test_a_way_on_that_cant_be_read_says_why(cae: Any, args: tuple[str, ...], sa
     assert answer.verdict == "NO ANSWER" and says in answer.record["why"], answer.text
 
 
+#: Lifted out of the tall case from clear (mqucifer/print-shop#430): the box is past the walls'
+#: top 600 mm out, and a step more is 600.25, 2402 readings at 0.25 mm.
+TALL = ("--along", "+z", "--from", "clear")
+#: How far each mesh's heights are padded each way, for its chords: two meet that much early.
+PAD = 2 * (0.005 + 1e-6)
+
+
+def _tall_clear(answer: Answer, start: float, far: float, near: list[float]) -> None:
+    """A long way read `CLEAR` under the cap: every `far` from where it sits, the start, and the
+    readings `near` where something can meet it."""
+    assert answer.verdict == "CLEAR" and answer.code == 0, answer.text
+    numbers = answer.numbers
+    assert numbers["from_mm"] == start and numbers["from_clear"] and not numbers["step_given"]
+    assert numbers["far_step_mm"] == far and numbers["places"] == []
+    outs = sorted({start, *near, *(far * k for k in range(int(start // far) + 1))}, reverse=True)
+    assert [s["out_mm"] for s in numbers["steps"]] == outs
+    assert numbers["readings"] == len(outs) < 2000
+    assert not reports.unlike("fit-on", numbers), reports.unlike("fit-on", numbers)
+
+
+def test_a_600_mm_way_on_with_nothing_in_it_reads_clear_under_the_cap(cae: Any) -> None:
+    """Nothing of the case is over the shelf, seen along its way, but the floor it sits on,
+    which it only touches: within the chords, so 0 and 0.25 mm out are read, and every 6.25 mm,
+    600 / 6.25 + 1 of them, and the start."""
+    answer = cae("fit-on", "tall/shelf.step", "--onto", "tall/case.step", *TALL)
+    ((lo, hi),) = answer.numbers["near_mm"]
+    assert lo == 0 and hi == pytest.approx(PAD)
+    _tall_clear(answer, 600.25, 6.25, [0.25])
+    assert answer.numbers["readings"] == 99
+    assert "--step not given: every 0.25 mm from 0 to 0.01 mm out, where something" in answer.text
+
+
+def test_a_tall_part_past_a_short_one_in_its_box_but_not_its_material_reads_clear(
+    cae: Any,
+) -> None:
+    """The angle-section leg going out down past the shelf's corner in its notch, 598 mm: the
+    corner is inside the leg's box seen from above and never under its material, so nothing
+    can meet it anywhere, and it's read every 6 mm. A box over each part would have had the
+    corner in the leg's way the whole way, over the cap."""
+    answer = cae("fit-on", "tall/leg.step", "--onto", "tall/corner.step", "--along", "-z",
+                 "--from", "clear")  # fmt: skip
+    assert answer.numbers["near_mm"] == []
+    _tall_clear(answer, 598.25, 6.0, [])
+    assert "nothing of what it goes onto can meet tall/leg.step anywhere along -z" in answer.text
+
+
+def test_a_disc_in_a_600_mm_tube_reads_clear_under_the_cap(cae: Any) -> None:
+    """The tube's wall is 0.5 mm clear of the disc's edge all round, in the corners of the
+    disc's box seen along its way: only the floor it sits on can meet it."""
+    answer = cae("fit-on", "tall/disc.step", "--onto", "tall/tube.step", *TALL)
+    ((lo, hi),) = answer.numbers["near_mm"]
+    assert lo == 0 and hi == pytest.approx(PAD)
+    _tall_clear(answer, 600.25, 6.25, [0.25])
+
+
+@pytest.mark.parametrize(
+    ("moving", "onto", "along_mm"),
+    [
+        ("tall/shelf.step", "tall/case-lip.step", 50.0),
+        ("tall/disc.step", "tall/tube-tab.step", 6.0),
+    ],
+)
+def test_a_thin_catch_near_the_seat_of_a_long_way_is_read_every_quarter_mm(
+    cae: Any, moving: str, onto: str, along_mm: float
+) -> None:
+    """The lip, or the tube's tab, 0.5 mm thick, and the shelf or the disc, 1.5, meet from
+    6.5 mm out to 8.5: thinner together than the far step, so that's read every 0.25 mm from a
+    step before to a step past, and it's blocked from 8.25 mm out down to 6.75, 0.3 mm deep
+    across x. Read 6 mm apart, as given, the readings at 6 and 12 pass either side of the lip,
+    which is why the stretch is read fine."""
+    answer = cae("fit-on", moving, "--onto", onto, *TALL)
+    assert answer.verdict == "BLOCKED" and answer.code == 1, answer.text
+    numbers = answer.numbers
+    floor, catch = numbers["near_mm"]
+    assert floor[0] == 0 and floor[1] == pytest.approx(PAD)
+    assert catch == pytest.approx([6.5 - PAD, 8.5 + PAD])
+    assert numbers["step_mm"] == 0.25 and numbers["far_step_mm"] == 6.0
+    near = [0.25, *(6.25 + 0.25 * k for k in range(11))]
+    outs = [s["out_mm"] for s in numbers["steps"]]
+    assert outs == sorted({600.25, *near, *(6.0 * k for k in range(101))}, reverse=True)
+    assert numbers["readings"] == len(outs) == 114 < 2000
+    (place,) = numbers["places"]
+    assert (place["first_mm"], place["last_mm"], place["readings"]) == (8.25, 6.75, 7)
+    assert place["depth_mm"] == pytest.approx(0.3, abs=1e-6) and not place["seated"]
+    assert place["along_mm"] == pytest.approx(along_mm, abs=1e-6)
+    assert [abs(c) for c in place["across"]] == [1, 0, 0]
+    assert "read every 0.25 mm wherever anything of what it goes onto can meet it" in (
+        answer.record["why"]
+    )
+    assert not reports.unlike("fit-on", numbers), reports.unlike("fit-on", numbers)
+
+
+def test_a_step_given_is_read_as_asked_the_whole_way(cae: Any) -> None:
+    """6 mm given: from 606 mm out, 102 readings, and the lip stepped over, `CLEAR`. 0.25 mm
+    given on 600 mm is over the cap, as asked."""
+    given = cae("fit-on", "tall/shelf.step", "--onto", "tall/case-lip.step", *TALL, "--step", "6")
+    assert given.verdict == "CLEAR" and given.numbers["step_given"], given.text
+    assert given.numbers["from_mm"] == 606 and given.numbers["readings"] == 102
+    assert given.numbers["near_mm"] == [[0, 606]] and given.numbers["far_step_mm"] == 6
+    fine = cae("fit-on", "tall/shelf.step", "--onto", "tall/case.step", *TALL, "--step", "0.25")
+    assert fine.verdict == "NO ANSWER", fine.text
+    assert "--from 600.25 in steps of 0.25 is over 2000 readings" in fine.record["why"]
+
+
+def test_a_long_way_with_something_that_can_meet_it_all_along_says_where(cae: Any) -> None:
+    """The post fits the shelf's hole, touching it the whole way: something thin could be
+    anywhere on it, so it can meet it from where it sits until the shelf's top passes the
+    post's, 2402 readings at 0.25 mm. Over the cap, it says where and asks for a larger step,
+    and never steps coarser over it."""
+    post = cae("fit-on", "tall/shelf-holed.step", "--onto", "tall/case-post.step", *TALL)
+    assert post.verdict == "NO ANSWER", post.text
+    assert post.record["why"].startswith(
+        "--from 600.25: something of what it goes onto can meet it from 0 to 600.01 mm out, "
+        "2402 readings in steps of 0.25, and the start and where it sits, over 2000: give a "
+        "larger --step"
+    ), post.record["why"]
+
+
+def _fit_on_under(
+    cae: Any, limit: int, offer: int | None, *args: str
+) -> tuple[str, dict[str, Any], int]:
+    """`fit-on` with the container told its limit is `limit` s, and offered `offer`, as the
+    host tells it, while the host waits 600 s, or the offer once it's taken: so a way of a few
+    seconds meets its limit as a long one does."""
+    import uuid
+
+    env = {"BENCH_TIMEOUT": str(limit), **({host.OFFER: str(offer)} if offer else {})}
+    command = host.bench_command(["fit-on", *args])
+    name = f"print-bench-{uuid.uuid4().hex[:12]}"
+    argv = host.container(cae.work, command, name, image=host.CAE_IMAGE, env=env)
+    done, waited, _ = host._waited(argv, 600, offer)
+    assert done is not None, "stopped by the host"
+    saved = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
+    assert saved, f"nothing saved: {done.stdout}{done.stderr}"
+    return done.stdout, json.loads((cae.work / f"{saved.group(1)}.json").read_text()), waited
+
+
+def test_a_way_whose_readings_project_past_its_limit_takes_up_the_offer(cae: Any) -> None:
+    """The disc past the tube's tab, its 114 readings, told its limit is 1 s and offered the
+    hour: its readings begin past that, as meshing both comes first, so it takes it up, states
+    its own, and reads the tab as before. Offered nothing, it stops itself, saying how far it
+    got (mqucifer/print-shop#430)."""
+    args = ("tall/disc.step", "--onto", "tall/tube-tab.step", *TALL)
+    text, record, waited = _fit_on_under(cae, 1, 3600, *args)
+    assert waited == 3600, "the host waits for the longer limit once it's taken"
+    assert record["verdict"] == "BLOCKED", text
+    limit = record["numbers"]["limit"]
+    assert limit["limit_s"] == 1 and limit["offered_s"] == 3600
+    assert 1 <= limit["taken_after"] < 114 and 1 < limit["stated_s"] < 3600
+    assert "so it took up the longer limit offered, 3600 s, and stated" in text, text
+    assert record["ran"]["limit_s"] == int(limit["stated_s"]), "the `ran:` line's limit"
+    assert record["numbers"]["readings"] == 114
+    assert not reports.unlike("fit-on", record["numbers"])
+    text, record, waited = _fit_on_under(cae, 1, None, *args)
+    assert waited == 600 and record["verdict"] == "NO ANSWER", text
+    read = re.search(r"it stopped itself before its 1 s limit, having read (\d+) of its 114 ", text)
+    assert read and 1 <= int(read.group(1)) < 114, text
+    assert host.offered(["fit-on", *args]) == host.TWO_PASSES
+
+
+@pytest.mark.proof
+@pytest.mark.parametrize(("apron", "readings"), [("apron-wide", 1151), ("apron-narrow", 1955)])
+def test_a_lofted_leg_s_long_way_through_an_apron_reads_inside_its_limit(
+    cae: Any, apron: str, readings: int
+) -> None:
+    """A leg of one B-spline side 600 mm long going out down through an apron's hole, a true
+    overlap for hundreds of millimetres, every reading of it OCCT's common on the B-spline:
+    near 1,000 readings and near 2,000. Each is read to the end under the host's limit, or the
+    longer one it takes up, and says its time (mqucifer/print-shop#430). By hand: `-m proof`."""
+    answer = cae(
+        "fit-on", "tall/taper.step", "--onto", f"tall/{apron}.step", "--along", "-z",
+        "--from", "clear",
+    )  # fmt: skip
+    assert answer.verdict == "BLOCKED", answer.text
+    numbers = answer.numbers
+    assert numbers["readings"] == readings and not numbers["step_given"]
+    seconds = answer.record["seconds"]
+    print(f"{apron}: {numbers['readings']} readings in {seconds} s")
+    assert seconds < (numbers.get("limit") or {}).get("stated_s", host.TIMEOUT)
+
+
 def test_a_way_thats_no_axis_is_a_usage_error(cae: Any) -> None:
     done = host.run(
         ["fit-on", "snap/lid.step", "--onto", "snap/box.step", "--along", "up", "--from", "6"],

@@ -263,7 +263,7 @@ def test_lower_plate_upper_goes_on_at_every_step_and_the_stop_numbers_them(
     command = run.box.ways[0]  # type: ignore[attr-defined]
     assert shlex.join(command[command.index("fit-on") :]) == (
         "fit-on references/plate.step --as plate --onto references/lower.step --part lower "
-        "--placed table.json --along +z --from clear --step 1"
+        "--placed table.json --along +z --from clear"
     )
     stop = run.folder / "approvals" / "1"
     text = (stop / "stop.md").read_text()
