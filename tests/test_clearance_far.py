@@ -241,6 +241,8 @@ def test_the_pairs_read_exactly_are_read_in_an_order_spread_through_them() -> No
 def test_the_host_offers_clearance_the_hour_as_it_offers_load() -> None:
     assert host.offered(["clearance", "a.step", "b.step"]) == host.TWO_PASSES
     assert host.offered(["load", "a.json"]) == host.TWO_PASSES
+    assert host.offered(["fit-on", "a.step", "--onto", "b.step", "--along", "+z",
+                         "--from", "clear"]) == host.TWO_PASSES  # fmt: skip
     assert host.offered(["info", "a.step"]) is None
 
 

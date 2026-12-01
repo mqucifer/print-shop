@@ -33,6 +33,15 @@ apart, a place the rays don't find, or an overlap only the rays find is `DISAGRE
 pause, where a pane is dropped in before the lip over it is printed. The finished frame traps the
 pane, so it always reads `BLOCKED` against it.
 
+**A long way on** (mqucifer/print-shop#430). A tall part's way from `--from clear` ran past
+`READINGS` at 0.25 mm, and the harness's end check could only say it couldn't tell. Where
+`--step` isn't given, it's read every `STEP` wherever anything of what it goes onto can meet it,
+and coarser elsewhere. Seen along the way, over each cell of a grid, each part's solid may only
+be at the heights its rays are inside it and its triangles that meet the cell span (`heights`).
+The two can only meet where, over some cell, one's heights come level with the other's
+(`meeting`). Past those stretches nothing can meet, and a coarser step steps over nothing. A
+`--step` given is read the whole way, as asked.
+
 **What it can't read:** friction, how hard the part has to be pushed, whether what's in the way
 can bend at all (that's `bend`), a way on that isn't one straight line, and anything thinner
 along the way than a step that passes something as thin.
@@ -41,11 +50,13 @@ along the way than a step that passes something as thin.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from . import pace, progress
 from . import placed as placed_module
 from .cae import freecad
 from .placed import say_placed
@@ -75,13 +86,34 @@ SHOWN = 6
 #: Offsets, as shares of the spacing, that keep rays off the parts' edges: irrational, and
 #: different each way, so a ray lies on no edge at a round figure and on no diagonal.
 OFF = (0.3819660112501051, 0.2928932188134524)
+#: The step, in mm, where `--step` isn't given: wherever anything of the others can meet it.
+STEP = 0.25
+#: The most readings a way is read at.
+READINGS = 2000
+#: Where `--step` isn't given, the readings where nothing of the others can meet it are at most
+#: about this many, a whole number of steps apart, and fewer where the cap needs
+#: (mqucifer/print-shop#430).
+FAR = 100
 
 
 def hull(points: np.ndarray) -> np.ndarray:
-    """The convex outline of points in a plane, anticlockwise (Andrew's monotone chain)."""
+    """The convex outline of points in a plane, anticlockwise: by Qhull, or where the points
+    are too few or in a line for it, Andrew's monotone chain."""
     unique = np.unique(np.round(points, 9), axis=0)
     if len(unique) < 3:
         return unique
+    try:
+        from scipy.spatial import ConvexHull, QhullError
+    except ImportError:  # the first image's tests, with no scipy
+        return _chain(unique)
+    try:
+        return np.asarray(unique[ConvexHull(unique).vertices])
+    except QhullError:
+        return _chain(unique)
+
+
+def _chain(unique: np.ndarray) -> np.ndarray:
+    """Andrew's monotone chain over points with no two alike."""
     order = unique[np.lexsort((unique[:, 1], unique[:, 0]))]
 
     def half(run: np.ndarray) -> list[np.ndarray]:
@@ -209,6 +241,14 @@ def spans(cells: np.ndarray, depths: np.ndarray, count: int) -> tuple[np.ndarray
         return np.full((count, 1), np.nan), np.full((count, 1), np.nan), 0
     order = np.lexsort((depths, cells))
     cells, depths = cells[order], depths[order]
+    # A ray through an edge or a corner two or more triangles share crosses each at one place:
+    # one crossing, said once. Two along a ray's top and bottom diagonals were in at 0, out at 0,
+    # in at 10 and out at 10, and lost the inside between.
+    alike = np.zeros(len(cells), dtype=bool)
+    alike[1:] = (cells[1:] == cells[:-1]) & (
+        np.abs(depths[1:] - depths[:-1]) <= 1e-9 + 1e-12 * np.abs(depths[1:])
+    )
+    cells, depths = cells[~alike], depths[~alike]
     each = np.bincount(cells, minlength=count)
     rank = np.arange(len(cells)) - (np.cumsum(each) - each)[cells]
     most = max(1, int(each.max()) // 2)
@@ -254,6 +294,225 @@ def offsets(start: float, step: float) -> list[float]:
     if start - out[0] > 1e-9:
         out.insert(0, start)
     return out
+
+
+def planned(
+    start: float, step: float, near: list[tuple[float, float]], far: float
+) -> list[float]:
+    """How far out the part is at each reading where `--step` isn't given: every `step` over each
+    stretch in `near`, and a step past each end, and every `far` elsewhere, from `start` down to
+    0. Every reading is a whole number of `step`s out, but `start` itself."""
+    kept = {round(i * step, 9) for lo, hi in near for i in _between(lo - step, hi + step, step)}
+    for out in (round(i * far, 9) for i in range(int(math.floor(start / far + 1e-9)) + 1)):
+        kept.add(out)
+    kept = {out for out in kept if -1e-9 <= out <= start + 1e-9}
+    kept.update({0.0, start})
+    return sorted(kept, reverse=True)
+
+
+def _between(lo: float, hi: float, step: float) -> range:
+    """The whole numbers of steps from `lo` to `hi`, both ends in, and none under 0."""
+    return range(max(0, math.ceil(lo / step - 1e-9)), math.floor(hi / step + 1e-9) + 1)
+
+
+def merged(stretches: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Stretches of the way, those that meet or lie over each other made one, nearest first."""
+    out: list[tuple[float, float]] = []
+    for lo, hi in sorted(stretches):
+        if out and lo <= out[-1][1] + 1e-9:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def far_step(start: float, step: float, near: list[tuple[float, float]], most: int = FAR) -> float:
+    """The step further out, where nothing of the others can meet it: a whole number of
+    `step`s, enough to keep to about `most` readings there."""
+    far = max(0.0, start - sum(hi - lo for lo, hi in near))
+    return max(1, math.ceil(far / max(1, most) / step - 1e-9)) * step
+
+
+def readings_for(
+    start: float, step: float, near: list[tuple[float, float]]
+) -> tuple[list[float], float] | None:
+    """Where `--step` isn't given, the readings and the far step, never more than `READINGS`
+    readings: the far ones further apart till they're kept to it. None where the near ones,
+    the start and where it sits are over it alone."""
+    fine = fine_readings(start, step, near)
+    if fine > READINGS:
+        return None
+    far = far_step(start, step, near, min(FAR, READINGS - fine))
+    outs = planned(start, step, near, far)
+    while len(outs) > READINGS and far < start:
+        far += step
+        outs = planned(start, step, near, far)
+    return (outs, far) if len(outs) <= READINGS else None
+
+
+def fine_readings(start: float, step: float, near: list[tuple[float, float]]) -> int:
+    """How many readings the stretches in `near` take, every `step` and a step past each end."""
+    kept = {i for lo, hi in near for i in _between(lo - step, hi + step, step)}
+    return len({i for i in kept if i * step <= start + 1e-9})
+
+
+def stretch(low: Any, high: Any, other: tuple[Any, Any], sign: int) -> tuple[Any, Any]:
+    """How far out, along a way out of `sign`, something whose heights along it are `low` to
+    `high` can meet something whose heights along it are `other`: past either end the two are
+    apart along the way. Figures or arrays of them."""
+    if sign > 0:
+        return other[0] - high, other[1] - low
+    return low - other[1], high - other[0]
+
+
+def reach_grid(
+    moving: tuple[np.ndarray, np.ndarray], others: list[tuple[np.ndarray, np.ndarray]], axis: int
+) -> Grid | None:
+    """Rays along the way over where the moving part's box overlaps any other's, seen along it,
+    and a spacing past it each way, so the squares round the rays cover all of it. None where
+    the boxes don't overlap: nothing can meet."""
+    across = [a for a in range(3) if a != axis]
+    low = np.maximum(moving[0], np.min([o[0] for o in others], axis=0))[across]
+    high = np.minimum(moving[1], np.max([o[1] for o in others], axis=0))[across]
+    if (high < low - 1e-9).any():
+        return None
+    size = np.maximum(high - low, 0.0)
+    spacing = max(COARSE, math.sqrt(size[0] * size[1] / CELLS))
+    grid = grid_over(axis, low - spacing, high + spacing, spacing, CELLS)
+    if grid.spacing > spacing:
+        grid = grid_over(axis, low - grid.spacing, high + grid.spacing, grid.spacing, CELLS)
+    return grid
+
+
+def heights(
+    mesh: tuple[np.ndarray, np.ndarray], grid: Grid, pad: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Each cell of the grid, the square `spacing` across round its ray, and every stretch of
+    height along the way that the mesh's solid may have over it, `pad` more each way, merged:
+    the cell, from, and to, sorted (mqucifer/print-shop#430).
+
+    A point of the solid over a cell is level with its ray, on a line to it inside the square.
+    Either the ray is inside the solid at that height, one of its stretches, or that line
+    crosses the solid's surface, a triangle whose outline seen along the way meets the square
+    and whose heights span the point's. So both are kept: each ray's stretches inside, and each
+    triangle's heights over every square it meets. A ray that ran along an edge keeps the mesh's
+    whole height. `pad` widens each square and each stretch, for the mesh's chords."""
+    points, facets = mesh
+    first, second = grid.across
+    hit, depth = crossings(points, facets, grid)
+    low, high, _ = spans(hit, depth, grid.cells)
+    rows, cols = np.nonzero(~np.isnan(low))
+    cells = [rows]
+    lows = [low[rows, cols] - pad]
+    highs = [high[rows, cols] + pad]
+    corners = points[facets]
+    u, v, w = corners[:, :, first], corners[:, :, second], corners[:, :, grid.axis]
+    if len(hit):
+        odd = np.flatnonzero(np.bincount(hit, minlength=grid.cells) % 2 == 1)
+        cells.append(odd)
+        lows.append(np.full(len(odd), float(w.min()) - pad))
+        highs.append(np.full(len(odd), float(w.max()) + pad))
+    half = grid.spacing / 2 + pad
+    count = np.array(grid.count)
+    origin = np.array(grid.low)
+    lo_ij = np.ceil((np.column_stack([u.min(1), v.min(1)]) - half - origin) / grid.spacing)
+    hi_ij = np.floor((np.column_stack([u.max(1), v.max(1)]) + half - origin) / grid.spacing)
+    lo_ij = np.maximum(lo_ij, 0).astype(np.int64)
+    hi_ij = np.minimum(hi_ij, count - 1).astype(np.int64)
+    sizes = np.maximum(hi_ij - lo_ij + 1, 0)
+    total = sizes[:, 0] * sizes[:, 1]
+    # Each edge's normal seen along the way, and the triangle's reach along it.
+    normals = []
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        nx, ny = -(v[:, b] - v[:, a]), u[:, b] - u[:, a]
+        along = u * nx[:, None] + v * ny[:, None]
+        normals.append((nx, ny, along.min(1), along.max(1)))
+    chosen = np.flatnonzero(total > 0)
+    start = 0
+    while start < len(chosen):
+        end = start + 1
+        budget = int(total[chosen[start]])
+        while end < len(chosen) and budget + total[chosen[end]] <= 2_000_000:
+            budget += int(total[chosen[end]])
+            end += 1
+        tri = np.repeat(chosen[start:end], total[chosen[start:end]])
+        k = np.arange(len(tri)) - np.repeat(
+            np.cumsum(total[chosen[start:end]]) - total[chosen[start:end]],
+            total[chosen[start:end]],
+        )
+        ii = lo_ij[tri, 0] + k // sizes[tri, 1]
+        jj = lo_ij[tri, 1] + k % sizes[tri, 1]
+        cx = origin[0] + ii * grid.spacing
+        cy = origin[1] + jj * grid.spacing
+        meets = np.ones(len(tri), dtype=bool)
+        for nx, ny, least, most in normals:
+            centre = cx * nx[tri] + cy * ny[tri]
+            reach = half * (np.abs(nx[tri]) + np.abs(ny[tri]))
+            meets &= (centre + reach >= least[tri]) & (centre - reach <= most[tri])
+        cells.append((ii * grid.count[1] + jj)[meets])
+        lows.append(w[tri[meets]].min(1) - pad)
+        highs.append(w[tri[meets]].max(1) + pad)
+        start = end
+    return merged_cells(np.concatenate(cells), np.concatenate(lows), np.concatenate(highs))
+
+
+def merged_cells(
+    cells: np.ndarray, low: np.ndarray, high: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stretches by cell, those of a cell that meet or lie over each other made one, sorted by
+    cell and then by height."""
+    if not len(cells):
+        return cells.astype(np.int64), low, high
+    order = np.lexsort((low, cells))
+    cells, low, high = cells[order].astype(np.int64), low[order], high[order]
+    base = float(low.min())
+    room = float(high.max()) - base + 1.0
+    # Each cell's heights on a stretch of its own, so one running top serves them all.
+    top = np.maximum.accumulate((high - base) + cells * 2 * room)
+    starts = np.ones(len(cells), dtype=bool)
+    starts[1:] = (cells[1:] != cells[:-1]) | (
+        (low[1:] - base) + cells[1:] * 2 * room > top[:-1] + 1e-9
+    )
+    at = np.flatnonzero(starts)
+    return cells[at], low[at], np.maximum.reduceat(high, at)
+
+
+def meeting(
+    moving: tuple[np.ndarray, np.ndarray, np.ndarray],
+    other: tuple[np.ndarray, np.ndarray, np.ndarray],
+    sign: int,
+    start: float,
+) -> list[tuple[float, float]]:
+    """Where along the way, from where it sits to `start`, the moving part's heights over a
+    cell can meet the other's over the same cell: every pair of their stretches there, merged.
+    Nowhere else can any of the two meet."""
+    cells, low, high = moving
+    theirs, their_low, their_high = other
+    first = np.searchsorted(cells, theirs, "left")
+    count = np.searchsorted(cells, theirs, "right") - first
+    pick = np.repeat(np.arange(len(theirs)), count)
+    if not len(pick):
+        return []
+    mine = first[pick] + np.arange(len(pick)) - np.repeat(np.cumsum(count) - count, count)
+    lo, hi = stretch(low[mine], high[mine], (their_low[pick], their_high[pick]), sign)
+    lo, hi = np.maximum(lo, 0.0), np.minimum(hi, start)
+    keep = hi - lo > 1e-6
+    lo, hi = lo[keep], hi[keep]
+    if not len(lo):
+        return []
+    order = np.argsort(lo)
+    lo, hi = lo[order], hi[order]
+    top = np.maximum.accumulate(hi)
+    starts = np.ones(len(lo), dtype=bool)
+    starts[1:] = lo[1:] > top[:-1] + 1e-9
+    at = np.flatnonzero(starts)
+    ends = np.maximum.reduceat(hi, at)
+    return [(float(a), float(b)) for a, b in zip(lo[at], ends, strict=True)]
+
+
+def _stretches(near: list[tuple[float, float]]) -> str:
+    """Stretches of the way as a reply says them, to a thousandth of a mm."""
+    return ", ".join(f"{round(lo, 3):g} to {round(hi, 3):g}" for lo, hi in near)
 
 
 def _xyz(point: Any) -> str:
@@ -309,9 +568,14 @@ class Way:
             if not name.lower().endswith((".step", ".stp")):
                 raise NoAnswer(f"fit-on reads STEP files, and {name} isn't one")
         clear = args.start == "clear"
-        if args.step <= 0 or (not clear and args.start <= 0):
+        #: Whether `--step` was given: then every reading is that far apart, as asked.
+        self.given_step = getattr(args, "step", None) is not None
+        #: The step wherever anything of the others can meet it, and the whole way if given.
+        self.step = float(args.step) if self.given_step else STEP
+        if self.step <= 0 or (not clear and args.start <= 0):
             raise NoAnswer("--from and --step are distances, more than 0")
         self.vector = FreeCAD.Vector
+        self._meshes: tuple[Any, list[Any]] | None = None
         # A part built flat is read where it sits among the others (mqucifer/print-shop#201),
         # and a file the assembly names in several parts once as each (mqucifer/print-shop#343).
         given = getattr(args, "placed", None)
@@ -375,13 +639,53 @@ class Way:
         self.across = tuple(a for a in range(3) if a != self.axis)
         #: Whether `--from` was `clear`, and so read off the boxes.
         self.cleared = clear
-        start = self.clear(args.step) if clear else float(args.start)
-        if start / args.step > 2000:
+        start = self.clear(self.step) if clear else float(args.start)
+        #: The stretches of the way read every `step`, nearest first, and the step elsewhere.
+        self.near: list[tuple[float, float]] = [(0.0, start)]
+        self.far = self.step
+        if self.given_step:
+            if start / self.step > READINGS:
+                raise NoAnswer(
+                    f"--from {start:g} in steps of {self.step:g} is over {READINGS} readings: "
+                    "give a larger --step"
+                )
+            self.offsets = offsets(start, self.step)
+            return
+        self.near = self.in_the_way(start)
+        fine = fine_readings(start, self.step, self.near)
+        plan = readings_for(start, self.step, self.near)
+        if plan is None:
             raise NoAnswer(
-                f"--from {start:g} in steps of {args.step:g} is over 2000 readings: give a "
-                "larger --step"
+                f"--from {start:g}: something of what it goes onto can meet it from "
+                f"{_stretches(self.near)} mm out, {fine} readings in steps of {self.step:g}, "
+                f"and the start and where it sits, over {READINGS}: give a larger --step"
             )
-        self.offsets = offsets(start, args.step)
+        self.offsets, self.far = plan
+
+    def meshes(self) -> tuple[tuple[np.ndarray, np.ndarray], list[tuple[np.ndarray, np.ndarray]]]:
+        """The moving part's mesh and each other's, made once for both their uses."""
+        if self._meshes is None:
+            self._meshes = (_mesh(self.moving), [_mesh(shape) for shape in self.onto])
+        return self._meshes
+
+    def in_the_way(self, start: float) -> list[tuple[float, float]]:
+        """The stretches of the way, from where it sits to `start`, where anything of the others
+        can meet it (mqucifer/print-shop#430). Seen along the way, over each cell of a grid,
+        each part's heights are those its solid may have there (`heights`); the two can only
+        meet where, over some cell, a stretch of one's comes level with a stretch of the
+        other's (`meeting`). Past every such stretch nothing of the two can meet, however far
+        apart the readings are."""
+        moving, onto = self.meshes()
+        grid = reach_grid(_box(self.moving), [_box(shape) for shape in self.onto], self.axis)
+        if grid is None:
+            return []
+        # Each mesh is within a chord of its solid, and a hair more for the arithmetic.
+        pad = CHORD + 1e-6
+        mine = heights(moving, grid, pad)
+        found: list[tuple[float, float]] = []
+        for mesh in onto:
+            found.extend(meeting(mine, heights(mesh, grid, pad), self.sign, start))
+        return merged(found)
 
     def clear(self, step: float) -> float:
         """How far out the moving part's box is past every other file's along its way out, and a
@@ -428,6 +732,52 @@ class Way:
         return found
 
 
+def _read(way: Way, report: Report) -> list[dict[str, Any]]:
+    """Every piece at every reading, in the readings' order. They're read in an order spread
+    through them, so the time each takes so far is like the rest's, and a way whose readings
+    project past the host's limit takes up the longer one offered and states its own, as
+    `clearance` does (`pace`, mqucifer/print-shop#430); past any limit it stops itself, saying
+    how far it got."""
+    paced = pace.Pace.from_env()
+    under = paced.limit
+    count = len(way.offsets)
+    found: dict[int, list[dict[str, Any]]] = {}
+    spent = 0.0
+    said = f"fit-on: reading {count} steps"
+    with progress.step(said):
+        last = time.monotonic()
+        for done, j in enumerate(pace.spread(count), 1):
+            clock = time.monotonic()
+            found[j] = way.pieces(way.offsets[j])
+            spent += time.monotonic() - clock
+            what = paced.after(progress.since(), done, spent, count - done)
+            if what == "stop":
+                assert paced.limit is not None
+                raise NoAnswer(
+                    f"it stopped itself before its {paced.limit:.0f} s limit, having read {done} "
+                    f"of its {count} readings, {spent / done:.3g} s each: give a larger --step"
+                )
+            if what is not None or time.monotonic() - last > progress.EVERY:
+                limit = f", under a limit of {paced.limit:.0f} s" if paced.took else ""
+                progress.again(f"{said}: {done} read{limit}")
+                last = time.monotonic()
+    if paced.took is not None:
+        projected, after = paced.took
+        report.numbers["limit"] = {
+            "limit_s": under,
+            "offered_s": paced.offer,
+            "stated_s": paced.limit,
+            "projected_s": round(projected, 1),
+            "taken_after": after,
+        }
+        report.line(
+            f"limit: {under:.0f} s, and its {count} readings projected {projected:.0f} s after "
+            f"{after} of them, so it took up the longer limit offered, {paced.offer:.0f} s, and "
+            f"stated {paced.limit:.0f} s of it, {pace.ROOM:g} times the projection at most"
+        )
+    return [piece for j in range(count) for piece in found[j]]
+
+
 def _over(one: dict[str, Any], other: dict[str, Any], across: tuple[int, ...]) -> bool:
     """Whether two pieces lie over each other seen along the way on: the same place."""
     return one["file"] == other["file"] and all(
@@ -438,22 +788,43 @@ def _over(one: dict[str, Any], other: dict[str, Any], across: tuple[int, ...]) -
 
 
 def _places(pieces: list[dict[str, Any]], across: tuple[int, ...]) -> list[list[dict[str, Any]]]:
-    """The pieces of every step, gathered into places: those that lie over each other."""
-    group = list(range(len(pieces)))
-
-    def find(i: int) -> int:
-        while group[i] != i:
-            group[i] = group[group[i]]
-            i = group[i]
-        return i
-
-    for i, one in enumerate(pieces):
-        for j in range(i):
-            if _over(one, pieces[j], across):
-                group[find(i)] = find(j)
+    """The pieces of every step, gathered into places: those that lie over each other, and
+    those over them, as `_over` reads two. Each piece is joined to every earlier one it lies
+    over at once, by their roots, so a long way's thousands of pieces gather in seconds."""
+    count = len(pieces)
+    if not count:
+        return []
+    names: dict[str, int] = {}
+    files = np.array([names.setdefault(p["file"], len(names)) for p in pieces])
+    low = np.array([[p["box"][0][a] for a in across] for p in pieces], dtype=float)
+    high = np.array([[p["box"][1][a] for a in across] for p in pieces], dtype=float)
+    parent = np.arange(count)
+    for i in range(1, count):
+        over = (
+            (files[:i] == files[i])
+            & np.all(low[:i] <= high[i] + 1e-6, axis=1)
+            & np.all(low[i] <= high[:i] + 1e-6, axis=1)
+        )
+        joined = np.flatnonzero(over)
+        if not len(joined):
+            continue
+        roots = joined
+        while True:
+            up = parent[roots]
+            if (up == roots).all():
+                break
+            roots = up
+        parent[np.unique(roots)] = i
+        parent[joined] = i
+    roots = np.arange(count)
+    while True:
+        up = parent[roots]
+        if (up == roots).all():
+            break
+        roots = up
     gathered: dict[int, list[dict[str, Any]]] = {}
     for i, one in enumerate(pieces):
-        gathered.setdefault(find(i), []).append(one)
+        gathered.setdefault(int(roots[i]), []).append(one)
     return list(gathered.values())
 
 
@@ -477,8 +848,12 @@ class Rays:
 
     def __init__(self, way: Way) -> None:
         self.way = way
-        self.moving = _mesh(way.moving)
-        self.onto = [_mesh(shape) for shape in way.onto]
+        # `fit-on`'s own way has its meshes made already; `load`'s way in (`way_in`) doesn't.
+        made = getattr(way, "meshes", None)
+        if made is not None:
+            self.moving, self.onto = made()
+        else:
+            self.moving, self.onto = _mesh(way.moving), [_mesh(shape) for shape in way.onto]
         self.dropped = 0
         low, high = _box(way.moving)
         lows, highs = zip(*(_box(shape) for shape in way.onto), strict=True)
@@ -568,11 +943,11 @@ def run(args: Any, report: Report) -> None:
         way.parts,
         way.moved,
     )
-    every = [piece for out in way.offsets for piece in way.pieces(out)]
+    every = _read(way, report)
     places = []
     for group in _places(every, way.across):
         outs = sorted({p["out_mm"] for p in group})
-        best = dict(_deepest(way, group, args.step))
+        best = dict(_deepest(way, group, way.step))
         best.update(first_mm=outs[-1], last_mm=outs[0], readings=len(outs), seated=outs[0] == 0)
         places.append(best)
     places.sort(key=lambda p: (-p["depth_mm"], -p["volume_mm3"]))
@@ -665,7 +1040,10 @@ def _say(
     report.numbers["along"] = args.along
     report.numbers["from_mm"] = outs[0]
     report.numbers["from_clear"] = way.cleared
-    report.numbers["step_mm"] = args.step
+    report.numbers["step_mm"] = way.step
+    report.numbers["step_given"] = way.given_step
+    report.numbers["near_mm"] = [[lo, hi] for lo, hi in way.near]
+    report.numbers["far_step_mm"] = way.far
     report.numbers["readings"] = len(outs)
     report.numbers["places"] = places
     report.numbers["depth_mm"] = places[0]["depth_mm"] if places else 0.0
@@ -682,9 +1060,27 @@ def _say(
             f"--printed-to: {name} as it's printed up to z={height:g} in its own frame, what's "
             "above taken off"
         )
-    read = (
-        f"from {outs[0]:g} mm out along {args.along} to where it sits, read every {args.step:g} mm"
-    )
+    read = f"from {outs[0]:g} mm out along {args.along} to where it sits, read every "
+    read += f"{way.step if way.near else way.far:g} mm"
+    if way.far > way.step and way.near:
+        near = _stretches(way.near)
+        read += (
+            f" wherever anything of what it goes onto can meet it ({near} mm out), and every "
+            f"{way.far:g} mm elsewhere, where nothing can"
+        )
+        report.line(
+            f"--step not given: every {way.step:g} mm from {near} mm out, where something of "
+            f"what it goes onto can meet {way.name}, read over each cell seen along "
+            f"{args.along}, and every {way.far:g} mm elsewhere, where nothing can: "
+            f"{len(outs)} readings"
+        )
+    elif way.far > way.step:
+        read += ", as nothing of what it goes onto can meet it anywhere along it"
+        report.line(
+            f"--step not given: every {way.far:g} mm, as nothing of what it goes onto can meet "
+            f"{way.name} anywhere along {args.along}, read over each cell seen along it: "
+            f"{len(outs)} readings"
+        )
     if way.cleared:
         report.line(
             f"--from clear: {outs[0]:g} mm out, where {way.name}'s box is past every other "

@@ -81,6 +81,12 @@ pocket in its top and a boss in the pocket against its wall.
 turned 15° about its axis so its seam isn't the counterbore's: 0.15 mm of play, a fit's, and
 0.2 µm, a hair, which no mesh parts; and with the top's corner at the origin rounded 0.03 mm, a
 micro-arc no print has.
+
+`tall/` (mqucifer/print-shop#430): a shelf on the floor of a case whose walls stand 600 mm over
+it, lifted out the whole way; with a lip 0.5 mm thick 0.3 mm over the shelf, 6.5 mm above it;
+and with a post up the case's middle through a hole in the shelf it fits. An angle-section leg
+600 tall going out down past a shelf's corner in its notch; a disc in a tube 600 tall, with
+and without a tab 0.3 mm over its edge; and a lofted leg out down through an apron's hole.
 """
 
 from __future__ import annotations
@@ -1419,6 +1425,66 @@ def capped() -> None:
              [{"plane": "z=0", "how": "fixed"}])  # fmt: skip
 
 
+#: The tall case (mqucifer/print-shop#430): its walls' top, the shelf's top, the lip's foot and
+#: its top, and how far the lip stands in from its wall, in mm.
+TALL_TOP, TALL_SHELF_TOP, TALL_LIP_LOW, TALL_LIP_HIGH, TALL_LIP_IN = 602.0, 3.5, 10.0, 10.5, 0.5
+#: How far the tube's tab reaches over the disc's edge, in mm.
+TALL_TAB_IN = 0.3
+
+
+def tall() -> None:
+    """A long way on (mqucifer/print-shop#430). A case: a floor 60 x 60 x 2 and two walls 2 thick
+    up to z 602 at x ±28 to ±30, and a shelf 55.6 x 50 x 1.5 on the floor, 0.2 mm clear of each
+    wall. Lifted out along +z, its box is past the case's 600 mm out. In the case with a lip, a
+    wall 0.5 mm thick from z 10 inside the -x wall reaches 0.5 mm in, 0.3 mm over the shelf, which
+    passes it from 6.5 mm out to 8.5. In the case with a post, one 4 x 4 stands up its middle to
+    the walls' top, through a hole 4 x 4 in the shelf that it touches all the way.
+
+    And a tall part past a short one inside its box: an angle-section leg 600 tall, its flanges 5
+    thick and 30 wide, and a shelf's corner 10 thick in its notch, 1 mm clear of both flanges,
+    2 mm over the leg's foot; the leg goes out down. A disc 60 across and 1.5 thick on the floor
+    of a tube 61 across inside and 600 tall over it; and the tube with a tab 0.5 mm thick from
+    z 10 inside its +x wall, 0.3 mm over the disc's edge."""
+    out = Path("tall")
+    floor = box((-30, -30, 0), (30, 30, 2))
+    walls = box((-30, -30, 0), (-28, 30, TALL_TOP)).fuse(box((28, -30, 0), (30, 30, TALL_TOP)))
+    case = floor.fuse(walls).removeSplitter()
+    save(case, out / "case.step")
+    lip = box((-28, -30, TALL_LIP_LOW), (-28 + TALL_LIP_IN, 30, TALL_LIP_HIGH))
+    save(case.fuse(lip).removeSplitter(), out / "case-lip.step")
+    post = box((-2, -2, 2), (2, 2, TALL_TOP))
+    save(case.fuse(post).removeSplitter(), out / "case-post.step")
+    shelf = box((-27.8, -25, 2), (27.8, 25, TALL_SHELF_TOP))
+    save(shelf, out / "shelf.step")
+    save(shelf.cut(box((-2, -2, 1), (2, 2, 5))), out / "shelf-holed.step")
+    leg = box((0, 0, 0), (5, 30, 600)).fuse(box((5, 0, 0), (30, 5, 600))).removeSplitter()
+    save(leg, out / "leg.step")
+    save(box((6, 6, 2), (60, 60, 12)), out / "corner.step")
+    tube = Part.makeCylinder(32, TALL_TOP).cut(
+        Part.makeCylinder(30.5, TALL_TOP, App.Vector(0, 0, 2))
+    )
+    save(tube, out / "tube.step")
+    tab = box((30.0 - TALL_TAB_IN, -3, TALL_LIP_LOW), (31, 3, TALL_LIP_HIGH))
+    save(tube.fuse(tab).removeSplitter(), out / "tube-tab.step")
+    save(Part.makeCylinder(30, 1.5, App.Vector(0, 0, 2)), out / "disc.step")
+    # A leg lofted through four ellipses, its side one B-spline face as a CAD export's is, from
+    # 24 x 22 at its foot to 36 x 32 at its top 600 mm up, leaning 3 mm toward +x; going out
+    # down through an apron 10 thick at z 100, its hole a rounded rectangle. The wider hole
+    # meets it from about 237 mm out, about 1,150 readings; the narrower from about 24, about
+    # 1,950: each a long true overlap, read at every one (mqucifer/print-shop#430).
+    sections = [(24, 22, 0, 0), (28, 25, 200, 1.5), (33, 29, 400, 2.5), (36, 32, 600, 3)]
+    wires = [
+        Part.Wire([Part.Ellipse(App.Vector(dx, 0, z), a / 2, b / 2).toShape()])
+        for a, b, z, dx in sections
+    ]
+    save(Part.makeLoft(wires, True, False), out / "taper.step")
+    for name, (wide, deep) in (("apron-wide", (35.6, 29.0)), ("apron-narrow", (28.0, 25.5))):
+        hole = box((-wide / 2 + 0.5, -deep / 2, 95), (wide / 2 + 0.5, deep / 2, 115))
+        upright = [e for e in hole.Edges if abs(e.tangentAt(e.FirstParameter).z) > 0.99]
+        apron = box((-40, -40, 100), (40, 40, 110)).cut(hole.makeFillet(5, upright))
+        save(apron, out / f"{name}.step")
+
+
 def main() -> None:
     loads()
     capped()
@@ -1441,6 +1507,7 @@ def main() -> None:
     large()
     stool()
     sleeved()
+    tall()
     out = Path("snap")
     seated = WALL_Y + ROOM
     save(base(seated), out / "box.step")
