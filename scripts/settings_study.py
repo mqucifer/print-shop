@@ -126,18 +126,32 @@ def hand_over(out: Path, study_id: str, root: Path = review.REVIEW_DIR,
               notices: Path | None = None) -> None:
     """The study in `out` put out for review under `root`, and the person told once, in one line
     (`study.review`): on this output, and appended to `notices` where it's given. A study that
-    couldn't be put out says so in that line instead: the study stands as it was recorded."""
+    couldn't be put out says so in that line instead: the study stands as it was recorded, so
+    nothing here raises. A notices file that can't be written to is said, once, on stderr."""
+    told: list[str] = []
+
     def notify(line: str) -> None:
+        told.append(line)
         print(line, flush=True)
-        if notices is not None:
+        if notices is None:
+            return
+        try:
             with notices.open("a", encoding="utf-8") as kept:
                 kept.write(f"{datetime.now(UTC).isoformat(timespec='seconds')} {line}\n")
+        except OSError as exc:
+            print(f"the line above couldn't be added to {notices}: {exc}", file=sys.stderr,
+                  flush=True)
 
     try:
         review.put_out(out, study_id, notify, root)
     except (ValueError, OSError, KeyError) as exc:
-        notify(f"the settings study {study_id} ended, in {out}, and couldn't be put out for "
-               f"review: {exc}")
+        if told:
+            # Told already: what went wrong after is said, not told again.
+            print(f"the settings study {study_id} was put out for review, and then: {exc}",
+                  file=sys.stderr, flush=True)
+        else:
+            notify(f"the settings study {study_id} ended, in {out}, and couldn't be put out "
+                   f"for review: {exc}")
 
 
 def _say_left(slots: Slots | Pool) -> None:

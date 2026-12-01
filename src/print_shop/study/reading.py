@@ -196,7 +196,8 @@ class Figure:
                 "share": round(self.share, 4), "where": list(self.where or ()),
                 "way": self.way, "infill": self.infill, "unchecked": self.unchecked,
                 "held": self.held, "words": self.words, "kind": self.kind,
-                "across": self.across, "cell": self.cell, "name": self.name}
+                "across": self.across, "cell": self.cell, "name": self.name,
+                "joint": self.joint}
 
 
 @dataclass

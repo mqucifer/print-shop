@@ -124,6 +124,8 @@ def _figure(raw: dict[str, Any]) -> Figure:
     known = {f.name for f in fields(Figure)}
     values = {k: v for k, v in raw.items() if k in known}
     values["where"] = tuple(raw.get("where") or ()) or None
+    # A study written before `joint` was kept says a joint's figure by its kind alone.
+    values["joint"] = bool(raw.get("joint")) or raw.get("kind") == "joint"
     return Figure(**values)
 
 
@@ -190,10 +192,12 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
                 f"again: `uv run python scripts/settings_study.py send {study_id}`. Another "
                 f"candidate: `--candidate NAME`.", ""]
     else:
+        reason = f": {plain['reason']}" if plain.get("reason") else ""
+        # The model's own `recommend none` ends it "recommended", with no candidate.
+        how = (f"The study recommended none{reason}." if plain.get("ended") == "recommended"
+               else f"The study ended {plain.get('ended') or 'without saying how'}{reason}.")
         out += ["## No recommendation", "",
-                f"The study ended {plain.get('ended') or 'without saying how'}"
-                + (f": {plain['reason']}" if plain.get("reason") else "") + ". "
-                "Nothing is put out to print; another candidate can still be sent with "
+                f"{how} Nothing is put out to print; another candidate can still be sent with "
                 f"`uv run python scripts/settings_study.py send {study_id} --candidate NAME`.", ""]
 
     out += ["## Predicted, under each load case", ""]

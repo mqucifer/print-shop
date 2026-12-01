@@ -175,6 +175,71 @@ def test_a_study_with_no_recommendation_says_so_and_puts_nothing_out_to_print(
         review.to_send(folder)
 
 
+def _rewritten(study: Path, **changes: Any) -> None:
+    plain = json.loads((study / "study.json").read_text())
+    (study / "study.json").write_text(json.dumps({**plain, **changes}))
+
+
+def test_a_recommendation_resting_on_a_joints_figure_says_it_was_read_solid(
+    tmp_path: Path,
+) -> None:
+    """mqucifer/print-shop#420's review: study.json kept no `joint`, so the README never said a
+    joint was read solid."""
+    from print_shop.study.reading import Figure  # noqa: PLC0415
+
+    study = planted(tmp_path)
+    plain = json.loads((study / "study.json").read_text())
+    joint = Figure("bar+post", 0.0, 0.0, "%", 0.6, joint=True, kind="joint", name="bar+post")
+    plain["readings"][1]["cases"][0]["figures"] = [joint.plain()]
+    (study / "study.json").write_text(json.dumps(plain))
+    folder = review.put_out(study, STUDY, lambda _line: None, tmp_path / "review")
+    readme = (folder / "README.md").read_text()
+    assert "- **standing**: OK, its worst figure bar+post, at 60% of its limit" in readme
+    assert "- Its joints were read solid, stronger than printed" in readme
+
+    # A study written before `joint` was kept says it by the figure's kind.
+    older = {k: v for k, v in joint.plain().items() if k != "joint"}
+    plain["readings"][1]["cases"][0]["figures"] = [older]
+    (study / "study.json").write_text(json.dumps(plain))
+    folder = review.put_out(study, "study-older", lambda _line: None, tmp_path / "review")
+    assert "- Its joints were read solid" in (folder / "README.md").read_text()
+
+
+def test_the_model_recommending_none_is_said_plainly(tmp_path: Path) -> None:
+    """mqucifer/print-shop#420's review: `recommend none` ends it "recommended", with no
+    candidate, and the README read "The study ended recommended"."""
+    study = planted(tmp_path, recommended=None)
+    _rewritten(study, ended="recommended", reason="none passes standing within the limits")
+    told: list[str] = []
+    folder = review.put_out(study, STUDY, told.append, tmp_path / "review")
+    readme = (folder / "README.md").read_text()
+    assert ("The study recommended none: none passes standing within the limits. Nothing is put "
+            "out to print") in readme
+    assert "ended recommended" not in readme
+    assert sorted(p.name for p in folder.iterdir()) == ["README.md", "review.json", "study.md"]
+    assert told == [f"the settings study {STUDY} of {PART} is out for review in {folder}: it "
+                    "recommended none"]
+
+
+def test_a_notices_file_that_cant_be_written_is_said_once_and_the_person_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """mqucifer/print-shop#420's review: a failed append told the person again that the study
+    couldn't be put out, and raised out of the study after the ledger kept it."""
+    study = planted(tmp_path)
+    notices = tmp_path / "not-a-file"
+    notices.mkdir()
+    root = tmp_path / "review"
+    _script(monkeypatch).hand_over(study, STUDY, root, notices)
+    folder = root / "made-up-bracket" / STUDY
+    said = capsys.readouterr()
+    assert said.out == (f"the settings study {STUDY} of {PART} is out for review in {folder}: "
+                        f"c2 recommended; `settings_study.py send {STUDY}` queues it\n")
+    assert said.err.startswith(f"the line above couldn't be added to {notices}: ")
+    assert said.err.count("\n") == 1 and "couldn't be put out" not in said.err
+    assert json.loads((folder / "review.json").read_text())["notified_at"]
+
+
 def test_a_study_that_cant_be_put_out_still_tells_the_person_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
