@@ -84,8 +84,8 @@ from .job import (
 )
 from .remote import NoRoom, RanPastThere, Remote, stated
 
-__all__ = ["ROOM_WAIT", "ROOM_WAIT_KEY", "NoPlace", "NoRoomInTime", "Offered", "Offers", "Place",
-           "Pool", "room_wait"]
+__all__ = ["ROOM_WAIT", "ROOM_WAIT_KEY", "Clock", "NoPlace", "NoRoomInTime", "Offered", "Offers",
+           "Place", "Pool", "room_wait"]
 
 #: How long a job waits for a host's room, its own memory, in s, before it ends as NO ROOM
 #: (mqucifer/print-shop#429): a few hours, unless the settings state it, in hours.
@@ -126,6 +126,20 @@ class NoPlace(ValueError):
 class NoRoomInTime(NoPlace):
     """A job waited `Pool.room_wait` for a host's room and found none: NO ROOM, its message the
     figures (mqucifer/print-shop#429). Never read on a host that can't hold it in its place."""
+
+
+class Clock:
+    """The pool's clock: what time it is, by `time.monotonic`, and a wait on the pool's lock of
+    up to `timeout` s, ended early as it's notified (a job there ends). A test passes its own,
+    stepped by hand, so a wait's bound is read by that clock, never the host's speed
+    (mqucifer/print-shop#437)."""
+
+    def now(self) -> float:
+        return time.monotonic()
+
+    def wait(self, lock: threading.Condition, timeout: float) -> None:
+        """Under `lock`, as `threading.Condition.wait`."""
+        lock.wait(timeout=timeout)
 
 
 @dataclass(frozen=True)
@@ -213,8 +227,11 @@ class Pool:
     """This host's slots and each remote's, and the runner that runs a job where its slot is."""
 
     def __init__(self, here: Slots, remotes: list[Remote] | None = None,
-                 here_runner: Runner = run_here, room_wait: float = ROOM_WAIT) -> None:
+                 here_runner: Runner = run_here, room_wait: float = ROOM_WAIT,
+                 clock: Clock | None = None) -> None:
         self.places = [Place(HERE, here)]
+        #: What time it is, and how a job waits for a look again (`Clock`).
+        self.clock = clock or Clock()
         for remote in remotes or ():
             stated = remote.host
             slots = Slots(Budget(stated.memory_mb, len(stated.cores), source="its settings"),
@@ -268,7 +285,7 @@ class Pool:
              refused: set[str] | None = None) -> _Held | None:
         """A slot on `place` where it holds the job now, else None; and where its reservation
         was refused for the host's room as read now, its name added to `refused`."""
-        if place.remote is not None and time.monotonic() < place.no_room_until:
+        if place.remote is not None and self.clock.now() < place.no_room_until:
             return None
         cores = place.slots.hold(memory_mb, cpus)
         if cores is None:
@@ -282,7 +299,7 @@ class Pool:
             with self._lock:
                 place.no_room, place.refusals = str(exc), place.refusals + 1
                 place.refused = exc
-                place.no_room_until = time.monotonic() + LOOK_AGAIN
+                place.no_room_until = self.clock.now() + LOOK_AGAIN
             if refused is not None:
                 refused.add(place.name)
             return None
@@ -361,7 +378,7 @@ class Pool:
     def _place(self, memory_mb: int, cpus: int, kind: str | None, group: str | None,
                group_mb: int, stated: bool = False, group_stated: bool = False) -> _Held:
         token = next(self._takes)
-        arrived = time.monotonic()
+        arrived = self.clock.now()
         what = (f"{group}'s `{kind}`" if group and kind else f"`{kind}`" if kind
                 else f"a job of {memory_mb / 1024:.1f} GiB")
         #: Since when it has waited for a host's own room, by the clock: None while it doesn't.
@@ -428,13 +445,13 @@ class Pool:
                 held.place.holding += 1
             self._not_waiting(token)
             if began is not None:
-                self._tell(f"{what} waited {_for(time.monotonic() - began)} for room, and "
+                self._tell(f"{what} waited {_for(self.clock.now() - began)} for room, and "
                            f"was placed on {held.place.name}")
             return held, None
         began = self._waiting(places, take, what, began, fresh)
         with self._lock:
             if sum(p.slots.ended for p in self.places) == seen:
-                self._lock.wait(timeout=LOOK_AGAIN)
+                self.clock.wait(self._lock, LOOK_AGAIN)
         return None, began
 
     def _waiting(self, places: list[Place], take: tuple[int, float], what: str,
@@ -451,7 +468,7 @@ class Pool:
                 a job since.
         """
         token, arrived = take
-        now = time.monotonic()
+        now = self.clock.now()
         text = ""
         told: list[str] = []
         with self._lock:
@@ -585,7 +602,7 @@ class Pool:
             job = dataclasses.replace(job, memory=f"{held.memory_mb}m")
             with self._lock:
                 place.started_larger += 1
-        began = time.monotonic()
+        began = self.clock.now()
         try:
             if place.remote is None:
                 done = self.here_runner(job)
@@ -596,14 +613,14 @@ class Pool:
             with self._lock:
                 place.ran_past += 1
                 if held.kind is not None:
-                    place.seconds.setdefault(held.kind, []).append(time.monotonic() - began)
+                    place.seconds.setdefault(held.kind, []).append(self.clock.now() - began)
             raise
         except HostLost as exc:
             with self._lock:
                 place.down = str(exc)
             raise
         self._avoided().clear()
-        seconds = time.monotonic() - began
+        seconds = self.clock.now() - began
         with self._lock:
             place.placed += 1
             if done.saved and held.kind is not None:
@@ -770,7 +787,7 @@ class Pool:
                 continue
             with self._lock:
                 if sum(p.slots.ended for p in self.places) == seen:
-                    self._lock.wait(timeout=LOOK_AGAIN)
+                    self.clock.wait(self._lock, LOOK_AGAIN)
 
     def _said(self, text: str) -> None:
         with self._lock:

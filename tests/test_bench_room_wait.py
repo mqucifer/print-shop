@@ -8,6 +8,10 @@ said with the figures, and is never read on a host that can't hold it in its pla
 
 The remote is made up: `tests/fake_docker.py` stands in for `docker -H ssh://HOST`, its MemFree
 `ROOT/meminfo`. Docker and SSH are never asked, and every part is made up.
+
+A wait's time is the pool's clock, and a test that times one steps that clock itself (`_Stepped`):
+each read takes its slot on its own thread, and what the test reads or changes between steps
+falls between two of its looks, never in one, however slow the host (mqucifer/print-shop#437).
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ import pytest
 from print_shop.bench import pool as pool_mod
 from print_shop.bench.budget import Budget, Slots
 from print_shop.bench.job import BenchJob, JobResult
-from print_shop.bench.pool import ROOM_WAIT, NoRoomInTime, Pool, room_wait
+from print_shop.bench.pool import ROOM_WAIT, Clock, NoRoomInTime, Pool, room_wait
 from print_shop.bench.printed import Settings
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.study import orders
@@ -49,23 +53,27 @@ from tests.test_study_orders import ENV, _furniture_run, _script
 LOAD_MB = 8 * 1024
 #: The bound, in s, as a test runs it: the settings' is hours.
 BOUND = 2.0
+#: How often, in s, a waiting read looks again here (`_quick`): the pool's is 10 s.
+LOOK_AGAIN = 0.1
 NEEDS = r"needs MemFree 18\.0 GiB, has 15\.0 \(its floor 10\.0 GiB plus the job's 8\.0\)"
 
 
 @pytest.fixture(autouse=True)
 def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
     """A pool looks again every 0.1 s here, not every 10 s, so a bound of seconds is read."""
-    monkeypatch.setattr(pool_mod, "LOOK_AGAIN", 0.1)
+    monkeypatch.setattr(pool_mod, "LOOK_AGAIN", LOOK_AGAIN)
 
 
 def _pool(tmp_path: Path, free_gib: float, bound: float = BOUND,
-          here: Callable[[BenchJob], JobResult] | None = None) -> tuple[Pool, Path, list[str]]:
-    """Here and spark, spark's MemFree `free_gib`, and each line the pool says of a wait."""
+          here: Callable[[BenchJob], JobResult] | None = None,
+          clock: Clock | None = None) -> tuple[Pool, Path, list[str]]:
+    """Here and spark, spark's MemFree `free_gib`, and each line the pool says of a wait. Its
+    clock `clock`, else the host's."""
     root = tmp_path / "spark"
     there = _remote(root)
     _meminfo(root, free_gib)
     found = Pool(Slots(Budget(8 * 1024, 4)), [there], here_runner=here or _never,
-                 room_wait=bound)
+                 room_wait=bound, clock=clock)
     said: list[str] = []
     found.on_said = lambda line: said.append(line) if line else None
     return found, root, said
@@ -85,10 +93,131 @@ def _waits(said: list[str]) -> list[str]:
     return [line for line in said if " waits for room on " in line]
 
 
-def _later(seconds: float, act: Callable[[], object]) -> threading.Timer:
-    timer = threading.Timer(seconds, act)
-    timer.start()
-    return timer
+#: How long, in real s, a test waits for a thread it expects at once before it fails: never how a
+#: wait is timed, only a test that would otherwise hang.
+GIVE_UP = 60.0
+
+
+class _Read:
+    """A read taking its slot on its own thread, as a study's case does: where it was placed, or
+    its NO ROOM, and how long it took by the pool's clock. It holds its slot until `hold` is set,
+    where one is given, and says it holds one by `holding`."""
+
+    def __init__(self, found: Pool, group: str = "c1", kind: str = "load standing",
+                 hold: threading.Event | None = None) -> None:
+        self.found, self.group, self.kind, self.hold = found, group, kind, hold
+        self.placed: str | None = None
+        self.no_room: NoRoomInTime | None = None
+        self.raised: BaseException | None = None
+        self.took = 0.0
+        self.holding = threading.Event()
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self) -> None:
+        began = self.found.clock.now()
+        try:
+            with _take(self.found, self.group, self.kind):
+                self.placed = self.found.where()
+                self.holding.set()
+                if self.hold is not None:
+                    self.hold.wait(timeout=GIVE_UP)
+        except NoRoomInTime as exc:
+            self.no_room = exc
+        except BaseException as exc:  # noqa: BLE001 - raised again on the test's own thread
+            self.raised = exc
+        finally:
+            self.took = self.found.clock.now() - began
+
+    def ended(self) -> _Read:
+        """It, once its thread ends; anything but NO ROOM it raised, raised here."""
+        self.thread.join(timeout=GIVE_UP)
+        assert not self.thread.is_alive(), f"{self.group}'s read never ended"
+        if self.raised is not None:
+            raise self.raised
+        return self
+
+    def outcome(self) -> str | None:
+        """Where it was placed, once it ends; its NO ROOM raised here."""
+        no_room = self.ended().no_room
+        if no_room is not None:
+            raise no_room
+        return self.placed
+
+
+class _Stepped(Clock):
+    """The pool's clock as a test steps it (mqucifer/print-shop#437): its time moves only by
+    `step`, never by the host's. A read waiting for a look again waits until its look is due and
+    the step gives it its turn, one read at a time in the order they began to wait, each to its
+    next wait or its end before the next; or until a job of the pool's ends, as with `Clock`."""
+
+    def __init__(self) -> None:
+        self.at = 0.0
+        self._cv = threading.Condition()
+        #: Each waiting read's thread, with when its next look is due, in the order they waited.
+        self._due: dict[int, float] = {}
+        #: The turns given, so a read woken by another's turn waits on.
+        self._turns = 0
+        self._lock: threading.Condition | None = None
+
+    def now(self) -> float:
+        return self.at
+
+    def wait(self, lock: threading.Condition, timeout: float) -> None:
+        me = threading.get_ident()
+        with self._cv:
+            self._lock = lock
+            self._due[me] = self.at + timeout
+            turns = self._turns
+            self._cv.notify_all()
+        while True:
+            lock.wait()
+            with self._cv:
+                if me not in self._due:
+                    return  # its turn: `step` took it off
+                if self._turns == turns:
+                    del self._due[me]  # no turn given: a job of the pool's ended
+                    return
+                turns = self._turns
+
+    def settle(self, *reads: _Read) -> None:
+        """Until each of `reads` waits for its next look, or has ended."""
+        give_up = time.monotonic() + GIVE_UP
+        with self._cv:
+            while not all(not r.thread.is_alive() or r.thread.ident in self._due for r in reads):
+                assert time.monotonic() < give_up, "a read never came to its wait"
+                self._cv.wait(timeout=0.01)
+
+    def step(self, seconds: float, *reads: _Read) -> None:
+        """The clock moved on `seconds`: each look due in that time given its turn, by when it's
+        due. `reads` are every read that may wait meanwhile."""
+        end = self.at + seconds
+        while True:
+            self.settle(*reads)
+            with self._cv:
+                due = min(self._due.values(), default=end + 1)
+                if due > end:
+                    self.at = end
+                    return
+                self.at = due
+                given = [ident for ident, at in self._due.items() if at <= due]
+            for ident in given:
+                with self._cv:
+                    del self._due[ident]
+                    self._turns += 1
+                assert self._lock is not None
+                with self._lock:
+                    self._lock.notify_all()
+                self.settle(*reads)
+
+    def until_ended(self, read: _Read, *reads: _Read) -> None:
+        """Stepped a look at a time until `read` ends; `reads` the others that may wait."""
+        while True:
+            self.settle(read, *reads)
+            if not read.thread.is_alive():
+                return
+            assert self.at < 1000 * BOUND, f"{read.group}'s read never ended"
+            self.step(LOOK_AGAIN, read, *reads)
 
 
 # --------------------------------------------------------------------------
@@ -99,10 +228,14 @@ def _later(seconds: float, act: Callable[[], object]) -> threading.Timer:
 def test_a_wait_for_a_hosts_room_is_said_once_with_its_figures(tmp_path: Path) -> None:
     """MemFree jitters under a GiB as it waits: one line, the host, its MemFree as read, the
     floor and the job's memory, and when it will end."""
-    found, root, said = _pool(tmp_path, 15.0)
-    _later(0.5, lambda: _meminfo(root, 15.4))
-    with pytest.raises(NoRoomInTime), _take(found):
-        pass
+    clock = _Stepped()
+    found, root, said = _pool(tmp_path, 15.0, clock=clock)
+    read = _Read(found)
+    clock.step(0.5, read)
+    _meminfo(root, 15.4)
+    clock.until_ended(read)
+    with pytest.raises(NoRoomInTime):
+        read.outcome()
     waits = _waits(said)
     assert len(waits) == 1, said
     assert re.fullmatch(rf"c1's `load standing` waits for room on spark: it {NEEDS}\. It's read "
@@ -111,10 +244,14 @@ def test_a_wait_for_a_hosts_room_is_said_once_with_its_figures(tmp_path: Path) -
 
 
 def test_a_wait_is_said_again_on_a_material_change(tmp_path: Path) -> None:
-    found, root, said = _pool(tmp_path, 15.0)
-    _later(0.5, lambda: _meminfo(root, 13.0))
-    with pytest.raises(NoRoomInTime), _take(found):
-        pass
+    clock = _Stepped()
+    found, root, said = _pool(tmp_path, 15.0, clock=clock)
+    read = _Read(found)
+    clock.step(0.5, read)
+    _meminfo(root, 13.0)
+    clock.until_ended(read)
+    with pytest.raises(NoRoomInTime):
+        read.outcome()
     waits = _waits(said)
     assert len(waits) == 2, said
     assert "has 15.0" in waits[0] and "has 13.0" in waits[1]
@@ -123,20 +260,27 @@ def test_a_wait_is_said_again_on_a_material_change(tmp_path: Path) -> None:
 def test_a_wait_is_said_again_hourly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Its figures the same throughout: said again each `SAY_AGAIN`, an hour, here 0.6 s."""
     monkeypatch.setattr(pool_mod, "SAY_AGAIN", 0.6)
-    found, _, said = _pool(tmp_path, 15.0)
-    with pytest.raises(NoRoomInTime), _take(found):
-        pass
+    clock = _Stepped()
+    found, _, said = _pool(tmp_path, 15.0, clock=clock)
+    read = _Read(found)
+    clock.until_ended(read)
+    with pytest.raises(NoRoomInTime):
+        read.outcome()
     waits = _waits(said)
     assert 2 <= len(waits) <= 4, said
     assert len({w.split(". It's")[0] for w in waits}) == 1
 
 
 def test_the_wait_is_in_the_pools_lines_while_it_lasts_and_gone_after(tmp_path: Path) -> None:
-    found, _, _ = _pool(tmp_path, 15.0)
+    clock = _Stepped()
+    found, _, _ = _pool(tmp_path, 15.0, clock=clock)
     seen: list[list[str]] = []
-    _later(0.5, lambda: seen.append(found.waiting()))
-    with pytest.raises(NoRoomInTime), _take(found):
-        pass
+    read = _Read(found)
+    clock.step(0.5, read)
+    seen.append(found.waiting())
+    clock.until_ended(read)
+    with pytest.raises(NoRoomInTime):
+        read.outcome()
     assert len(seen) == 1 and len(seen[0]) == 1 and "waits for room on spark" in seen[0][0]
     assert found.waiting() == []
 
@@ -147,11 +291,13 @@ def test_the_wait_is_in_the_pools_lines_while_it_lasts_and_gone_after(tmp_path: 
 
 
 def test_a_read_ends_as_no_room_at_its_bound_said_with_the_figures(tmp_path: Path) -> None:
-    found, root, said = _pool(tmp_path, 15.0)
-    began = time.monotonic()
-    with pytest.raises(NoRoomInTime) as raised, _take(found):
-        pass
-    took = time.monotonic() - began
+    clock = _Stepped()
+    found, root, said = _pool(tmp_path, 15.0, clock=clock)
+    read = _Read(found)
+    clock.until_ended(read)
+    with pytest.raises(NoRoomInTime) as raised:
+        read.outcome()
+    took = read.took
     assert BOUND <= took < BOUND + 5
     assert re.fullmatch(rf"c1's `load standing` ended as NO ROOM: it waited 0 min for room on "
                         rf"spark, the only host it may be read on: spark {NEEDS}\. It isn't read "
@@ -166,52 +312,55 @@ def test_a_host_that_ended_a_wait_isnt_waited_for_again_until_it_takes_a_job(
 ) -> None:
     """The next case of the candidate, and the next candidate, look once and end at once; once
     its MemFree holds one, it takes it, and is waited for again."""
-    found, root, said = _pool(tmp_path, 15.0)
-    with pytest.raises(NoRoomInTime), _take(found):
-        pass
-    began = time.monotonic()
-    with pytest.raises(NoRoomInTime, match="as it had none for 0 min already"), \
-            _take(found, kind="load lifted"):
-        pass
-    with pytest.raises(NoRoomInTime), _take(found, group="c2"):
-        pass
-    assert time.monotonic() - began < BOUND
+    clock = _Stepped()
+    found, root, said = _pool(tmp_path, 15.0, clock=clock)
+    first = _Read(found)
+    clock.until_ended(first)
+    with pytest.raises(NoRoomInTime):
+        first.outcome()
+    began = clock.now()
+    lifted = _Read(found, kind="load lifted")
+    clock.until_ended(lifted)
+    with pytest.raises(NoRoomInTime, match="as it had none for 0 min already"):
+        lifted.outcome()
+    c2 = _Read(found, group="c2")
+    clock.until_ended(c2)
+    with pytest.raises(NoRoomInTime):
+        c2.outcome()
+    assert clock.now() - began < BOUND
     _meminfo(root, 30.0)
-    with _take(found, group="c3"):
-        assert found.where() == "spark"
+    c3 = _Read(found, group="c3")
+    clock.until_ended(c3)
+    assert c3.outcome() == "spark"
     _meminfo(root, 15.0)
-    began = time.monotonic()
-    with pytest.raises(NoRoomInTime), _take(found, group="c4"):
-        pass
-    assert time.monotonic() - began >= BOUND
+    began = clock.now()
+    c4 = _Read(found, group="c4")
+    clock.until_ended(c4)
+    with pytest.raises(NoRoomInTime):
+        c4.outcome()
+    assert clock.now() - began >= BOUND
 
 
 def test_each_waiting_read_keeps_its_own_bound_and_its_own_line(tmp_path: Path) -> None:
     """c2 comes to spark 1 s after c1, both refused: c1 ending at its bound doesn't end c2,
     which waits its own whole bound, says its own line, and ends having waited; while both
     wait, each is named, and once c1 ends only c2 is (mqucifer/print-shop#431's review)."""
-    found, _, said = _pool(tmp_path, 15.0)
+    clock = _Stepped()
+    found, _, said = _pool(tmp_path, 15.0, clock=clock)
     ended: dict[str, tuple[float, str]] = {}
     lines: list[list[str]] = []
-
-    def wait(group: str) -> None:
-        began = time.monotonic()
-        try:
-            with _take(found, group=group):
-                pass
-        except NoRoomInTime as exc:
-            ended[group] = (time.monotonic() - began, str(exc))
-
-    first = threading.Thread(target=wait, args=("c1",))
-    first.start()
-    time.sleep(1.0)
-    second = threading.Thread(target=wait, args=("c2",))
-    second.start()
-    _later(0.5, lambda: lines.append(found.waiting()))
-    first.join()
-    time.sleep(0.3)
+    first = _Read(found, group="c1")
+    clock.step(1.0, first)
+    second = _Read(found, group="c2")
+    clock.step(0.5, first, second)
     lines.append(found.waiting())
-    second.join()
+    clock.until_ended(first, second)
+    clock.step(0.3, second)
+    lines.append(found.waiting())
+    clock.until_ended(second)
+    for read in (first, second):
+        if (no_room := read.ended().no_room) is not None:
+            ended[read.group] = (read.took, str(no_room))
     assert ended["c1"][0] >= BOUND and ended["c2"][0] >= BOUND, ended
     assert "it waited 0 min for room on spark" in ended["c2"][1]
     assert [w.split(" waits")[0] for w in _waits(said)] == ["c1's `load standing`",
@@ -226,45 +375,44 @@ def test_a_read_is_ended_only_on_its_own_refusal_never_while_another_reserves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """spark ended a wait as NO ROOM; then its MemFree rose to hold one read. c2 reserves there,
-    which takes 0.6 s, and holds spark's budget as it does; c3 comes in that gap and finds no
-    slot. It isn't ended on spark's old refusal: it waits for c2, and then reads there itself,
-    by the MemFree it read (mqucifer/print-shop#431's review)."""
-    found, root, said = _pool(tmp_path, 15.0, bound=30.0)
+    which takes until the test lets it go on, and holds spark's budget as it does; c3 comes in
+    that gap and finds no slot. It isn't ended on spark's old refusal: it waits for c2, and then
+    reads there itself, by the MemFree it read (mqucifer/print-shop#431's review)."""
+    clock = _Stepped()
+    found, root, said = _pool(tmp_path, 15.0, bound=30.0, clock=clock)
     spark = found.places[1]
     assert spark.remote is not None
     found.room_wait = BOUND
-    with pytest.raises(NoRoomInTime), _take(found):
-        pass
+    first = _Read(found)
+    clock.until_ended(first)
+    with pytest.raises(NoRoomInTime):
+        first.outcome()
     found.room_wait = 30.0
     _meminfo(root, 20.0)
     reserve = spark.remote.reserve
+    reserving, go_on, let_go = threading.Event(), threading.Event(), threading.Event()
 
     def slowly(memory_mb: int) -> str:
-        time.sleep(0.6)
+        reserving.set()
+        assert go_on.wait(timeout=GIVE_UP)
         return reserve(memory_mb)
 
     monkeypatch.setattr(spark.remote, "reserve", slowly)
+    # Past the look its last refusal set: spark is asked again.
+    clock.step(LOOK_AGAIN)
+    c2 = _Read(found, group="c2", hold=let_go)
+    assert reserving.wait(timeout=GIVE_UP)
+    c3 = _Read(found, group="c3")
+    # c3's looks while c2 reserves, then while c2 holds spark: each finds no slot.
+    clock.step(1.0, c3)
+    go_on.set()
+    assert c2.holding.wait(timeout=GIVE_UP)
+    clock.step(1.0, c3)
+    let_go.set()
     placed: dict[str, str | None] = {}
-    reserving, let_go = threading.Event(), threading.Event()
-
-    def read(group: str, hold: bool) -> None:
-        try:
-            with _take(found, group=group):
-                placed[group] = found.where()
-                if hold:
-                    let_go.wait(timeout=30)
-        except NoRoomInTime as exc:
-            placed[group] = f"NO ROOM: {exc}"
-
-    c2 = threading.Thread(target=read, args=("c2", True))
-    c2.start()
-    _later(0.2, reserving.set)
-    assert reserving.wait(timeout=30)
-    c3 = threading.Thread(target=read, args=("c3", False))
-    c3.start()
-    _later(1.5, let_go.set)
-    c2.join()
-    c3.join()
+    for read in (c2, c3):
+        no_room = read.ended().no_room
+        placed[read.group] = read.placed if no_room is None else f"NO ROOM: {no_room}"
     assert placed == {"c2": "spark", "c3": "spark"}, placed
     assert not any("c3's" in line and "NO ROOM:" in line for line in said), said
 
@@ -288,10 +436,13 @@ def test_a_read_with_no_stated_memory_that_only_a_remote_holds_waits_bounded_too
 
 
 def test_a_memfree_that_rises_in_time_lets_it_run_there(tmp_path: Path) -> None:
-    found, root, said = _pool(tmp_path, 15.0, bound=30.0)
-    _later(0.6, lambda: _meminfo(root, 20.0))
-    with _take(found):
-        assert found.where() == "spark"
+    clock = _Stepped()
+    found, root, said = _pool(tmp_path, 15.0, bound=30.0, clock=clock)
+    read = _Read(found)
+    clock.step(0.6, read)
+    _meminfo(root, 20.0)
+    clock.until_ended(read)
+    assert read.outcome() == "spark"
     assert len(_waits(said)) == 1
     assert said[-1] == "c1's `load standing` waited 0 min for room, and was placed on spark"
     assert found.waiting() == []
@@ -302,21 +453,17 @@ def test_a_wait_for_this_processs_own_job_there_is_neither_said_nor_bounded(
 ) -> None:
     """MemFree holds one read of 8g and not two: the second waits for the first, which ends
     past the bound, and then reads there. Room comes as a job of this process ends."""
-    found, _, said = _pool(tmp_path, 20.0, bound=0.3)
-    holding, let_go = threading.Event(), threading.Event()
-
-    def first() -> None:
-        with _take(found, group="c1"):
-            holding.set()
-            let_go.wait(timeout=30)
-
-    thread = threading.Thread(target=first)
-    thread.start()
-    assert holding.wait(timeout=30)
-    _later(1.0, let_go.set)
-    with _take(found, group="c2"):
-        assert found.where() == "spark"
-    thread.join()
+    clock = _Stepped()
+    found, _, said = _pool(tmp_path, 20.0, bound=0.3, clock=clock)
+    let_go = threading.Event()
+    first = _Read(found, group="c1", hold=let_go)
+    assert first.holding.wait(timeout=GIVE_UP)
+    second = _Read(found, group="c2")
+    # Its looks past its bound, each finding spark's budget held by c1; then c1 ends.
+    clock.step(1.0, second)
+    let_go.set()
+    assert second.outcome() == "spark"
+    first.ended()
     assert said == []
 
 
@@ -409,7 +556,8 @@ def test_the_studys_log_studymd_and_waiting_file_say_the_wait(
     """The study's hook (`settings_study._said_waiting`): the line on its output, the worker's
     log; study.md written again with it; and the waiting file `queued` reads, gone as it ends."""
     script = _script("settings_study.py")
-    found, root, _ = _pool(tmp_path, 15.0, bound=30.0)
+    clock = _Stepped()
+    found, root, _ = _pool(tmp_path, 15.0, bound=30.0, clock=clock)
     out = tmp_path / "out"
     out.mkdir()
     latest = [StudyResult("reading", [], [], 0, 0.0, "made-up")]
@@ -423,9 +571,11 @@ def test_the_studys_log_studymd_and_waiting_file_say_the_wait(
             files.append(((out / orders.WAITING).read_text(), (out / "study.md").read_text()))
 
     found.on_said = hook
-    _later(0.6, lambda: _meminfo(root, 20.0))
-    with _take(found):
-        pass
+    read = _Read(found)
+    clock.step(0.6, read)
+    _meminfo(root, 20.0)
+    clock.until_ended(read)
+    read.outcome()
     printed = capsys.readouterr().out
     assert printed.count(" waits for room on spark: it needs MemFree 18.0 GiB, has 15.0") == 1
     assert "waited 0 min for room, and was placed on spark" in printed
@@ -456,13 +606,17 @@ def test_queued_shows_a_waiting_order_as_waiting_with_the_same_line(
     out.mkdir()
     orders.started(design, order, out)
     script = _script("settings_study.py")
-    found, _, _ = _pool(tmp_path, 15.0)
+    clock = _Stepped()
+    found, _, _ = _pool(tmp_path, 15.0, clock=clock)
     found.on_said = lambda line: script._said_waiting(line, found, out, [], threading.Lock(),
                                                       lambda r: "")
     listed: list[str] = []
-    _later(0.5, lambda: listed.append(orders.listing(design)))
-    with pytest.raises(NoRoomInTime), _take(found):
-        pass
+    read = _Read(found)
+    clock.step(0.5, read)
+    listed.append(orders.listing(design))
+    clock.until_ended(read)
+    with pytest.raises(NoRoomInTime):
+        read.outcome()
     line = next(t for t in capsys.readouterr().out.splitlines() if " waits for room " in t)
     mine = next(t for t in listed[0].splitlines() if t.startswith(f"order {order.id}: "))
     assert mine.endswith(f", running, waiting, in {out}: {line}"), mine
