@@ -483,10 +483,11 @@ def plates(
     group holding a flush frame or a laid file prints as its plates (mqucifer/print-shop#421):
     each frame with its `with`, any flat panes, and every other printed file of the group, read
     against each other as before; and each flush frame's laid files on a plate of their own, read
-    together. A laid file lies at its pane's place, in the frame, by design, and frames built each
-    in their own flat coordinates, as quarters of a panel, lie on one another as drawn, so one
-    frame is never read against another, nor one frame's laid files against another's: they
-    print per frame or per colour. Each is {"group", "plate", "files"}, "plate" None for a group
+    together. A laid file lies at its pane's place, in the frame, by design. One frame is never
+    read against another, nor one frame's laid files against another's, because each flush frame
+    prints alone, at its own pause: frames built each in their own flat coordinates, as quarters
+    of a panel, lie on one another as drawn. Should two ever share a bed, this is the rule to
+    change (`docs/rounds.md`). Each is {"group", "plate", "files"}, "plate" None for a group
     read whole."""
     seated = {p for one in glass if one.flush for p in one.panes}
     laid_of = [(one.frame, [laid for _, laid in one.laid]) for one in glass if one.flush]
