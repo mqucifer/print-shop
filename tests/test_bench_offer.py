@@ -1144,3 +1144,26 @@ def test_a_rows_cell_says_where_each_case_was_read_in_what_memory_and_how_long(
     record = BenchLoad(tmp_path / "unused.json", "bar", killed)._reply(planted)
     found = figures(record, "bar", CASES[0])
     assert found.verdict == "NO ANSWER" and found.where_said().startswith("here, 3.0 of 3.0 GiB, ")
+
+
+def test_a_candidate_one_of_whose_cases_is_projected_reads_all_of_them_there(
+    part: StudyPart, tmp_path: Path,  # noqa: F811
+) -> None:
+    """Here's budget holds the group's largest, but one case alone is projected past a load's
+    own memory: every case of the candidate still reads on spark, the projected one in its 8g
+    and the other in its own 3g, never one here and one there, whichever is placed first
+    (mqucifer/print-shop#425's review)."""
+    projected, other = CASES[1].name, CASES[0].name
+    for k in range(4):
+        root = tmp_path / f"spark-{k}"
+        pool = Pool(Slots(Budget(32 * 1024, 8)), [_remote(root)], here_runner=_here())
+        part.slots = pool
+        part.loading = BenchLoad(tmp_path / "assembly.json", "bar", pool.run)
+        part.workdir = tmp_path / f"study-{k}"
+        part.known = MemoryKnown()
+        part.larger = {projected: 8 * 1024}
+        reading = read_candidate(part, Candidate(DEFAULTS, Settings(), turn=part.turn))
+        by_case = {c.case: c for c in reading.cases}
+        assert {c.host for c in reading.cases} == {"spark"}, k
+        assert (by_case[projected].memory_mb, by_case[other].memory_mb) == (8 * 1024, 3 * 1024)
+        assert "read on more than one host" not in pool.said()

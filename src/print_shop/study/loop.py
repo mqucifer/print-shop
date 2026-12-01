@@ -438,6 +438,9 @@ def read_candidate(part: StudyPart, candidate: Candidate,
     # The most memory any of its cases takes: its cases are read on one host, which holds it.
     largest = max((part.larger.get(c.name, _load_memory(c)) for c in part.cases
                    if c.name not in known), default=0)
+    # Where one of its cases is projected past its own memory, all of them are read on a host
+    # that states it: a candidate's cases on one host (mqucifer/print-shop#423).
+    on_stated = any(c.name in part.larger for c in part.cases if c.name not in known)
 
     def one(case: Case) -> CaseRead | str | None:
         if case.name in known:
@@ -448,7 +451,7 @@ def read_candidate(part: StudyPart, candidate: Candidate,
         hosted = _hosted(part, case, lambda: part.loading(candidate, sliced, case,
                                                           out / case.name),
                          shlex.join(["load", *case.args]), candidate.name, largest, cancel,
-                         part.larger.get(case.name))
+                         part.larger.get(case.name), on_stated)
         if hosted is None or isinstance(hosted, str):
             return hosted
         record = hosted
@@ -477,22 +480,26 @@ def read_candidate(part: StudyPart, candidate: Candidate,
 
 def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kind: str,
             group: str, largest: int, cancel: threading.Event | None,
-            larger: int | None = None) -> dict[str, Any] | str | None:
+            larger: int | None = None, on_stated: bool = False
+            ) -> dict[str, Any] | str | None:
     """One case's `load`, `read`, in a slot of the host's budget: its record; or why it wasn't
     read, where no host could take it; or None where it was stopped before it began. `kind` is
     what a pool of hosts measures each host's speed by, the same command for every candidate
     under the case (`bench.pool`), and `group` the reads it shares a host with. `larger`, where
     given, is the memory in MiB it starts in on a host that states it, as projected past its own
-    (`project`): where no host up states it any more, it's read in its own, said."""
+    (`project`), and `on_stated` whether its group is read on such a host, as one of its cases
+    is: where no host that states it takes it, it's read in its own, said."""
     record: dict[str, Any] = {}
     for tries_left in range(HOST_TRIES - 1, -1, -1):
         stated = larger is not None and isinstance(part.slots, Pool)
+        grouped = on_stated and isinstance(part.slots, Pool)
         try:
             # Every case of a group on one host: the last digits of a figure may differ between
             # hosts' processors, never within one (`bench.pool`).
             with part.slots.take(larger if stated and larger else _load_memory(case),
                                  LOAD_CORES, kind=kind, group=group, group_mb=largest,
-                                 **({"stated": True} if stated else {})):
+                                 **({"stated": stated, "group_stated": True} if grouped
+                                    else {"stated": True} if stated else {})):
                 if cancel is not None and cancel.is_set():
                     return None
                 return read()
@@ -500,12 +507,13 @@ def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kin
             # Stopped before it began: cut off with the study, never the part's answer.
             return None
         except NoPlace as exc:
-            if stated and isinstance(part.slots, Pool):
+            if (stated or grouped) and isinstance(part.slots, Pool):
                 # No host that states it takes it, down or too slow for it: read in its own
                 # memory, as before, and offered more where it meets it.
-                part.slots.say(f"{group}'s `{kind}` was projected past its own memory, and "
-                               f"{exc}: it was read in its own")
-                larger = None
+                part.slots.say(f"{group}'s `{kind}` was to be read on a host that states a "
+                               f"load's memory, as {'it was' if stated else 'a case of it was'} "
+                               f"projected past its own, and {exc}: it was read in its own")
+                larger, on_stated = None, False
                 continue
             # The study's budget, never the part's answer: it isn't read.
             return f"not read: no host could take its {case.name}: {exc}"[:400]

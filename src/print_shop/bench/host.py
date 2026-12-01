@@ -575,7 +575,9 @@ def stopped_by_us(name: str) -> bool:
 #: said it (`MEMORY_LINE`'s `peak`), is its limit met (mqucifer/print-shop#423): the kernel holds
 #: a cgroup at its `memory.max`, reclaiming its files' pages to keep it there, so a container that
 #: needs more sits just under it. A read killed with no `oom` event from Docker, or stopped at its
-#: time limit while it held this, met its memory as surely as one that said so.
+#: time limit while it held this, met its memory as surely as one that said so. `memory.peak` counts
+#: the cgroup's files' pages and /tmp too, so a read that wrote a lot and was slow for another
+#: reason may be offered more once, needlessly: one offer, its first answer standing.
 CAPPED = 0.95
 
 

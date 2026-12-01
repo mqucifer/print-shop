@@ -218,7 +218,7 @@ class Pool:
     @contextmanager
     def take(self, memory_mb: int = 0, cpus: int = 1, kind: str | None = None,
              group: str | None = None, group_mb: int | None = None,
-             stated: bool = False) -> Iterator[tuple[int, ...]]:
+             stated: bool = False, group_stated: bool = False) -> Iterator[tuple[int, ...]]:
         """Hold `memory_mb` and `cpus` on a host while the block runs, and give it its cores
         where they're stated: here for anything that isn't a bench job (`kind` None, as a
         slice), else on the fastest host with room for it now; or, in a `group` (a candidate's
@@ -226,7 +226,10 @@ class Pool:
         whose budget holds the group's largest job, `group_mb`. `run` runs its job there.
         `stated`: only on a remote host that states a load's larger memory of `memory_mb` or more
         (`remote.RemoteHost.load_mb`), and its job read in `memory_mb`, as a read projected past
-        its own container's memory starts there (mqucifer/print-shop#423).
+        its own container's memory starts there (mqucifer/print-shop#423). `group_stated`: the
+        group is placed only on such a host, one that states `group_mb`, as a candidate one of
+        whose cases is projected so has all its cases read there, each in its own memory unless
+        `stated`.
 
         Raises:
             NoPlace: If no host's budget can hold it at all, or, `stated`, none states it.
@@ -238,7 +241,8 @@ class Pool:
             # One of a group's jobs is placed at a time, so its first sets the host for all.
             lock.acquire()
         try:
-            held = self._place(memory_mb, cpus, kind, group, group_mb or memory_mb, stated)
+            held = self._place(memory_mb, cpus, kind, group, group_mb or memory_mb, stated,
+                               group_stated)
         finally:
             if lock is not None:
                 lock.release()
@@ -269,7 +273,7 @@ class Pool:
             self._lock.notify_all()
 
     def _place(self, memory_mb: int, cpus: int, kind: str | None, group: str | None,
-               group_mb: int, stated: bool = False) -> _Held:
+               group_mb: int, stated: bool = False, group_stated: bool = False) -> _Held:
         while True:
             avoid = self._avoided()
             with self._lock:
@@ -280,14 +284,16 @@ class Pool:
                           and memory_mb <= p.slots.budget.free_memory_mb
                           and p.slots.budget.free_cpus >= 1
                           and (not stated or (p.remote is not None
-                                              and p.remote.host.load_mb >= memory_mb))]
+                                              and p.remote.host.load_mb >= memory_mb))
+                          and (not group_stated or (p.remote is not None
+                                                    and p.remote.host.load_mb >= group_mb))]
                 places = [p for p in usable if p.name == pinned]
                 if not places:
                     # Not set yet, or its host can't take this one: set where every job of the
                     # group fits, else wherever this one does, said as it moves (`said`).
                     places = ([p for p in usable if group_mb <= p.slots.budget.free_memory_mb]
                               if group is not None else usable) or usable
-            if not places and stated:
+            if not places and (stated or group_stated):
                 raise NoPlace(f"no host that states a load's memory of {memory_mb} MiB takes "
                               "it: each is down, or it ran past its limit there")
             if not places:
@@ -305,7 +311,7 @@ class Pool:
                     with self._lock:
                         self._groups[group] = held.place.name
                         self._ran_on.setdefault(group, set()).add(held.place.name)
-                        if stated:
+                        if stated or group_stated:
                             # Moved for its memory, as an offered read is, never as failed.
                             self._offered_groups.add(group)
                 return held
