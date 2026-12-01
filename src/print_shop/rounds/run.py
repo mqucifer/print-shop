@@ -70,6 +70,7 @@ from print_shop.rounds import (
 )
 from print_shop.rounds import request as forms
 from print_shop.rounds import standing as glass_checks
+from print_shop.rounds import steps as assembly_steps
 from print_shop.rounds.box import Box, Gone, Ran
 from print_shop.rounds.judge import SPONSOR, STAND_IN
 from print_shop.rounds.ledger import DesignLedger, now
@@ -4099,6 +4100,16 @@ class Run:
                 )
         end_failed = any(one.fails(list(accepted)) for one in ends)
         met = met and not end_failed
+        # An assembly run's steps: the order its parts go together in, each step's way on read
+        # against what's in place by then (`steps.py`, mqucifer/print-shop#434). Said at the
+        # stop, a step that doesn't read CLEAR never in it.
+        order: assembly_steps.Order | None = None
+        if met and given is not None:
+            judged = folder / "judged"
+            order = assembly_steps.find(self.box, judged, folder / "steps", given.assembly)
+            (folder / "steps.json").write_text(
+                json.dumps(order.plain(), indent=1), encoding="utf-8"
+            )
         files = paths.snapshot(self.work)
         diff = self._diff(folder)
         (folder / "diff.patch").write_text(diff, encoding="utf-8")
@@ -4133,6 +4144,7 @@ class Run:
                 placed=[one.plain() for one in placed_read] if placed_read else None,
                 made=part,
                 met=met,
+                steps=order.plain() if order is not None else None,
             )
         reply = self._said_of(judgement, wanted, met, standing, clashes)
         if assembly_wrong:
@@ -4140,6 +4152,9 @@ class Run:
         elif given is not None and judgement.met:
             others = sorted(self._references())
             reply += "\n" + "\n".join(_assembly_said(given, placed_read, others))
+            if order is not None:
+                said_steps = [f"{assembly_steps.HEADING}:", *assembly_steps.said(order)]
+                reply += "\n" + "\n".join(said_steps)
         if only_faults:
             reply = reply.replace(OWN_CHECKS_DIDNT, "and a fault named to fix first still stands.")
         if faults_read:
@@ -4188,6 +4203,7 @@ class Run:
                 "unplaced": unplaced,
                 "assembly": given,
                 "placed": placed_read,
+                "steps": order,
             }
             self.state.end_sent = None
             return self._stop_for_approval(
@@ -4834,6 +4850,13 @@ class Run:
                 lines += [f"- `{one.command}`: {one.why}" for one in delivered["placed"]]
             others = sorted(self._references())
             lines += ["", assembled.not_read_on_given(given, others)]
+        order: assembly_steps.Order | None = delivered.get("steps")
+        if order is not None:
+            # A picture a step, and the steps beside the assembly file, at the stop.
+            judged = folder / "judged"
+            order.pictures = assembly_steps.draw(self.box, judged, order, stop / "steps")
+            assembly_steps.keep(order, judged, stop)
+            lines += ["", *assembly_steps.at_stop(order)]
         lines += [
             "",
             "## Every file to be printed, by `thin`, whatever the needs say",

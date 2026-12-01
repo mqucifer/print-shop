@@ -182,6 +182,23 @@ class Checked:
     #: and the reading says which to move. That's never a way it can't tell, as copies would go
     #: unread: it fails (mqucifer/print-shop#343).
     refused: bool = False
+    #: The solids `fit-on` moved, where the moving file is a given reference of several: a
+    #: piece of an orchestrated object slid as one body (mqucifer/print-shop#434). 0 otherwise.
+    pieces: int = 0
+
+    @property
+    def one_body(self) -> str:
+        """Where a given file of several pieces was slid as one body: that the order its
+        pieces go on in is the assembly run's to read, and isn't read here."""
+        if not self.pieces:
+            return ""
+        return (
+            f"`{self.way.moving}` is {self.pieces} pieces, and `fit-on` slid them as one body. "
+            "Whether that's how it goes on depends on the order its pieces go together in, each "
+            "against what's in place by then: the assembly run that puts the parts together "
+            "reads that order (mqucifer/print-shop#434), and this run doesn't. A place on a "
+            "printed arm of this run's own that bends over its limit still doesn't pass"
+        )
 
     def failing(self, accepted: Sequence[str] = ()) -> list[Place]:
         """The places that fail, less those a person accepted for their pair of files."""
@@ -203,6 +220,7 @@ class Checked:
             "why": self.why,
             "unsure": self.unsure,
             "refused": self.refused,
+            "pieces": self.pieces,
             "places": [
                 {k: v for k, v in place.__dict__.items() if k != "numbers"}
                 | {"would_pass": place.numbers.get("would_pass")}
@@ -565,6 +583,9 @@ def read(
         checked.append(one)
         if reading.verdict != "BLOCKED":
             continue
+        solids = numbers.get("moving_solids")
+        if way.moving.startswith(holds.REFERENCES) and isinstance(solids, int) and solids > 1:
+            one.pieces = solids
         for k, read_place in enumerate(numbers.get("places") or []):
             place = Place(
                 k,
@@ -733,6 +754,8 @@ def said(
             if one.unsure
             else "DOESN'T PASS"
             if failing or one.refused
+            else "for the assembly run to read"
+            if one.pieces and any(p.status == PERSON for p in one.places)
             else "for a person to judge"
             if any(p.status == PERSON for p in one.places)
             else "accepted by a person"
@@ -745,6 +768,8 @@ def said(
             f"from {way.source}" + (f", {way.at_pause}" if way.at_pause else "") + f", {mark}: "
             f"`{way.command}` reads {one.verdict or 'no verdict'}: {one.why}"
         )
+        if one.one_body:
+            lines.append(f"  {one.one_body}.")
         shown = failing if only_failing else one.places
         lines += [place_said(way, place, accepted) for place in shown]
     if not only_failing:

@@ -42,10 +42,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 import numpy as np
 
+from . import assembly as assembly_module
 from . import placed as placed_module
 from .cae import freecad
 from .placed import say_placed
@@ -300,6 +302,42 @@ def printed_to(Part: Any, FreeCAD: Any, shape: Any, name: str, height: float) ->
     return shape.common(below)
 
 
+def with_parts(
+    names: list[str], given: str | None, moving: placed_module.Placed | None
+) -> list[placed_module.Placed]:
+    """The parts `--with` names, each where the assembly puts its own file: they move with the
+    moving part as one body, a sub-assembly (mqucifer/print-shop#434). Not its `with` files."""
+    names = list(dict.fromkeys(names))
+    if not names:
+        return []
+    if not given:
+        raise NoAnswer(
+            f"--with names {', '.join(names)}, parts of an assembly: give it with --placed"
+        )
+    if moving is None:
+        raise NoAnswer(
+            f"--with moves {', '.join(names)} with the moving part, and {given} doesn't place "
+            "the moving file: name it as a part's file, with --as where it's in several"
+        )
+    found = assembly_module.read(given)
+    every = placed_module.read(given)
+    folder = PurePosixPath(given).parent
+    out: list[placed_module.Placed] = []
+    for name in names:
+        part = next((p for p in found.parts if p.name == name), None)
+        if part is None:
+            raise NoAnswer(
+                f"--with names {name}, and {given} has no part of that name: its parts are "
+                f"{', '.join(p.name for p in found.parts)}"
+            )
+        if name == moving.part:
+            raise NoAnswer(f"--with names {name}, the part that moves: name the others")
+        file = placed_module._plain(str(folder / part.file))
+        copies = placed_module.as_named(file, every.get(file, []))
+        out += [one for one in copies if one.part == name]
+    return out
+
+
 class Way:
     """The moving part, what it goes onto, and its way on."""
 
@@ -347,18 +385,29 @@ class Way:
                 shape.transformShape(placed_module.freecad_matrix(FreeCAD, one))
             return shape
 
+        #: The parts of the assembly that move with it as one body, a sub-assembly
+        #: (mqucifer/print-shop#434): each by its own file, where it sits.
+        self.moving_with = with_parts(getattr(args, "moving_with", None) or [], given, moving)
+        for one in self.moving_with:
+            self.placed.setdefault(one.file, []).append(one)
         #: The files under the names they're read by, `FILE as PART` where one is read as several.
         self.files: dict[str, str] = {}
         self.moving = read(args.moving, moving)
         self.name = moving.read_as if moving is not None else args.moving
         self.files[self.name] = args.moving
-        # Each copy it could meet: its own file's other parts too, never itself.
+        if self.moving_with:
+            pieces = [self.moving, *(read(one.file, one) for one in self.moving_with)]
+            self.moving = Part.makeCompound(pieces)
+            self.name += " with " + ", ".join(one.part for one in self.moving_with)
+        moved_too = {(one.file, one.part) for one in self.moving_with}
+        if moving is not None:
+            moved_too.add((moving.file, moving.part))
+        # Each copy it could meet: its own file's other parts too, never itself or a part that
+        # moves with it.
         copies = [
             (f, one)
             for f, one in placed_module.each(args.onto, onto)
-            if one is None
-            or moving is None
-            or (one.file, one.part) != (moving.file, moving.part)
+            if one is None or (one.file, one.part) not in moved_too
         ]
         if not copies:
             raise NoAnswer(
@@ -661,6 +710,10 @@ def _say(
         )
     spacing = rays.whole.spacing if rays.whole else None
     report.numbers["moving"] = way.name
+    # The parts that moved with it, and how many solids moved: a file of several pieces slid
+    # as one body is said by the end checks (mqucifer/print-shop#434).
+    report.numbers["moving_with"] = [one.part for one in way.moving_with]
+    report.numbers["moving_solids"] = len(way.moving.Solids)
     report.numbers["onto"] = way.names
     report.numbers["along"] = args.along
     report.numbers["from_mm"] = outs[0]
