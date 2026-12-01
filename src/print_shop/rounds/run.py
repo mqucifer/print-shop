@@ -481,9 +481,12 @@ def plates(
     """What prints together, read for the same space: each group with the files in no group,
     as before, but a flush pane where it sits is left out, as it prints as its laid file; and a
     group holding a flush frame prints as its plates (mqucifer/print-shop#421): each frame alone,
-    with its `with` and any flat panes, and the rest, its laid files, on a plate of their own.
-    A laid file lies at its pane's place, in the frame, by design. Each is {"group", "plate",
-    "files"}, "plate" None for a group read whole."""
+    with its `with` and any flat panes, and each flush frame's laid files on a plate of their
+    own, read together. A laid file lies at its pane's place, in the frame, by design, and
+    frames built each in their own flat coordinates lie on one another, so one frame's laid
+    files are never read against another's: they print per frame or per colour. Anything else
+    in the group is read together on a plate of its own. Each is {"group", "plate", "files"},
+    "plate" None for a group read whole."""
     seated = {p for one in glass if one.flush for p in one.panes}
     shared = shared_files(groups, part)
     found: list[dict[str, Any]] = []
@@ -493,16 +496,17 @@ def plates(
         if not any(one.flush for one in frames):
             found.append({"group": group["name"], "plate": None, "files": together})
             continue
+        owned = [
+            (f"the frame `{one.frame}`", [one.frame, *one.others, *one.panes]) for one in frames
+        ]
+        owned += [(f"`{one.frame}`'s laid panes", [laid for _, laid in one.laid]) for one in glass]
+        owned.append(("the other files", together))
         claimed: set[str] = set()
-        for one in frames:
-            own = [one.frame, *one.others, *(p for p in one.panes if p not in seated)]
+        for label, own in owned:
             files = [f for f in together if f in own and f not in claimed]
             claimed.update(files)
-            plate = f"the frame `{one.frame}`"
-            found.append({"group": group["name"], "plate": plate, "files": files})
-        rest = [f for f in together if f not in claimed]
-        if rest:
-            found.append({"group": group["name"], "plate": "the laid panes", "files": rest})
+            if files:
+                found.append({"group": group["name"], "plate": label, "files": files})
     return found
 
 

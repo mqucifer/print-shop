@@ -47,6 +47,23 @@ RED_FIT = Need(
 RED_FLAT = Need(
     "red_flat", "the laid red pane prints flat", "chosen", "bench", command=f"info {RED_LAID}"
 )
+#: A second frame, built in its own flat coordinates, the same as the first's: a quarter of a
+#: panel, each printed per quarter or per colour, never all at once where they're drawn.
+GREEN, GREEN_LAID = "pane_green.step", "pane_green-laid.step"
+QUARTERS = [*PART, "frame_b.step", GREEN, GREEN_LAID]
+GLASS_B = {**ENTRY, "frame": "frame_b.step", "panes": [GREEN], "laid": {GREEN: GREEN_LAID}}
+GREEN_FIT = Need(
+    "green_fit",
+    "the green pane sits in its pocket",
+    "chosen",
+    "bench",
+    command=f"clearance frame_b.step {GREEN}",
+    verdicts=["CLEAR", "TOUCHING"],
+    measures="fit",
+)
+GREEN_FLAT = Need(
+    "green_flat", "the laid green pane prints flat", "chosen", "bench", command=f"info {GREEN_LAID}"
+)
 #: What the files share as built: each laid file lies at its pane's place in the frame, so it
 #: shares its pane where it sits, and the frame's lip it rests on.
 AS_BUILT = {
@@ -62,9 +79,9 @@ class Shared(Flush):
     """`Flush`, with two panes, whose overlap helper answers each pair it's asked to read from
     `shares`, as the real one would, and keeps what it was given."""
 
-    def __init__(self, work: Path, shares: dict[tuple[str, str], float]) -> None:
+    def __init__(self, work: Path, shares: dict[tuple[str, str], float], part: list[str]) -> None:
         super().__init__(work)
-        self.shares = shares
+        self.shares, self.part = shares, part
         self.overlap_asked: list[tuple[list[str], list[list[str]] | None, int]] = []
 
     def helper(
@@ -73,8 +90,8 @@ class Shared(Flush):
         if module == "pane_steps":
             self.helped.append(module)
             one = _steps((0, 0.8, 1.8), (0, 1.0, 1.8))
-            both = {**one, RED: one[BLUE], RED_LAID: one[BLUE_LAID]}
-            return Ran(0, STEPS_MARK + json.dumps(both), 0.1)
+            each = {n: one[BLUE_LAID if standing.is_laid(n) else BLUE] for n in args}
+            return Ran(0, STEPS_MARK + json.dumps(each), 0.1)
         if module != "overlap":
             return super().helper(module, args, timeout, where)
         self.helped.append(module)
@@ -93,25 +110,30 @@ class Shared(Flush):
         return Ran(0, overlap_module.MARK + json.dumps(said), 0.1)
 
     def python(self, script: str, where: Path | None = None, timeout: int | None = None) -> Ran:
-        for name in PART:
+        for name in self.part:
             ((where or self.work) / name).write_text("x")
         return Ran(0, "ran\n", 0.1)
 
 
 def two_pane_run(
-    root: Path, shares: dict[tuple[str, str], float], **done: Any
+    root: Path, shares: dict[tuple[str, str], float], quarters: bool = False, **done: Any
 ) -> tuple[Run, Shared]:
+    """The frame with two panes, and with `quarters` a second frame in the same coordinates."""
+    part = QUARTERS if quarters else PART
+    glass = [GLASS, GLASS_B] if quarters else [GLASS]
+    on_bed = {**ON_BED, "frame_b.step": "-z", GREEN_LAID: "-z"} if quarters else ON_BED
     model = Scripted(
-        [tool("done", part=PART, glass=[GLASS], on_bed=ON_BED, **DONE, **done)],
+        [tool("done", part=part, glass=glass, on_bed=on_bed, **DONE, **done)],
         [tool("blocked", reason="Out of turns.")],
     )
     run = Run.start(root, "r", REQUEST, [], model, sleep=lambda _: None)
-    for name in [*PART, "make.py"]:
+    for name in [*part, "make.py"]:
         (run.work / name).write_text("x")
-    box = Shared(run.work, shares)
+    box = Shared(run.work, shares, part)
     run.box = box  # type: ignore[assignment]
     run.tools.box = box  # type: ignore[assignment]
-    settled(run, FIT, FLAT, RED_FIT, RED_FLAT)
+    more = (GREEN_FIT, GREEN_FLAT) if quarters else ()
+    settled(run, FIT, FLAT, RED_FIT, RED_FLAT, *more)
     run.state.stage = "rounds"
     run._start_round()
     run.save()
@@ -143,8 +165,8 @@ def test_two_laid_files_overlapping_on_their_plate_are_refused(tmp_path: Path) -
     reply = _done(run)["reply"]
     assert (
         f"`{BLUE_LAID}` and `{RED_LAID}` share 40 mm³, 40 by OCCT, and the group `part` prints "
-        "them together on one plate, the laid panes: files printed together can't take the same "
-        "space"
+        "them together on one plate, `frame.step`'s laid panes: files printed together can't take "
+        "the same space"
     ) in reply, reply
     assert "`frame.step` and" not in reply, "the frame is on a plate of its own"
 
@@ -160,6 +182,45 @@ def test_named_groups_are_read_as_named_each_by_its_plates(tmp_path: Path) -> No
     assert on == [["frame.step"], [BLUE_LAID, RED_LAID]]
 
 
+#: Two frames in one group, each in the same flat coordinates: the frames, and each one's laid
+#: files with the other's, lie on one another as drawn.
+STACKED = {
+    **AS_BUILT,
+    ("frame.step", "frame_b.step"): 2000.0,
+    ("frame_b.step", GREEN_LAID): 120.0,
+    ("frame.step", GREEN_LAID): 120.0,
+    (BLUE_LAID, "frame_b.step"): 120.0,
+    (BLUE_LAID, GREEN_LAID): 380.0,
+    (RED_LAID, GREEN_LAID): 380.0,
+    (GREEN, GREEN_LAID): 380.0,
+}
+
+
+def test_two_flush_frames_in_one_coordinates_are_read_each_with_its_own_laid_files(
+    tmp_path: Path,
+) -> None:
+    """Quarters of a panel, each in its own flat coordinates, in one group: each frame alone and
+    each one's laid files on a plate of their own, so what they'd share drawn at once isn't
+    read (the operator, on mqucifer/print-shop#421)."""
+    run, box = two_pane_run(tmp_path, STACKED, quarters=True)
+    assert run.drive().name == "met", _done(run)["reply"]
+    ((_, on, _),) = box.overlap_asked
+    assert on == [["frame.step"], ["frame_b.step"], [BLUE_LAID, RED_LAID], [GREEN_LAID]]
+
+
+def test_an_overlap_within_one_frames_laid_files_is_still_refused_beside_another_frame(
+    tmp_path: Path,
+) -> None:
+    run, _ = two_pane_run(tmp_path, {**STACKED, (BLUE_LAID, RED_LAID): 40.0}, quarters=True)
+    assert run.drive().name != "met"
+    reply = _done(run)["reply"]
+    assert f"`{BLUE_LAID}` and `{RED_LAID}` share 40 mm³" in reply, reply
+    assert "on one plate, `frame.step`'s laid panes" in reply
+    clashes = [line for line in reply.splitlines() if "can't take the same space" in line]
+    assert len(clashes) == 1, clashes
+    assert GREEN_LAID not in clashes[0] and "frame_b.step" not in clashes[0]
+
+
 def _glass(tmp_path: Path) -> list[standing.Glass]:
     for name in PART:
         (tmp_path / name).write_text("x")
@@ -173,7 +234,7 @@ def test_plates_follow_how_a_flush_frame_prints_and_a_flat_one_as_before(tmp_pat
     whole = [{"name": "part", "about": "", "files": list(PART)}]
     assert plates(whole, PART, glass) == [
         {"group": "part", "plate": "the frame `frame.step`", "files": ["frame.step"]},
-        {"group": "part", "plate": "the laid panes", "files": [BLUE_LAID, RED_LAID]},
+        {"group": "part", "plate": "`frame.step`'s laid panes", "files": [BLUE_LAID, RED_LAID]},
     ]
     flat = [standing.Glass("frame.step", (BLUE, RED), 1.3, 0.25, 1.0)]
     part = ["frame.step", BLUE, RED]
