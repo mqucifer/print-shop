@@ -19,8 +19,9 @@ those, `--from clear`.
 **A stained-glass pane's way in, at the pause** (mqucifer/print-shop#424). The frame's lip is
 printed over a pane after it's dropped in, so the finished frame traps it, as its hold reads, and
 read against that frame its way on is always blocked. A pane `glass` declares is read dropped onto
-its frame as printed up to the pause, from the run's own `pause` reading (`at_pause`), and a flush
-pane as its file where it sits, not its laid file. One that can't go in even then still fails.
+its frame as printed up to the pause, from the harness's own `pause` at `glass`'s figures, never a
+need's (`own_pauses`, `at_pause`), and a flush pane as its file where it sits, not its laid file.
+One that can't go in even then still fails.
 
 **The bend, for every place `fit-on` reads `BLOCKED`.** What's in the way has to move. The arm is
 looked for on each printed part of the two, by `bench/arm.py` in the second image, from the
@@ -285,13 +286,26 @@ def ways(
     return found, unread
 
 
-def pause_height(frame: str, read: Sequence[judge.Standing]) -> tuple[float | None, str]:
-    """The height a frame is printed up to when its panes are dropped in, from the run's own
+def own_pause(one: glass_checks.Glass) -> str:
+    """The harness's own `pause` on a frame, at `glass`'s figures and the bench's layers."""
+    return one.commands()[glass_checks.INSERT]
+
+
+def pause_height(
+    one: glass_checks.Glass, read: Sequence[judge.Standing]
+) -> tuple[float | None, str]:
+    """The height a frame is printed up to when its panes are dropped in, from the harness's own
     `pause` reading of it, and how that was found; or None, and why there's none, or nothing
-    where nothing closes over its pockets and a pane goes in once it's printed."""
-    paused = [one for one in read if one.check == glass_checks.INSERT and one.file == frame]
+    where nothing closes over its pockets and a pane goes in once it's printed. A need's reading
+    at figures of its own never sets it: a pause put low would let a pane through anything."""
+    frame, command = one.frame, own_pause(one)
+    paused = [
+        r
+        for r in read
+        if r.check == glass_checks.INSERT and r.file == frame and r.command == command
+    ]
     if not paused:
-        return None, f"the harness's `pause` wasn't read on `{frame}`"
+        return None, f"the harness's own `{command}` wasn't read"
     rows = [r for r in paused[0].numbers.get("openings") or [] if isinstance(r, dict)]
     closing = [r for r in rows if isinstance(r.get("pause_top_z"), int | float)]
     if not closing:
@@ -316,6 +330,34 @@ def pause_height(frame: str, read: Sequence[judge.Standing]) -> tuple[float | No
     return top, f"at {pause}"
 
 
+def frame_of(way: Way, glass: Sequence[glass_checks.Glass]) -> glass_checks.Glass | None:
+    """The frame a way's moving file is a pane of, where it goes onto that frame."""
+    return next(
+        (
+            g
+            for g in glass
+            if g.frame in way.onto
+            and (way.moving in g.panes or way.moving in g.prints_from().values())
+        ),
+        None,
+    )
+
+
+def own_pauses(
+    found: list[Way], glass: Sequence[glass_checks.Glass], read: Sequence[judge.Standing]
+) -> tuple[list[judge.Standing], list[glass_checks.Glass]]:
+    """The harness's own `pause` readings among `read`, and each frame a pane goes onto that has
+    none, to be read: a need's reading at figures of its own is never taken for the cut."""
+    own = [
+        r
+        for r in read
+        if r.check == glass_checks.INSERT
+        and any(r.file == g.frame and r.command == own_pause(g) for g in glass)
+    ]
+    wanted = {one.frame: one for w in found if (one := frame_of(w, glass)) is not None}
+    return own, [g for f, g in wanted.items() if not any(r.file == f for r in own)]
+
+
 def at_pause(
     found: list[Way], glass: Sequence[glass_checks.Glass], read: Sequence[judge.Standing]
 ) -> tuple[list[Way], list[str]]:
@@ -327,20 +369,12 @@ def at_pause(
     kept: list[Way] = []
     unread: list[str] = []
     for way in found:
-        one = next(
-            (
-                g
-                for g in glass
-                if g.frame in way.onto
-                and (way.moving in g.panes or way.moving in g.prints_from().values())
-            ),
-            None,
-        )
+        one = frame_of(way, glass)
         if one is None:
             kept.append(way)
             continue
         seated = {laid: sits for sits, laid in one.laid}.get(way.moving, way.moving)
-        height, how = pause_height(one.frame, read)
+        height, how = pause_height(one, read)
         if height is None and how:
             unread.append(
                 f"- {way.part}: its way in at the pause wasn't read, from {way.source}: {how}"

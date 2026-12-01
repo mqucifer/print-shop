@@ -28,12 +28,14 @@ PAUSE = "pause frame.step --pocket-z 1.6 --pane-thickness 1"
 PANE = holds.Held("pane", "", holds.PRINTED, "frame")
 
 
-def paused(*openings: dict[str, object], passed: bool = True) -> judge.Standing:
+def paused(
+    *openings: dict[str, object], passed: bool = True, command: str = PAUSE
+) -> judge.Standing:
     """The run's own `pause` on the frame, as `standing.check` keeps it."""
     return judge.Standing(
         glass_checks.INSERT,
         "frame.step",
-        PAUSE,
+        command,
         passed,
         False,
         "OK" if passed else "NO ANSWER",
@@ -115,3 +117,28 @@ def test_a_ceiling_under_the_pause_s_top_is_where_the_frame_is_printed_up_to() -
     assert one.paused is not None and one.paused[1] == 2.15
     assert one.command.endswith("--printed-to frame.step=2.15")
     assert "its pockets' ceiling, under the pause" in one.at_pause and "z=2.2" in one.at_pause
+
+
+def test_a_need_s_pause_at_figures_of_its_own_never_sets_the_cut() -> None:
+    """A need's `pause` counts as the standing one at `done` wherever it names the frame. Put
+    low, at figures of its own, it would let a pane too big for its pocket through: the cut is
+    only ever the harness's own, at `glass`'s figures, read again where `done` has none."""
+    assert end_checks.own_pause(FLAT) == PAUSE
+    absurd = (
+        "pause frame.step --pocket-z 1.6 --pane-thickness 5 --layer 4.4 --first-layer 0.2 "
+        "--max-gap 100"
+    )
+    low = dict(CLOSES, pause_top_z=0.2, pocket_ceiling_z=0.2, pause_after_layer=1)
+    theirs = paused(low, command=absurd)
+    own, to_read = end_checks.own_pauses([way()], [FLAT], [theirs])
+    assert (own, to_read) == ([], [FLAT])
+    read, unread = end_checks.at_pause([way()], [FLAT], [theirs])
+    assert read == [] and "the harness's own `" + PAUSE + "` wasn't read" in unread[0]
+    mine = paused(CLOSES)
+    own, to_read = end_checks.own_pauses([way()], [FLAT], [theirs, mine])
+    assert (own, to_read) == ([mine], [])
+    (one,), _ = end_checks.at_pause([way()], [FLAT], [theirs, mine])
+    assert one.command.endswith("--printed-to frame.step=2.2")
+    # Nothing is read for a frame no way in goes onto.
+    lid = end_checks.Way("lid", "lid.step", ("box.step",), "+z", "the need `stays`'s slide")
+    assert end_checks.own_pauses([lid], [FLAT], []) == ([], [])

@@ -4230,11 +4230,13 @@ class Run:
         found, unread = end_checks.ways(held, self._needs_now(), rows, present, part)
         if glass is None:
             glass = glass_checks.load(self.state.glass)
-        if panes_read is None and glass:
-            # Read again on the files as they stand, where `done`'s readings aren't to hand.
+        # The cut is from the harness's own `pause` at `glass`'s figures, never a need's at
+        # figures of its own: where `done`'s readings have none for a frame, it's read here.
+        own, to_read = end_checks.own_pauses(found, glass, panes_read or [])
+        if to_read:
             only = (glass_checks.INSERT,)
-            panes_read = glass_checks.check(self.box, glass, where, kept / "pause", only=only)
-        found, paused = end_checks.at_pause(found, glass, panes_read or [])
+            own += glass_checks.check(self.box, to_read, where, kept / "pause", only=only)
+        found, paused = end_checks.at_pause(found, glass, own)
         return end_checks.read(self.box, found, on_bed or {}, where, kept), unread + paused
 
     def _end_sent_back(

@@ -940,6 +940,8 @@ def layer_tops(first: float, height: float, base: float, count: int) -> np.ndarr
 
 
 def run_pause(args: Any, report: Report) -> None:
+    if not args.pane_thickness > 0:
+        raise NoAnswer(f"--pane-thickness is a pane's, more than 0: {args.pane_thickness:g} isn't")
     part = load(args.frame)
     built = part.manifold()
     mesh = part.fine()
