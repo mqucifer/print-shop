@@ -90,7 +90,8 @@ def offered(text: str | None) -> dict[str, Any] | None:
     numbers = {k: int(found[k]) if found.get(k, "-").isdigit() else None
                for k in ("limit", "peak", "need", "room")}
     return {"host": found.get("host"), **numbers, "killed": found.get("killed") == "1",
-            "stopped": found.get("stopped") == "1", "at": at.strip()}
+            "stopped": found.get("stopped") == "1", "capped": found.get("capped") == "1",
+            "at": at.strip()}
 
 
 def _gib(count: Any) -> str:
@@ -106,6 +107,8 @@ def offered_said(ran: dict[str, Any]) -> str:
     how = (
         "the kernel killed it, most likely at the memory"
         if met["killed"]
+        else "it held its container's limit"
+        if met.get("capped")
         else f"it needed {_gib(met['need'])} with {_gib(met['room'])} room"
         if met["need"] is not None or met["room"] is not None
         else "the kernel stopped a process of it for memory, by the container's own count"

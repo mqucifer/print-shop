@@ -76,6 +76,12 @@ def _cell_case(r: Reading, name: str) -> str:
     return f"{100 * worst.share:.0f}%{rests} ({margin_said(worst.margin)}){mark}"
 
 
+def _cell_where(r: Reading) -> str:
+    """Where each of its cases was read, in what memory and how long it took
+    (mqucifer/print-shop#423): `standing: spark, 2.1 of 8.0 GiB, 12 min`."""
+    return "; ".join(f"{c.case}: {c.where_said()}" for c in r.cases) or "-"
+
+
 def _escape(text: str) -> str:
     return text.replace("|", "/").replace("\n", " ")
 
@@ -127,17 +133,19 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
               "published test of its pattern reaches, so no test checks it."] if cases else []),
            "",
            "Each candidate's Orca project, its regions as Orca's own modifiers, is linked in its "
-           "row: open it in Orca to see them and its settings by eye.", "",
+           "row: open it in Orca to see them and its settings by eye."
+           + (" Its last cell says where each case was read, the most its container held of "
+              "its memory, and how long it took." if cases else ""), "",
            "| " + " | ".join(["Candidate", "Settings", "Time", "Grams", *cases, "Passes",
-                              "Orca project"]) + " |",
-           "|" + "---|" * (len(cases) + 6)]
+                              "Orca project", *(["Read on"] if cases else [])]) + " |",
+           "|" + "---|" * (len(cases) + 6 + (1 if cases else 0))]
     for r in rows:
         passes = ("reading" if _reading(r) else "not read" if r.error.startswith("not read")
                   else "ruled out" if r.ruled_out else "skipped" if r.skipped
                   else "yes" if r.passes else "no")
         cells = [r.candidate.name, _escape(r.candidate.said()), _cell_time(r, base),
                  _cell_grams(r, base), *(_cell_case(r, c) for c in cases), passes,
-                 _project(r, where)]
+                 _project(r, where), *([_escape(_cell_where(r))] if cases else [])]
         out.append("| " + " | ".join(cells) + " |")
     out.append("")
     chosen = result.recommendation

@@ -173,11 +173,28 @@ def test_a_killed_load_run_by_the_host_says_where_it_was(
     assert done.stderr == "its own\n", "what it says as it goes is the host's, not passed on"
     # What it said, and the host's own line that it met its memory (mqucifer/print-shop#380).
     assert trace == [*SAID.splitlines(), host.killed_met(SAID.splitlines(), host.memory_for(args))]
-    # Killed otherwise, as a stopped study's: its memory isn't said to be met.
+    # Killed otherwise, as a stopped study's, which kills it itself: its memory isn't said to be
+    # met, however much the container held (2.9 GiB of its 3g, here).
     monkeypatch.setattr(host, "oom_killed", lambda docker, name, ran_s: False)
     trace.clear()
-    _host_run(monkeypatch, tmp_path, _child("its own\n" + SAID, host.KILLED), args, trace=trace)
+    host.stopping("print-bench-stopped")
+    _host_run(monkeypatch, tmp_path, _child("its own\n" + SAID, host.KILLED), args, trace=trace,
+              name="print-bench-stopped")
     assert trace == SAID.splitlines()
+    # Killed with no `oom` event and by none of this process's, its container's count under its
+    # limit: no memory met either.
+    low = SAID.replace(f"peak={int(2.9 * GIB)}", f"peak={2 * GIB}")
+    trace.clear()
+    _host_run(monkeypatch, tmp_path, _child("its own\n" + low, host.KILLED), args, trace=trace)
+    assert trace == low.splitlines()
+    # And by none of this process's with its count at its limit, as the kernel holds a cgroup
+    # there: met (mqucifer/print-shop#423), with no `oom` event.
+    limit = int(host.memory_for(args)[:-1]) * GIB
+    at_cap = SAID.replace(f"peak={int(2.9 * GIB)}", f"peak={limit - 2**20}")
+    trace.clear()
+    _host_run(monkeypatch, tmp_path, _child("its own\n" + at_cap, host.KILLED), args, trace=trace)
+    assert trace == [*at_cap.splitlines(),
+                     host.killed_met(at_cap.splitlines(), host.memory_for(args))]
 
 
 def test_a_load_that_ends_passes_on_its_stderr_less_what_it_said_as_it_went(

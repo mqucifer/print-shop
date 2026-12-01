@@ -774,7 +774,8 @@ class Remote:
                 stage[0] = "unpacking what it saved"
                 unpack(out.stdout, job.folder, saved)
             return JobResult(done.returncode, done.stdout, done.stderr, saved, self.name,
-                             Met.of(said_as_it_went, self.name))
+                             Met.of(said_as_it_went, self.name),
+                             memory=job.memory or host.memory_for(list(job.args)))
         except HostLost as exc:
             if not exc.kind:
                 how = getattr(exc, "how", "")
@@ -813,6 +814,7 @@ class Remote:
                     self._killed[name] = (f"its Docker disk fell to {disk:.1f} GB, under its "
                                           f"floor of {host.FLOOR_GB} GB, as it ran")
             for name in names:
+                host.stopping(name)
                 self._call("kill", name, check=False, timeout=60)
 
     def clear_stale(self) -> tuple[list[str], list[str]]:
@@ -870,6 +872,7 @@ class Remote:
         end removes its volumes."""
         self._stopped.set()
         for name in self.held():
+            host.stopping(name)
             self._call("kill", name, check=False, timeout=60)
 
     def ours_left(self) -> list[str]:

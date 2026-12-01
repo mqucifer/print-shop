@@ -93,6 +93,9 @@ class Place:
     refusals: int = 0
     #: Jobs that ran past their limit there, each read again on another host.
     ran_past: int = 0
+    #: Jobs started there in its stated memory for a load, as projected past their own
+    #: (mqucifer/print-shop#423).
+    started_larger: int = 0
 
     def mean(self, kind: str) -> float | None:
         found = self.seconds.get(kind)
@@ -111,6 +114,9 @@ class _Held:
     memory_mb: int = 0
     cpus: int = 1
     gone: bool = False
+    #: Whether it was placed in a host's stated memory for a load (`take`'s `stated`): its job
+    #: is read in that memory (mqucifer/print-shop#423).
+    stated: bool = False
 
 
 @dataclass(frozen=True)
@@ -211,16 +217,22 @@ class Pool:
 
     @contextmanager
     def take(self, memory_mb: int = 0, cpus: int = 1, kind: str | None = None,
-             group: str | None = None,
-             group_mb: int | None = None) -> Iterator[tuple[int, ...]]:
+             group: str | None = None, group_mb: int | None = None,
+             stated: bool = False, group_stated: bool = False) -> Iterator[tuple[int, ...]]:
         """Hold `memory_mb` and `cpus` on a host while the block runs, and give it its cores
         where they're stated: here for anything that isn't a bench job (`kind` None, as a
         slice), else on the fastest host with room for it now; or, in a `group` (a candidate's
         cases), on the host its first job took, while that host takes jobs: only ever one
         whose budget holds the group's largest job, `group_mb`. `run` runs its job there.
+        `stated`: only on a remote host that states a load's larger memory of `memory_mb` or more
+        (`remote.RemoteHost.load_mb`), and its job read in `memory_mb`, as a read projected past
+        its own container's memory starts there (mqucifer/print-shop#423). `group_stated`: the
+        group is placed only on such a host, one that states `group_mb`, as a candidate one of
+        whose cases is projected so has all its cases read there, each in its own memory unless
+        `stated`.
 
         Raises:
-            NoPlace: If no host's budget can hold it at all.
+            NoPlace: If no host's budget can hold it at all, or, `stated`, none states it.
         """
         lock = None
         if group is not None:
@@ -229,14 +241,15 @@ class Pool:
             # One of a group's jobs is placed at a time, so its first sets the host for all.
             lock.acquire()
         try:
-            held = self._place(memory_mb, cpus, kind, group, group_mb or memory_mb)
+            held = self._place(memory_mb, cpus, kind, group, group_mb or memory_mb, stated,
+                               group_stated)
         finally:
             if lock is not None:
                 lock.release()
         with self._lock:
             self._running += 1
             self.most = max(self.most, self._running)
-        held.memory_mb, held.cpus = memory_mb, cpus
+        held.memory_mb, held.cpus, held.stated = memory_mb, cpus, stated
         stack = self._held_here()
         stack.append(held)
         try:
@@ -260,7 +273,7 @@ class Pool:
             self._lock.notify_all()
 
     def _place(self, memory_mb: int, cpus: int, kind: str | None, group: str | None,
-               group_mb: int) -> _Held:
+               group_mb: int, stated: bool = False, group_stated: bool = False) -> _Held:
         while True:
             avoid = self._avoided()
             with self._lock:
@@ -269,13 +282,20 @@ class Pool:
                 usable = [p for p in self.places if not p.down and p.name not in avoid
                           and (kind is not None or p.remote is None)
                           and memory_mb <= p.slots.budget.free_memory_mb
-                          and p.slots.budget.free_cpus >= 1]
+                          and p.slots.budget.free_cpus >= 1
+                          and (not stated or (p.remote is not None
+                                              and p.remote.host.load_mb >= memory_mb))
+                          and (not group_stated or (p.remote is not None
+                                                    and p.remote.host.load_mb >= group_mb))]
                 places = [p for p in usable if p.name == pinned]
                 if not places:
                     # Not set yet, or its host can't take this one: set where every job of the
                     # group fits, else wherever this one does, said as it moves (`said`).
                     places = ([p for p in usable if group_mb <= p.slots.budget.free_memory_mb]
                               if group is not None else usable) or usable
+            if not places and (stated or group_stated):
+                raise NoPlace(f"no host that states a load's memory of {memory_mb} MiB takes "
+                              "it: each is down, or it ran past its limit there")
             if not places:
                 try:
                     self.places[0].slots.refuse_past(memory_mb)
@@ -291,6 +311,9 @@ class Pool:
                     with self._lock:
                         self._groups[group] = held.place.name
                         self._ran_on.setdefault(group, set()).add(held.place.name)
+                        if stated or group_stated:
+                            # Moved for its memory, as an offered read is, never as failed.
+                            self._offered_groups.add(group)
                 return held
             with self._lock:
                 if sum(p.slots.ended for p in self.places) == seen:
@@ -330,6 +353,14 @@ class Pool:
             raise RuntimeError("a job runs on the host whose slot its thread holds: take one")
         held = stack[-1]
         place = held.place
+        if held.stated and megabytes(job.memory or host.memory_for(list(job.args))) < \
+                held.memory_mb:
+            # Started in the host's stated memory for a load, as its read was projected past
+            # its own (mqucifer/print-shop#423): the same command, with the same checks and limits
+            # of time, in that memory.
+            job = dataclasses.replace(job, memory=f"{held.memory_mb}m")
+            with self._lock:
+                place.started_larger += 1
         began = time.monotonic()
         try:
             if place.remote is None:
@@ -518,6 +549,18 @@ class Pool:
         with self._lock:
             self.offers.append(text)
 
+    def say(self, text: str) -> None:
+        """A line for the budget line (`said`): what a study decided of where its reads go."""
+        self._said(text)
+
+    def larger_for(self, projected_mb: int) -> int:
+        """The memory a `load` projected to need `projected_mb` starts in on a remote host that
+        states a load's larger memory (`remote.RemoteHost.load_mb`, mqucifer/print-shop#423):
+        the least stated that holds it, else the most stated; 0 where no host up states one."""
+        stated = sorted(p.remote.host.load_mb for p in self.places
+                        if p.remote is not None and not p.down and p.remote.host.load_mb)
+        return next((mb for mb in stated if mb >= projected_mb), stated[-1] if stated else 0)
+
     def stop(self) -> None:
         """Stop every container this process's jobs are running, here and on each remote: and
         offer none more memory, as their kills aren't their memory's."""
@@ -559,6 +602,9 @@ class Pool:
             if place.ran_past:
                 said += (f". {place.ran_past} jobs ran past their limits on {place.name}, each "
                          "read again on another host")
+            if place.started_larger:
+                said += (f". {place.started_larger} reads started on {place.name} in a "
+                         "load's memory it states, as projected past their own")
             if place.remote is not None and place.remote.over:
                 said += f". On {place.name}, " + "; ".join(place.remote.over)
         with self._lock:

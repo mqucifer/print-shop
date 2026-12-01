@@ -37,6 +37,13 @@ between a pass and a fail is halved; a case read before on the same file and set
 as it was (`study.known`); and the study has a budget of strength reads, ending with its best
 pass and what it didn't try.
 
+**A large part's reads start where the memory is** (mqucifer/print-shop#423): where the study's
+reads go to remote hosts too (`bench.pool`), and one states a load's larger memory, the solid pass
+is read before the defaults' as printed, and its element count under each case projects what a
+refined read of the part as printed needs (`PRINTED_MB_PER_SOLID_ELEMENT`). One projected past a
+`load`'s own container is read as printed on a host that states the memory for it from the
+start, never failing here first (`project`).
+
 Nothing is printed, armed or sent: the result is a table and a recommendation for the Sponsor at
 the gate (`study.table`), and the ledger keeps the study and its lessons (`study.lessons`). The
 loop has limits on calls, time and candidates, and past one it ends with the table so far and
@@ -107,12 +114,15 @@ __all__ = [
     "MAX_CALLS",
     "MAX_CANDIDATES",
     "MAX_SECONDS",
+    "PRINTED_MB_PER_SOLID_ELEMENT",
     "TOOLS",
     "StudyLoop",
     "StudyPart",
     "StudyResult",
     "front",
     "llm_chat",
+    "project",
+    "projects",
     "read_candidate",
     "read_solid",
     "run",
@@ -133,6 +143,15 @@ LEAST_OWN = 2
 ANSWER_CHARS = 16_000
 #: What a candidate the study's end cut off says: it wasn't read, which isn't failing.
 CUT_OFF = "not read: the study ended before it was"
+#: What a refined read of a part as printed is projected to need, in MiB for each element of its
+#: solid pass under the same case (mqucifer/print-shop#423). Of the order of a fifth of a MiB: a
+#: real part's refined read, its mesh refined at the most places `load` refines, a few times the
+#: solid pass's elements, held its whole container and answered at about this, with the solid
+#: pass's count, and met a smaller one. Set at the round figure over it, as a read started here
+#: that can't answer costs the hour. Linear, where a direct solve's need grows faster than its
+#: elements: a larger part projected under what it needs still meets its memory and is offered
+#: more (`bench.pool`, mqucifer/print-shop#380).
+PRINTED_MB_PER_SOLID_ELEMENT = 0.2
 
 Chat = Callable[[list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
 
@@ -296,6 +315,10 @@ class StudyPart:
     #: How deep a point of the part lies under its nearest face, and which: by its mesh in its
     #: pose (`solid.depth_in`) unless given.
     depth: Depth | None = None
+    #: The memory, in MiB, each case's reads as printed start in on a host that states it, by
+    #: the case's name, as the solid pass projects them past their own (`project`,
+    #: mqucifer/print-shop#423): set by the run from its solid pass, none until then.
+    larger: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -413,7 +436,11 @@ def read_candidate(part: StudyPart, candidate: Candidate,
         return reading
 
     # The most memory any of its cases takes: its cases are read on one host, which holds it.
-    largest = max((_load_memory(c) for c in part.cases if c.name not in known), default=0)
+    largest = max((part.larger.get(c.name, _load_memory(c)) for c in part.cases
+                   if c.name not in known), default=0)
+    # Where one of its cases is projected past its own memory, all of them are read on a host
+    # that states it: a candidate's cases on one host (mqucifer/print-shop#423).
+    on_stated = any(c.name in part.larger for c in part.cases if c.name not in known)
 
     def one(case: Case) -> CaseRead | str | None:
         if case.name in known:
@@ -423,7 +450,8 @@ def read_candidate(part: StudyPart, candidate: Candidate,
             return found
         hosted = _hosted(part, case, lambda: part.loading(candidate, sliced, case,
                                                           out / case.name),
-                         shlex.join(["load", *case.args]), candidate.name, largest, cancel)
+                         shlex.join(["load", *case.args]), candidate.name, largest, cancel,
+                         part.larger.get(case.name), on_stated)
         if hosted is None or isinstance(hosted, str):
             return hosted
         record = hosted
@@ -451,19 +479,27 @@ def read_candidate(part: StudyPart, candidate: Candidate,
 
 
 def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kind: str,
-            group: str, largest: int, cancel: threading.Event | None
+            group: str, largest: int, cancel: threading.Event | None,
+            larger: int | None = None, on_stated: bool = False
             ) -> dict[str, Any] | str | None:
     """One case's `load`, `read`, in a slot of the host's budget: its record; or why it wasn't
     read, where no host could take it; or None where it was stopped before it began. `kind` is
     what a pool of hosts measures each host's speed by, the same command for every candidate
-    under the case (`bench.pool`), and `group` the reads it shares a host with."""
+    under the case (`bench.pool`), and `group` the reads it shares a host with. `larger`, where
+    given, is the memory in MiB it starts in on a host that states it, as projected past its own
+    (`project`), and `on_stated` whether its group is read on such a host, as one of its cases
+    is: where no host that states it takes it, it's read in its own, said."""
     record: dict[str, Any] = {}
     for tries_left in range(HOST_TRIES - 1, -1, -1):
+        stated = larger is not None and isinstance(part.slots, Pool)
+        grouped = on_stated and isinstance(part.slots, Pool)
         try:
             # Every case of a group on one host: the last digits of a figure may differ between
             # hosts' processors, never within one (`bench.pool`).
-            with part.slots.take(_load_memory(case), LOAD_CORES, kind=kind, group=group,
-                                 group_mb=largest):
+            with part.slots.take(larger if stated and larger else _load_memory(case),
+                                 LOAD_CORES, kind=kind, group=group, group_mb=largest,
+                                 **({"stated": stated, "group_stated": True} if grouped
+                                    else {"stated": True} if stated else {})):
                 if cancel is not None and cancel.is_set():
                     return None
                 return read()
@@ -471,6 +507,14 @@ def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kin
             # Stopped before it began: cut off with the study, never the part's answer.
             return None
         except NoPlace as exc:
+            if (stated or grouped) and isinstance(part.slots, Pool):
+                # No host that states it takes it, down or too slow for it: read in its own
+                # memory, as before, and offered more where it meets it.
+                part.slots.say(f"{group}'s `{kind}` was to be read on a host that states a "
+                               f"load's memory, as {'it was' if stated else 'a case of it was'} "
+                               f"projected past its own, and {exc}: it was read in its own")
+                larger, on_stated = None, False
+                continue
             # The study's budget, never the part's answer: it isn't read.
             return f"not read: no host could take its {case.name}: {exc}"[:400]
         except HostLost as exc:
@@ -530,6 +574,43 @@ def read_solid(part: StudyPart, cancel: threading.Event | None = None,
             depth = depth_in(part.shaper.mesh, part.defaults.up)
     done.places = solid_places(done.cases, part.defaults, own, joints, depth, part.name, others)
     return done
+
+
+def projects(part: StudyPart) -> bool:
+    """Whether the study's reads may start on a host for its memory: a pool with a remote host
+    that states a load's larger memory (`bench.pool`, mqucifer/print-shop#423)."""
+    return isinstance(part.slots, Pool) and part.slots.larger_for(0) > 0
+
+
+def project(part: StudyPart, solid: SolidPass | None) -> None:
+    """Where the solid pass's elements under a case project a refined read as printed past a
+    `load`'s own container (`PRINTED_MB_PER_SOLID_ELEMENT`), that case's reads as printed start
+    on a host that states a load's memory for it (`part.larger`), the least that holds it, else
+    the most stated; each said in the budget line. Where none states more, it's read here as
+    before, said, and offered more where it meets its memory (mqucifer/print-shop#423)."""
+    part.larger = {}
+    if not isinstance(part.slots, Pool) or solid is None:
+        return
+    by_name = {c.name: c for c in part.cases}
+    for read in solid.cases:
+        case = by_name.get(read.case)
+        if case is None or read.elements is None:
+            continue
+        need = int(read.elements * PRINTED_MB_PER_SOLID_ELEMENT + 0.999)
+        own = _load_memory(case)
+        if need <= own:
+            continue
+        said = (f"the solid pass's {read.elements} elements under {case.name} project its "
+                f"refined reads as printed at {need / 1024:.1f} GiB, past a load's own "
+                f"{own / 1024:.1f} GiB")
+        memory = part.slots.larger_for(need)
+        if memory <= own:
+            part.slots.say(f"{said}, and no host states more for a load: read in its own, and "
+                           "offered more where it meets it")
+            continue
+        part.larger[case.name] = memory
+        part.slots.say(f"{said}: they start on a host that states {memory / 1024:.1f} GiB for "
+                       "a load" + ("" if memory >= need else ", the most any states"))
 
 
 def _key_of(part: StudyPart, candidate: Candidate, sliced: Sliced, case: Case) -> str | None:
@@ -955,13 +1036,26 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
     solid_reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="study-solid-pass")
     solid = (solid_reads.submit(read_solid, part, state.cancel, _placing(part, state))
              if loop.strategy is not None and part.cases and part.solid is not None else None)
+    part.larger = {}
+
+    def solid_read() -> None:
+        assert solid is not None
+        try:
+            state.solid = solid.result()
+        except Exception as exc:  # noqa: BLE001 - a solid pass that fails is said
+            state.solid = SolidPass(error=f"{type(exc).__name__}: {exc}"[:400])
+        project(part, state.solid)
+
     try:
+        # Where a host states a load's larger memory, the defaults wait for the solid pass, so a
+        # large part's reads as printed start there, never failing here first
+        # (mqucifer/print-shop#423); else neither waits for the other.
+        first_solid = solid is not None and projects(part)
+        if first_solid:
+            solid_read()
         base = read_candidate(part, first, gate=_gate(loop, part, state))
-        if solid is not None:
-            try:
-                state.solid = solid.result()
-            except Exception as exc:  # noqa: BLE001 - a solid pass that fails is said
-                state.solid = SolidPass(error=f"{type(exc).__name__}: {exc}"[:400])
+        if solid is not None and not first_solid:
+            solid_read()
     except BaseException:
         _stop_all(part, state)
         solid_reads.shutdown(wait=True, cancel_futures=True)

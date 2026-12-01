@@ -13,7 +13,8 @@ mqucifer/print-shop#339. On the Mac, with Orca installed and the bench's second 
         [--case 'NAME=ARGS']... [--assembly FILE] [--limits FILE]
     uv run python scripts/settings_study.py retry ORDER --root ROOT --by WHO
     uv run python scripts/settings_study.py queued --root ROOT
-    uv run python scripts/settings_study.py work --root ROOT [--once] [--ledger PATH]
+    uv run python scripts/settings_study.py work --root ROOT [--once] [--ledger PATH] \\
+        [--here-only]
     uv run python scripts/settings_study.py lessons [STUDY]
     uv run python scripts/settings_study.py accept ID --by "reviewer: WHO"
     uv run python scripts/settings_study.py edit ID --by "reviewer: WHO" [--text T] \\
@@ -163,13 +164,16 @@ def _say_left(slots: Slots | Pool) -> None:
                   file=sys.stderr, flush=True)
 
 
-def _with_remotes(here: Slots | Pool, env: dict[str, str]) -> Slots | Pool:
+def _with_remotes(here: Slots | Pool, env: dict[str, str],
+                  remote_of: Callable[[remote.RemoteHost], remote.Remote] | None = None,
+                  ) -> Slots | Pool:
     """This host's slots, and each remote host's the settings name (`BENCH_HOSTS`,
     `bench.remote`) that has this host's images: a pool, where there's one. A host that's
-    refused is said, and the study goes on without it."""
+    refused is said, and the study goes on without it. `remote_of` makes each host's Docker:
+    over SSH, unless a test gives another."""
     remotes = []
     for stated in remote.stated(env):
-        found = remote.Remote(stated)
+        found = (remote_of or remote.Remote)(stated)
         why = found.refused()
         if why:
             print(f"not reading on {stated.name}: {why}", file=sys.stderr, flush=True)
@@ -184,6 +188,33 @@ def _with_remotes(here: Slots | Pool, env: dict[str, str]) -> Slots | Pool:
                   "remove it there with `docker volume rm`", file=sys.stderr, flush=True)
         remotes.append(found)
     return Pool(here, remotes) if remotes and isinstance(here, Slots) else here
+
+
+def _slots(args: argparse.Namespace, env: dict[str, str], cases: list[Case],
+           remote_of: Callable[[remote.RemoteHost], remote.Remote] | None = None,
+           ) -> Slots | Pool:
+    """Where a study's reads run: this host's budget, Docker's memory and CPUs less what's kept
+    for other work, as the settings or the options state it (`bench.budget`); and, unless
+    `--serial` or `--here-only`, each remote host the settings name (`BENCH_HOSTS`), as a pool.
+    A study run by hand and one a queued order's worker runs read alike: the worker runs this
+    command with the order's words, which never ask for this host only unless the worker was
+    (`work --here-only`, mqucifer/print-shop#423).
+
+    Raises:
+        ValueError: If the budget holds no load, or a host's settings aren't whole.
+    """
+    kept_mb, kept_cpus = reserved(env, args.reserve_memory, args.reserve_cpus)
+    budget = Budget.serial() if args.serial else Budget.docker(kept_mb, kept_cpus)
+    heaviest = max((_load_mb(c) for c in cases), default=0)
+    if budget.at_once(heaviest) < 1:
+        raise ValueError(f"the host's budget, {budget.said()}, holds no load of "
+                         f"{heaviest} MiB: keep less for other work")
+    # Other processes' bench and rounds containers are counted as each read takes its slot.
+    slots: Slots | Pool = Slots(budget, None if args.serial else
+                                (lambda: others_mb(running_here())))
+    if not (args.serial or args.here_only):
+        slots = _with_remotes(slots, env, remote_of)
+    return slots
 
 
 def _load_mb(case: Case) -> int:
@@ -328,19 +359,7 @@ def study(args: argparse.Namespace) -> int:
     keys = lessons.keys(features, assembly, part_name, context)
     process = json.loads(Path(profiles.process).read_text())
     try:
-        # What the host runs at once: Docker's memory and CPUs, less what's kept for other
-        # work, as the settings or the options state it (`bench.budget`).
-        kept_mb, kept_cpus = reserved(env, args.reserve_memory, args.reserve_cpus)
-        budget = Budget.serial() if args.serial else Budget.docker(kept_mb, kept_cpus)
-        heaviest = max(_load_mb(c) for c in cases)
-        if budget.at_once(heaviest) < 1:
-            raise ValueError(f"the host's budget, {budget.said()}, holds no load of "
-                             f"{heaviest} MiB: keep less for other work")
-        # Other processes' bench and rounds containers are counted as each read takes its slot.
-        slots: Slots | Pool = Slots(budget, None if args.serial else
-                                    (lambda: others_mb(running_here())))
-        if not (args.serial or args.here_only):
-            slots = _with_remotes(slots, env)
+        slots = _slots(args, env, cases)
     except (ValueError, RuntimeError) as exc:
         print(exc, file=sys.stderr)
         return 2
@@ -472,7 +491,7 @@ def _orders(args: argparse.Namespace) -> int:
     if args.command == "queued":
         print(study_orders.listing(design), end="")
         return 0
-    return work(root, design, args.once, args.ledger)
+    return work(root, design, args.once, args.ledger, here_only=args.here_only)
 
 
 def _start(root: Path, own_ledger: bool) -> str:
@@ -489,11 +508,12 @@ def _start(root: Path, own_ledger: bool) -> str:
 
 
 def work(root: Path, design: DesignLedger, once: bool = False, ledger: Path | None = None,
-         run_study: Callable[[list[str]], int] | None = None) -> int:
+         run_study: Callable[[list[str]], int] | None = None, here_only: bool = False) -> int:
     """Each queued study, the oldest first, one at a time, until none is queued: one worker per
     root, held by a lock, so studies never run two at once from it. A study that fails is said
     in its order, and the next goes on; nothing here touches a printer, an approval or a print.
-    `run_study` is `main`, unless given."""
+    Each reads as `run` does, here and on the remote hosts the settings name, or only here where
+    `here_only` (mqucifer/print-shop#423). `run_study` is `main`, unless given."""
     run_study = run_study or main
     env = load_env(SETTINGS_PATH)
     lock = (root / study_orders.LOCK).open("a")
@@ -538,6 +558,8 @@ def work(root: Path, design: DesignLedger, once: bool = False, ledger: Path | No
                 words += ["--notices", str(root / NOTICES)]
                 if ledger is not None:
                     words += ["--ledger", str(ledger)]
+                if here_only:
+                    words.append("--here-only")
                 code = run_study(words)
                 out = Path(words[words.index("--out") + 1])
                 if code == 0:
@@ -563,6 +585,16 @@ def work(root: Path, design: DesignLedger, once: bool = False, ledger: Path | No
 
 
 def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    if args.command == "run":
+        # A stop by signal ends it as an interrupt does: what it's reading is stopped, here and
+        # on each remote host, and the table so far is written (`study.loop.run`).
+        signal.signal(signal.SIGTERM, _interrupted)
+        return study(args)
+    return _other(args)
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     go = sub.add_parser("run", help="study a part's settings")
@@ -661,12 +693,14 @@ def main(argv: list[str] | None = None) -> int:
     work.add_argument("--root", type=Path, required=True, help="the design runs' root")
     work.add_argument("--once", action="store_true", help="one study, then stop")
     work.add_argument("--ledger", type=Path, help="the shop's ledger: the Mac's unless given")
-    args = parser.parse_args(argv)
-    if args.command == "run":
-        # A stop by signal ends it as an interrupt does: what it's reading is stopped, here and
-        # on each remote host, and the table so far is written (`study.loop.run`).
-        signal.signal(signal.SIGTERM, _interrupted)
-        return study(args)
+    work.add_argument("--here-only", action="store_true",
+                      help="read each study only on this host, not on the remote hosts "
+                           "BENCH_HOSTS names in the settings")
+    return parser
+
+
+def _other(args: argparse.Namespace) -> int:
+    """Every command but `run`."""
     if args.command == "send":
         return send_study(args)
     if args.command == "orders-format":

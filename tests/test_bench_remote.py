@@ -433,8 +433,17 @@ def _script() -> Model:
 
 
 def _without_budget(text: str) -> str:
-    return "\n".join(line for line in text.splitlines()
-                     if not line.startswith("Read within the host's budget"))
+    """The table but for its budget line and each row's last cell, where each case was read, in
+    what memory and how long it took (mqucifer/print-shop#423): those differ between hosts and
+    runs as they should, where every verdict and figure doesn't."""
+    kept = []
+    for line in text.splitlines():
+        if line.startswith("Read within the host's budget"):
+            continue
+        if line.startswith("|"):
+            line = line[: line.rstrip("|").rstrip().rfind("|") + 1]
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _study(part: StudyPart, tmp_path: Path, k: int,  # noqa: F811

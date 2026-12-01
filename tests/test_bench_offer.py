@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -26,12 +27,25 @@ from print_shop.bench import cae, host, job, load, progress, remote, report
 from print_shop.bench.budget import Budget, Slots
 from print_shop.bench.job import HERE, BenchJob, JobResult, Met, load_files, saved_files
 from print_shop.bench.pool import Offers, Pool
+from print_shop.bench.printed import Settings
 from print_shop.bench.remote import Remote, RemoteHost, stated
 from print_shop.bench.report import NoAnswer, Report
 from print_shop.rounds.box import Box, Ran
+from print_shop.rounds.ledger import DesignLedger
+from print_shop.study import orders
+from print_shop.study.candidate import DEFAULTS, Candidate
 from print_shop.study.known import MemoryKnown
-from print_shop.study.loop import StudyLoop, StudyPart, run
-from print_shop.study.reading import BenchLoad
+from print_shop.study.loop import (
+    StudyLoop,
+    StudyPart,
+    project,
+    projects,
+    read_candidate,
+    read_solid,
+    run,
+)
+from print_shop.study.reading import BenchLoad, CaseRead, figures
+from print_shop.study.strategy import Strategy
 from print_shop.study.table import table
 from tests import fake_docker
 from tests.test_bench_remote import (
@@ -52,6 +66,7 @@ from tests.test_settings_study import (  # noqa: F401 - `part` is a fixture
     Model,
     part,
 )
+from tests.test_study_orders import ENV, _furniture_run, _script
 
 GIB = 2**30
 #: A host as the settings state it, with a larger memory for a load.
@@ -187,7 +202,7 @@ def test_what_it_met_is_told_to_the_host_with_more_and_its_reply_says_both() -> 
     met = Met(4 * GIB, 4 * GIB - 5, 5 * GIB, 3 * GIB, "meshing pass 1's whole")
     told = report.offered(met.told())
     assert told == {"host": "here", "limit": 4 * GIB, "peak": 4 * GIB - 5, "need": 5 * GIB,
-                    "room": 3 * GIB, "killed": False, "stopped": False,
+                    "room": 3 * GIB, "killed": False, "stopped": False, "capped": False,
                     "at": "meshing pass 1's whole"}
     line = report.offered_said({"host": "spark", "memory_max": str(8 * GIB),
                                 "memory_peak": str(6 * GIB), "offered": told})
@@ -893,3 +908,262 @@ def test_a_read_that_met_its_memory_on_the_way_and_ran_out_of_time_is_offered(
     stopped_here = job.run_here(planted)
     assert stopped_here.stdout.startswith(host.RAN_PAST)
     assert stopped_here.met is not None and stopped_here.met.stopped
+
+
+# --------------------------------------------------------------------------
+# A queued study, a read killed or stopped at its memory, and a large part (mqucifer/print-shop#423)
+# --------------------------------------------------------------------------
+
+
+def _here_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """This host's Docker, made up: the fake, its images this host's."""
+    here = tmp_path / "here-docker"
+    here.mkdir()
+    (here / "images.json").write_text(json.dumps({"tag": host.CAE_IMAGE}))
+    monkeypatch.setattr(job, "DOCKER", (sys.executable, str(FAKE), str(here)))
+    return here
+
+
+def test_a_read_killed_at_its_memory_with_no_oom_event_is_offered_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Killed here with its container's own count at its limit, and no `oom` event from Docker:
+    it met its memory, so it's offered spark's 8g, and reads there. Docker's events aren't asked:
+    the count says it."""
+    here = _here_docker(tmp_path, monkeypatch)
+    root = tmp_path / "spark"
+    pool = Pool(Slots(Budget(4 * 1024, 4)), [_remote(root)], here_runner=job.run_here)
+    planted = _planted(tmp_path / "job")
+    (here / "kill").write_text("")
+    (here / "capped").write_text("")
+    with pool.take(3072, 2, kind="load standing"):
+        done = pool.run(planted)
+    assert done.host == "spark" and done.returncode == 0
+    met = report.offered(_record(planted.folder, done)["ran"]["offered"])
+    assert met is not None and met["killed"] and met["host"] == HERE and met["limit"] == 3 * GIB
+    assert met["peak"] == 3 * GIB - 2**20 and met["at"] == "solving the part"
+    assert "was read on spark in its 8.0 GiB" in pool.said()
+    assert not [e for e in _log(here) if e.get("argv", [""])[0] == "events"]
+
+
+def test_a_read_stopped_at_its_time_limit_while_it_held_its_memory_is_offered_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `load-10kg`-style read: its solve slowed at its container's limit and ran past its time
+    limit, saying nothing of meeting its memory. Its memory held at the cap, so it's offered
+    spark's 8g, where it reads; its record says it held its limit here and was stopped after."""
+    _here_docker(tmp_path, monkeypatch)
+    root = tmp_path / "spark"
+    pool = Pool(Slots(Budget(4 * 1024, 4)), [_remote(root)], here_runner=job.run_here)
+    planted = _planted(tmp_path / "job")
+    raw = json.loads((planted.folder / "study-assembly.json").read_text())
+    raw["stalls_capped"] = True
+    (planted.folder / "study-assembly.json").write_text(json.dumps(raw))
+    planted = dataclasses.replace(planted, timeout=2)
+    with pool.take(3072, 2, kind="load standing"):
+        done = pool.run(planted)
+    assert done.host == "spark" and done.returncode == 0
+    met = report.offered(_record(planted.folder, done)["ran"]["offered"])
+    assert met is not None and met["stopped"] and met["capped"] and not met["killed"]
+    assert met["need"] is None and met["limit"] == 3 * GIB
+    said = pool.said()
+    assert "it held its container's limit" in said
+    assert "and it was stopped at its time limit after" in said
+    ran = _record(planted.folder, done)["ran"]
+    line = report.offered_said({**ran, "offered": met})
+    assert "as on here its read met its container's 3.0 GiB at solving the part: it held its " \
+        "container's limit" in line
+
+
+def test_a_read_stopped_at_its_time_limit_under_its_memory_isnt_offered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopped at its time limit, its memory last said well under its limit: no memory met, so
+    its NO ANSWER stands, as a slow read's does."""
+    said = [f"{host.STEP_LINE} 3.0 solving the part",
+            f"{host.MEMORY_LINE} 9.0 current=1 peak={2 * GIB} anon=1 shmem=0"]
+    assert not host.capped(said, "3g")
+    assert host.capped([*said[:1], f"{host.MEMORY_LINE} 9.5 current=1 peak={3 * GIB - 2**20}"],
+                       "3g")
+    assert Met.of([], ended=False) is None
+
+
+def test_what_a_stopped_command_said_is_its_own_threads() -> None:
+    """A study reads several commands at once, one on each thread: one's start never clears
+    what another stopped at its limit said, by which it's offered more."""
+    host.STOPPED_SAID.clear()
+    host.STOPPED_SAID.extend(["mine"])
+    seen: list[list[str]] = []
+
+    def other() -> None:
+        host.STOPPED_SAID.clear()
+        host.STOPPED_SAID.extend(["theirs"])
+        seen.append(list(host.STOPPED_SAID))
+
+    thread = threading.Thread(target=other)
+    thread.start()
+    thread.join()
+    assert seen == [["theirs"]] and list(host.STOPPED_SAID) == ["mine"]
+    host.STOPPED_SAID.clear()
+
+
+def _large(part: StudyPart, tmp_path: Path, elements: int) -> tuple[Pool, Path]:  # noqa: F811
+    """The study of the bar through a pool of here and spark, its solid pass's mesh `elements`
+    elements under each case."""
+    assembly = tmp_path / "assembly.json"
+    raw = json.loads(assembly.read_text())
+    raw["elements"] = elements
+    assembly.write_text(json.dumps(raw))
+    root = tmp_path / "spark"
+    pool = Pool(Slots(Budget(8 * 1024, 4)), [_remote(root)], here_runner=_here())
+    part.slots = pool
+    part.loading = BenchLoad(assembly, "bar", pool.run)
+    part.solid = part.loading.solid
+    part.workdir = tmp_path / "study"
+    part.known = MemoryKnown()
+    return pool, root
+
+
+def test_a_large_parts_reads_as_printed_start_on_the_host_with_the_memory(
+    part: StudyPart, tmp_path: Path,  # noqa: F811
+) -> None:
+    """The solid pass reads here, in a load's own 3g; its 30,000 elements under each case
+    project a refined read as printed at 5.9 GiB, past it. So the defaults' reads as printed
+    start on spark in its 8g for a load, never here first."""
+    pool, root = _large(part, tmp_path, 30_000)
+    solid = read_solid(part)
+    assert solid is not None and {c.host for c in solid.cases} == {HERE}
+    assert {c.elements for c in solid.cases} == {30_000}
+    assert projects(part)
+    project(part, solid)
+    assert part.larger == {c.name: 8 * 1024 for c in CASES}
+    reading = read_candidate(part, Candidate(DEFAULTS, Settings(), turn=part.turn))
+    assert {c.host for c in reading.cases} == {"spark"}
+    assert {c.memory_mb for c in reading.cases} == {8 * 1024}
+    runs = _runs(root)
+    assert len(runs) == len(CASES) and {r[r.index("--memory") + 1] for r in runs} == {"8192m"}
+    said = pool.said()
+    assert ("the solid pass's 30000 elements under standing project its refined reads as "
+            "printed at 5.9 GiB, past a load's own 3.0 GiB: they start on a host that states "
+            "8.0 GiB for a load") in said
+    assert f"{len(CASES)} reads started on spark in a load's memory it states" in said
+
+
+def test_a_small_parts_reads_stay_where_they_were_placed(
+    part: StudyPart, tmp_path: Path,  # noqa: F811
+) -> None:
+    """Its solid pass's elements project a read within a load's own 3g: nothing starts
+    elsewhere for its memory, and the defaults' reads go here first, as before."""
+    pool, root = _large(part, tmp_path, 5_000)
+    project(part, read_solid(part))
+    assert part.larger == {}
+    reading = read_candidate(part, Candidate(DEFAULTS, Settings(), turn=part.turn))
+    assert {c.host for c in reading.cases} == {HERE} and _runs(root) == []
+    assert "project its refined reads" not in pool.said()
+
+
+def test_a_study_of_a_large_part_reads_its_defaults_there_and_says_where_each_read_ran(
+    part: StudyPart, tmp_path: Path,  # noqa: F811
+) -> None:
+    """Through the whole loop, the strategy on: the defaults wait for the solid pass, their reads
+    as printed start on spark, and study.md's row says where each case was read, in what memory
+    and how long it took."""
+    pool, _ = _large(part, tmp_path, 30_000)
+
+    def away(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        raise TimeoutError("the model is out of reach")
+
+    result = run(StudyLoop(strategy=Strategy(), chat=away), part)
+    base = result.defaults
+    assert base is not None and {c.host for c in base.cases} == {"spark"}
+    assert result.solid and all(c["host"] == HERE for c in result.solid["cases"])
+    text = table(result, "bar", [c.name for c in CASES])
+    row = next(line for line in text.splitlines() if line.startswith(f"| {DEFAULTS} |"))
+    # The made-up `load` says no peak or seconds of its own: a real one's cell says both.
+    assert row.endswith(" | " + "; ".join(f"{c.name}: spark, 8.0 GiB" for c in CASES) + " |")
+    assert "| Orca project | Read on |" in text
+    assert "they start on a host that states 8.0 GiB for a load" in text
+
+
+def test_a_queued_studys_reads_go_to_the_remote_hosts_the_settings_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker a queue starts runs each study with words that read as `run` does: here and
+    on the hosts `BENCH_HOSTS` names, a read going to spark where here is full. `work
+    --here-only` keeps them here."""
+    folder, ledger = _furniture_run(tmp_path)
+    orders.on_approval(folder, ledger, "on approval by sponsor")
+    script = _script("settings_study.py")
+    env = {**ENV, **SETTINGS}
+    monkeypatch.setattr(script, "load_env", lambda _path=None: dict(env))
+    monkeypatch.setattr(Budget, "docker", classmethod(lambda cls, *_: Budget(3 * 1024, 4)))
+    worded: list[list[str]] = []
+
+    def study(words: list[str]) -> int:
+        worded.append(words)
+        return 0
+
+    design = DesignLedger(tmp_path / "ledger.sqlite")
+    script.work(tmp_path, design, once=True, ledger=tmp_path / "shop.sqlite", run_study=study)
+    args = script._parser().parse_args(worded[-1])
+    assert not args.here_only and not args.serial
+    root = tmp_path / "spark"
+    _remote(root)
+    fake = (sys.executable, str(FAKE), str(root))
+    slots = script._slots(args, env, list(CASES), lambda stated: Remote(stated, fake))
+    assert isinstance(slots, Pool) and [p.name for p in slots.places] == [HERE, "spark"]
+    planted = _job(tmp_path / "job")
+    with slots.take(3072, 2, kind="load standing"), slots.take(3072, 2, kind="load lifted"):
+        assert slots.where() == "spark"
+        done = slots.run(planted)
+    assert done.host == "spark" and _record(planted.folder, done)["ran"]["host"] == "spark"
+    script.work(tmp_path, design, once=True, run_study=study, here_only=True)
+    alone = script._parser().parse_args(worded[-1])
+    assert alone.here_only and isinstance(script._slots(alone, env, list(CASES)), Slots)
+
+
+def test_a_rows_cell_says_where_each_case_was_read_in_what_memory_and_how_long(
+    tmp_path: Path,
+) -> None:
+    """Each case: its host, the most its container held of its memory, its time, and whether it
+    was offered there; a read that saved no reply, as one the kernel killed, says it too, by
+    what the host knows of it."""
+    read = CaseRead("standing", "OK", "", seconds=720.0, host="spark", memory_mb=8 * 1024,
+                    peak_mb=2150, offered=True)
+    assert read.where_said() == ("spark, 2.1 of 8.0 GiB, 12 min, offered there as it met its "
+                                 "memory first")
+    assert CaseRead("lifted", "OK", "", reused="c1 under lifted").where_said() == "read before"
+    planted = _job(tmp_path / "job")
+
+    def killed(given: BenchJob) -> JobResult:
+        return JobResult(2, "verdict: NO ANSWER: it was killed, most likely at the 3g memory "
+                         "limit\n", "", (), HERE, Met(3 * GIB, 3 * GIB - 2**20, None, None,
+                                                      "solving the part", killed=True),
+                         memory="3g")
+
+    record = BenchLoad(tmp_path / "unused.json", "bar", killed)._reply(planted)
+    found = figures(record, "bar", CASES[0])
+    assert found.verdict == "NO ANSWER" and found.where_said().startswith("here, 3.0 of 3.0 GiB, ")
+
+
+def test_a_candidate_one_of_whose_cases_is_projected_reads_all_of_them_there(
+    part: StudyPart, tmp_path: Path,  # noqa: F811
+) -> None:
+    """Here's budget holds the group's largest, but one case alone is projected past a load's
+    own memory: every case of the candidate still reads on spark, the projected one in its 8g
+    and the other in its own 3g, never one here and one there, whichever is placed first
+    (mqucifer/print-shop#425's review)."""
+    projected, other = CASES[1].name, CASES[0].name
+    for k in range(4):
+        root = tmp_path / f"spark-{k}"
+        pool = Pool(Slots(Budget(32 * 1024, 8)), [_remote(root)], here_runner=_here())
+        part.slots = pool
+        part.loading = BenchLoad(tmp_path / "assembly.json", "bar", pool.run)
+        part.workdir = tmp_path / f"study-{k}"
+        part.known = MemoryKnown()
+        part.larger = {projected: 8 * 1024}
+        reading = read_candidate(part, Candidate(DEFAULTS, Settings(), turn=part.turn))
+        by_case = {c.case: c for c in reading.cases}
+        assert {c.host for c in reading.cases} == {"spark"}, k
+        assert (by_case[projected].memory_mb, by_case[other].memory_mb) == (8 * 1024, 3 * 1024)
+        assert "read on more than one host" not in pool.said()
