@@ -600,16 +600,16 @@ def test_the_studys_own_infill_region_is_deep_enough_or_asks_walls(
     tmp_path: Path, thick: float, asks: tuple[str, float],
 ) -> None:
     """The solid pass's core place in a wall `thick` across, deep: the study builds infill +10
-    points there first. A region 2.5 mm across in the part is under the 2.62 mm infill of its
-    own needs past the part's 2 walls (`regions.infill_depth`), as a 2 mm ring round the bar's
-    hole laid 34% where 25% was asked (Orca 2.4.2): so it isn't made, and the region asks the
+    points there first. A region 2.5 mm across in the part is under the 3.43 mm infill of its
+    own needs, the part's 2 walls on each face and 4 lines between (`regions.infill_depth`), as
+    Orca 2.4.2 laid none through a slab 3 mm thick: so it isn't made, and the region asks the
     walls it holds, 3, more than the part's 2. In a wall 6 mm across, its infill is made."""
     from print_shop.slicer.regions import infill_depth
     from print_shop.study.loop import _proposals, _State, _Target
     from print_shop.study.solid import SOLID
     from print_shop.study.strategy import GivesFirst
 
-    assert infill_depth(2, 0.45, 0.2) == 2.62
+    assert infill_depth(2, 0.45, 0.2) == 3.43
     part = _wall(tmp_path, thick)
     base = _figured(DEFAULTS, 20, [0.5])
     state = _State(readings=[base], calls=[])
@@ -632,7 +632,43 @@ def test_the_studys_own_infill_region_is_deep_enough_or_asks_walls(
     assert getattr(region.settings, other) is None
     if setting == "walls":
         (why,) = refused
-        assert "infill 25" in why and "where infill of its own needs 2.62 mm: the part's 2 " \
-            "walls and 4 lines' width past them" in why
+        assert "infill 25" in why and "where infill of its own needs 3.43 mm: the part's 2 " \
+            "walls on each face and 4 lines' width between them" in why
     else:
         assert not refused
+
+
+class Unchecked(Loading):
+    """`Loading`, where a core below 20%, under every published test of rectilinear and grid,
+    is said unchecked, as `load` says it (`infill.checked_from`)."""
+
+    def __call__(self, candidate: Candidate, sliced: Sliced, case: Case,
+                 out: Path) -> dict[str, Any]:
+        record = super().__call__(candidate, sliced, case, out)
+        for core in record["numbers"]["parts"]["bar"]["cores"]:
+            core["unchecked"] = float(sliced.settings.infill or 0) < 20
+        return record
+
+
+def test_a_wide_margin_no_test_checks_doesnt_drop_a_stronger_checked_candidate(
+    part: StudyPart,
+) -> None:
+    """The defaults' core at 60% of its limit, a margin of 40%, but at 15%, below every test of
+    rectilinear: the margin isn't counted (`strategy.has_margin`). Grid at 20%, heavier and slower
+    than the defaults, is read, and its checked margin is what the rule recommends, not the
+    defaults with no checked figure."""
+    _with(part, skin=0.6, core=9.0)
+    loading = Unchecked(part, skin=0.6, core=9.0)
+    part.loading = loading
+    result = run(StudyLoop(least_own=1, chat=Script(
+        ("read", {"why": "checked", "settings": {"pattern": "grid", "infill": 20}}),
+        ("wait", {}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"candidate": "c1", "reason": "a checked margin"}))), part)
+    base, c1 = _named(result, DEFAULTS), _named(result, "c1")
+    assert base.passes and not thin(base) and base.worst is not None and base.worst.unchecked
+    assert c1.candidate.explores.startswith(
+        "a candidate stronger than defaults, the lightest pass, its worst at 60% of its limit, "
+        "unchecked: below its tests' densities")
+    assert not c1.skipped and "c1" in _read(loading) and c1.passes
+    assert result.recommended == "c1"

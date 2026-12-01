@@ -123,6 +123,7 @@ from print_shop.study.strategy import (
     Strategy,
     choose,
     gives_first,
+    has_margin,
     joint_of,
     moves,
     read_order,
@@ -1165,8 +1166,10 @@ class _Target:
         if self.kind == "thin":
             assert self.base is not None
             return (f"a candidate stronger than {self.base.candidate.name}, the lightest pass, "
-                    f"its worst at {100 * self.share:.0f}% of its limit, at what gives first "
-                    f"in it: {first.said()}; {first.targets_said(False)} targets it")
+                    f"its worst at {100 * self.share:.0f}% of its limit"
+                    + (f", {UNCHECKED}" if unchecked_margin(self.base) else "")
+                    + f", at what gives first in it: {first.said()}; "
+                    f"{first.targets_said(False)} targets it")
         where = (f"({', '.join(f'{v:g}' for v in first.at)})" if first.at is not None
                  else f"the joint {first.joint}")
         return (f"a modifier region at {where}, where the solid pass found "
@@ -1213,13 +1216,16 @@ def _all_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Targe
 
 def _thin_target(loop: StudyLoop, part: StudyPart, state: _State, done: list[Reading],
                  aims: list[GivesFirst] | None = None) -> _Target | None:
-    """Where the lightest pass of `done` is thin, a stronger read at what gives first in it and
-    the solid pass's places there: None where it isn't, or nothing gives first in it."""
+    """Where the lightest pass of `done` hasn't the margin the rule counts, thin or resting on a
+    figure no test checks (`strategy.has_margin`), a stronger read at what gives first in it and
+    the solid pass's places there: None where it has, or nothing gives first in it."""
     strategy = loop.strategy
     if strategy is None:
         return None
     lightest = choose(done, strategy.thin_margin).lightest
-    if lightest is None or not thin(lightest, strategy.thin_margin):
+    # Thin, or wide on a figure no test checks: either way it hasn't the margin the rule counts
+    # (`strategy.has_margin`), so a stronger, checked candidate is read (mqucifer/print-shop#440).
+    if lightest is None or has_margin(lightest, strategy.thin_margin):
         return None
     own, joints, others = _placing(part, state)
     first = gives_first(lightest, own, joints, part.name, others)
@@ -1255,8 +1261,10 @@ def _thin_explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: C
                         part.may_turn and len(part.shaper.poses) > 1)
     if not found:
         return ""
+    loose = f", {UNCHECKED}" if unchecked_margin(target.base) else ""
     return (f"stronger than {base.name}, the lightest pass, its worst at "
-            f"{100 * target.share:.0f}% of its limit, where it gives first: {'; '.join(found)}")
+            f"{100 * target.share:.0f}% of its limit{loose}, where it gives first: "
+            f"{'; '.join(found)}")
 
 
 def _targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
@@ -1292,7 +1300,8 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
     walls, dense = int(own.walls or 0), float(own.infill or 0)
     width = float(part.defaults.line_width or 0.45)
     height = float(part.defaults.layer_height or 0.2)
-    # The depth a region of infill needs: past the base's own walls, room for its lines.
+    # The depth a region of infill needs: the base's own walls on each face, and room for its
+    # lines between them.
     room = infill_depth(walls, width, height)
     if walls < WALLS[1]:
         changes.append(("walls", min(walls + MORE_WALLS, WALLS[1])))
@@ -1396,8 +1405,8 @@ def _infill_room(part: StudyPart, candidate: Candidate, room: float, walls: int)
                     else "holds none of the part")
             raise ValueError(
                 f"region {region.name} {deep}, where infill of its own needs {room:.2f} mm: the "
-                f"part's {walls} walls and {INFILL_LINES} lines' width past them, or Orca can't "
-                "build it as asked")
+                f"part's {walls} walls on each face and {INFILL_LINES} lines' width between "
+                "them, or Orca can't build it as asked")
 
 
 def _round(part: StudyPart, at: tuple[float, float, float],
