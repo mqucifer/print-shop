@@ -4107,7 +4107,12 @@ class Run:
         order: assembly_steps.Order | None = None
         if met and given is not None:
             judged = folder / "judged"
-            order = assembly_steps.find(self.box, judged, folder / "steps", given.assembly)
+            # Each given part's layers as its print pose records them, never the model's word.
+            approved = [(one.file, one.approved_in) for one in given.given]
+            poses = assembly_steps.print_poses(approved, judged, self.ledger)
+            order = assembly_steps.find(
+                self.box, judged, folder / "steps", given.assembly, poses
+            )
             (folder / "steps.json").write_text(
                 json.dumps(order.plain(), indent=1), encoding="utf-8"
             )
@@ -4864,9 +4869,17 @@ class Run:
             sheet = stop / "sheet.png"
             sheet.write_bytes(image)
         (stop / "closing.md").write_text(closing + "\n", encoding="utf-8")
+        order: assembly_steps.Order | None = delivered.get("steps")
         lines = [
             f"# Round {self.state.round}: every need passed its check. It isn't approved yet.",
             "",
+            # An order that couldn't be told leads, before anything that passed
+            # (mqucifer/print-shop#434).
+            *(
+                [f"## {assembly_steps.UNTOLD}", "", *assembly_steps.said(order), ""]
+                if order is not None and order.status == assembly_steps.UNSURE
+                else []
+            ),
             f"The sheet: {sheet}" if sheet else f"The sheet couldn't be made: {why_not}",
             "",
             "## What the model said",
@@ -4886,7 +4899,6 @@ class Run:
                 lines += [f"- `{one.command}`: {one.why}" for one in delivered["placed"]]
             others = sorted(self._references())
             lines += ["", assembled.not_read_on_given(given, others)]
-        order: assembly_steps.Order | None = delivered.get("steps")
         if order is not None:
             # A picture a step, and the steps beside the assembly file, at the stop.
             judged = folder / "judged"

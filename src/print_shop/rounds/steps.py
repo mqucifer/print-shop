@@ -30,9 +30,14 @@ before it.
 **A step goes on where it reads `CLEAR`, or where it's a snap:** it reads `BLOCKED`, and at every
 place it passes, deepest first, an arm gives way that `bend` reads `OK`, as the end checks pass one
 (a dovetail's latch is meant to be `BLOCKED`): the arm `bench/arm.py` finds at the place, on the
-file in the way and then on the part that moves, and `bend` on the first found, its layers the
-part's own. A place where the parts overlap as they sit, where no arm is found, or where `bend`
-reads anything but `OK` stops the step, and the places after it aren't bent. **Never otherwise.**
+file in the way and then on the part that moves, and `bend` on the first found: the end checks'
+own `arm_bent`, every given part looked at, as each is a printed part another run approved. Its
+layers are the part's as its print pose records them (`print_poses`): a `.part.json` sidecar's
+`down` beside it, or the approving run's `on_bed` at its stop for approval, the file matched by
+what it holds. Never the assembly file's `layers`, the model's word. Where neither records one,
+it's bent at every axis and the worst reading taken. A place where the parts overlap as they sit,
+where no arm is found, or where `bend` reads anything but `OK` stops the step, and the places
+after it aren't bent. **Never otherwise.**
 
 **The search.** The proposal is read first. Where a step of it doesn't go on, it's mended there: a
 sub-assembly is split into its parts where it stands, and a part blocked by parts already in place
@@ -84,6 +89,7 @@ from print_shop.rounds.needs import Need
 from print_shop.rounds.tools import recorded
 
 WAYS = ("+x", "-x", "+y", "-y", "+z", "-z")
+AXES = ("x", "y", "z")
 #: The most `fit-on` readings one `done` reads looking for an order: this many, or `PER_PART` a
 #: part, whichever is more. Mending the proposal where it's blocked takes about one a part.
 MOST_READS = 40
@@ -98,11 +104,15 @@ VIEWS = ("iso",)
 #: What an order comes to: it works; it doesn't, which sends the run back to the model, as every
 #: check that doesn't pass does; or it can't be told, said at the stop.
 WORKS, SENT_BACK, UNSURE = "works", "sent back", "can't tell"
+#: The heading an order that couldn't be told leads the stop under.
+UNTOLD = "Can't tell the order to put it together in"
 #: The ledger's `standing` row for it.
 CHECK = "steps"
 #: The round's opening where it's what didn't pass.
 DIDNT = "and the order its parts go together in doesn't pass."
 SIZE = "512"
+#: A part's sidecar, beside it, as the print side reads one (`setup/context.py`).
+SIDECAR = ".part.json"
 
 
 def opposite(way: str) -> str:
@@ -237,11 +247,11 @@ class Unread(ValueError):
 
 @dataclass(frozen=True)
 class Shape:
-    """What of the assembly file the steps read: each part's file, its layers, and its joints."""
+    """What of the assembly file the steps read: each part's file and its joints. Not its
+    `layers`, the model's word: a bend reads each part's layers from its print pose."""
 
     assembly: str
     files: dict[str, str]
-    layers: dict[str, str]
     joints: list[dict[str, Any]]
     proposed: list[Step]
     proposed_from: str
@@ -257,16 +267,14 @@ def shape(where: Path, assembly: str) -> Shape:
         raise Unread(f"`{assembly}` has no `parts`")
     folder = posixpath.dirname(assembly)
     files: dict[str, str] = {}
-    layers: dict[str, str] = {}
     for entry in data["parts"]:
         if isinstance(entry, dict) and entry.get("name") and entry.get("file"):
             name = str(entry["name"])
             file = str(entry["file"])
             files[name] = posixpath.join(folder, file) if folder else file
-            layers[name] = str(entry.get("layers") or "z")
     joints = [j for j in data.get("joints") or [] if isinstance(j, dict)]
     proposed, said = _proposed(data.get("steps"), list(files))
-    return Shape(assembly, files, layers, joints, proposed, said)
+    return Shape(assembly, files, joints, proposed, said)
 
 
 def _proposed(given: Any, names: list[str]) -> tuple[list[Step], str]:
@@ -310,8 +318,17 @@ def _proposed(given: Any, names: list[str]) -> tuple[list[Step], str]:
 class Steps:
     """The order's search, each reading by `fit-on` in a fresh container over `where`."""
 
-    def __init__(self, box: Box, where: Path, kept: Path, found: Shape) -> None:
+    def __init__(
+        self,
+        box: Box,
+        where: Path,
+        kept: Path,
+        found: Shape,
+        poses: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
         self.box, self.where, self.kept, self.shape = box, where, kept, found
+        #: Each given file's layers axis as its print pose records it, and where that's from.
+        self.poses = dict(poses or {})
         #: Each reading by its moving parts and way: the parts in place, and what it read.
         self.read: dict[tuple[tuple[str, ...], str], list[tuple[frozenset[str], Read]]] = {}
         self.readings = 0
@@ -447,53 +464,61 @@ class Steps:
         return out, True
 
     def place_bent(self, read: Read, place: dict[str, Any]) -> dict[str, Any]:
+        """One place, by the end checks' own `arm_bent`: every file looked at, as each given
+        part here is a printed part another run approved, and each bent at the layers its print
+        pose records, or at every axis, the worst taken, where none does."""
         where = _place_said(place)
         if place.get("seated"):
             return {"place": where, "why": "the parts overlap where they sit, which no bend clears"}
         across = end_checks._axis(place.get("across"))
         if not across:
             return {"place": where, "why": "its depth isn't across x, y or z"}
-        placed = read.numbers.get("placed") or {}
-        sides = [(str(place.get("file")), str(place.get("read_as") or place.get("file")), False)]
+        one = end_checks.Place(
+            0,
+            str(place.get("file")),
+            [[float(c) for c in corner] for corner in place["box"]],
+            float(place["depth_mm"]),
+            across,
+            float(place.get("out_mm") or 0),
+            False,
+            read_as=str(place.get("read_as") or place.get("file")),
+        )
+        sides = [end_checks.Side(one.file, one.read_as)]
         if len(read.parts) == 1:
             moving = str(read.numbers.get("moving") or "")
-            sides.append((self.shape.files[read.parts[0]], moving, True))
-        no_arm: list[str] = []
-        for file, copy, moves in sides:
-            corners = [list(map(float, place["box"][0])), list(map(float, place["box"][1]))]
-            if moves:
-                # The place is where the part was `out_mm` out: in its own file it's back along
-                # its way out by that much.
-                out = opposite(read.way)
-                back = (1 if out[0] == "+" else -1) * float(place.get("out_mm") or 0)
-                for corner in corners:
-                    corner["xyz".index(out[1])] -= back
-            turned = across
-            if copy in placed:
-                corners, turned = end_checks.own_frame(corners, across, placed[copy])
-            if not turned:
-                no_arm.append(f"on `{file}`: its push isn't along an axis of the file as built")
-                continue
-            arm = end_checks._find_arm(self.box, file, corners, turned, self.where)
-            if not arm.get("found"):
-                no_arm.append(f"on `{file}`: {arm.get('why') or 'no arm was found'}")
-                continue
-            part = next((p for p, f in self.shape.files.items() if f == file), "")
-            layers = self.shape.layers.get(part, "z")
-            command = end_checks.bend_command(file, arm, float(place["depth_mm"]), layers)
-            self.bends += 1
-            reading = end_checks._read(
-                self.box, f"step-bend-{self.bends}", command, ["OK"], self.where, self.kept
-            )
-            record = reading.record or {}
-            return {
-                "place": where,
-                "file": file,
-                "command": command,
-                "verdict": reading.verdict,
-                "why": str(record.get("why") or reading.why)[: end_checks.WHY_CHARS],
-            }
-        return {"place": where, "why": "no arm that could give way was found: " + "; ".join(no_arm)}
+            sides.append(end_checks.Side(self.shape.files[read.parts[0]], moving, moves=True))
+        self.bends += 1
+        found = end_checks.arm_bent(
+            self.box,
+            sides,
+            one,
+            opposite(read.way),
+            read.numbers.get("placed") or {},
+            self.layers,
+            self.where,
+            self.kept,
+            f"step-bend-{self.bends}",
+            bend_given=True,
+        )
+        if not found.command:
+            why = "no arm that could give way was found: " + "; ".join(found.no_arm)
+            return {"place": where, "why": why}
+        file = found.file
+        return {
+            "place": where,
+            "file": file,
+            "command": found.command,
+            "verdict": found.verdict,
+            "why": found.why,
+            "layers": found.layers,
+            "layers_from": self.poses.get(file, ("", "no print pose is recorded"))[1],
+            "every": found.every,
+        }
+
+    def layers(self, file: str) -> list[str]:
+        """A part's layers axes to bend it at: the one its print pose records, or every axis."""
+        pose = self.poses.get(file)
+        return [pose[0]] if pose else list(AXES)
 
     def step(self, step: Step, in_place: frozenset[str]) -> list[Read]:
         """A step's readings: a sub-assembly's own parts going together, each onto those before
@@ -605,7 +630,13 @@ def _place(place: dict[str, Any]) -> dict[str, Any]:
     return {k: place.get(k) for k in keep}
 
 
-def find(box: Box, where: Path, kept: Path, assembly: str) -> Order:
+def find(
+    box: Box,
+    where: Path,
+    kept: Path,
+    assembly: str,
+    poses: dict[str, tuple[str, str]] | None = None,
+) -> Order:
     """The order the assembly's parts go together in, read in `where`, every reading kept under
     `kept`: the proposal; else the proposal mended where it's blocked; else every order."""
     order = Order(assembly)
@@ -616,7 +647,7 @@ def find(box: Box, where: Path, kept: Path, assembly: str) -> Order:
         return order
     order.found = found
     order.proposed, order.proposed_from = found.proposed, found.proposed_from
-    steps = Steps(box, where, kept, found)
+    steps = Steps(box, where, kept, found, poses)
     order.most = steps.most
     done: Walked | None = None
     try:
@@ -636,6 +667,57 @@ def find(box: Box, where: Path, kept: Path, assembly: str) -> Order:
             for n, (step, onto, reads) in enumerate(done, 1)
         ]
     return order
+
+
+def print_poses(
+    given: list[tuple[str, str | None]], where: Path, ledger: Any
+) -> dict[str, tuple[str, str]]:
+    """Each given file's layers axis as its print pose records it, and where that's from: the
+    run that approved it, its `on_bed` at its latest stop for approval whose files hold what
+    this file holds (by `paths.content_hash`); else a `.part.json` sidecar beside it, its
+    `down`. A file neither records is left out, and is bent at every axis. `given` is each
+    file and the run that approved it."""
+    found: dict[str, tuple[str, str]] = {}
+    for file, run in given:
+        inside = paths.inside(where, file)
+        if inside is None or not inside.is_file():
+            continue
+        holds = paths.content_hash(file, inside.read_bytes())
+        rows = (
+            ledger.rows(
+                "SELECT n, part_hashes, review FROM approvals WHERE run=? ORDER BY n DESC", run
+            )
+            if run
+            else []
+        )
+        for row in rows:
+            try:
+                hashes = json.loads(row["part_hashes"] or "{}")
+                on_bed = (json.loads(row["review"] or "{}") or {}).get("on_bed") or {}
+            except ValueError:
+                continue
+            named = [n for n, h in hashes.items() if h == holds and on_bed.get(n) in WAYS]
+            if named:
+                side = on_bed[named[0]]
+                found[file] = (
+                    side[1],
+                    f"`{run}`'s `on_bed` at its stop for approval {row['n']}, `{named[0]}` on "
+                    f"its {side} side",
+                )
+                break
+        if file in found:
+            continue
+        sidecar = posixpath.splitext(file)[0] + SIDECAR
+        beside = paths.inside(where, sidecar)
+        if beside is None or not beside.is_file():
+            continue
+        try:
+            down = (json.loads(beside.read_text(encoding="utf-8")) or {}).get("down")
+        except (ValueError, AttributeError):
+            continue
+        if down in WAYS:
+            found[file] = (str(down)[1], f"its sidecar `{sidecar}`, `down` {down}")
+    return found
 
 
 # What's said
@@ -682,9 +764,17 @@ def _read_said(read: Read) -> str:
 
 
 def _bend_said(one: dict[str, Any]) -> str:
-    if one.get("command"):
-        return f"at {one.get('place')}: `{one['command']}` reads {one['verdict']}: {one['why']}"
-    return f"at {one.get('place') or 'it'}: {one['why']}"
+    if not one.get("command"):
+        return f"at {one.get('place') or 'it'}: {one['why']}"
+    said = f"at {one.get('place')}: `{one['command']}` reads {one['verdict']}: {one['why']}"
+    every = one.get("every") or []
+    if every:
+        each = ", ".join(f"{e['layers']} {e['verdict']}" for e in every)
+        return (
+            f"{said}. No print pose is recorded for `{one['file']}`, so it was bent with its "
+            f"layers along each axis, and the worst taken: {each}"
+        )
+    return f"{said}, its layers along {one.get('layers')} from {one.get('layers_from')}"
 
 
 def _place_said(place: dict[str, Any]) -> str:
@@ -725,6 +815,8 @@ def step_lines(order: Order) -> list[str]:
         lines.append(f"{first}{what}.")
         for read in done.reads:
             lines.append(f"   - {_read_said(read)}")
+            if read.snaps:
+                lines += [f"     - the arm that gives way, {_bend_said(one)}" for one in read.bends]
     return lines
 
 

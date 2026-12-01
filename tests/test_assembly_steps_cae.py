@@ -144,7 +144,12 @@ def test_a_dovetail_s_latch_reads_blocked_bends_past_and_goes_on_as_a_snap(
     joint = {"between": ["tail", "socket"], "kind": "dovetail", "slides": "-z"}
     parts = [{"name": n, "file": f"{n}.step", "layers": "z"} for n in ("socket", "tail")]
     (work / "leg.json").write_text(json.dumps({"parts": parts, "joints": [joint]}))
-    order = steps.find(Box(work), work, tmp_path / "kept", "leg.json")
+    # Each printed on its -z side, as its sidecar says: its layers along z.
+    for name in ("socket", "tail"):
+        (work / f"{name}.part.json").write_text(json.dumps({"down": "-z"}))
+    poses = steps.print_poses([("socket.step", None), ("tail.step", None)], work, None)
+    assert poses["tail.step"] == ("z", "its sidecar `tail.part.json`, `down` -z")
+    order = steps.find(Box(work), work, tmp_path / "kept", "leg.json", poses)
     assert order.works and order.same_as_proposed, steps.said(order)
     (read,) = order.steps[1].reads
     assert (read.parts, read.way, read.verdict, read.snaps) == (["tail"], "-z", "BLOCKED", True)

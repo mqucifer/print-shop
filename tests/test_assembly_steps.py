@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 from print_shop.bench import arm as arm_module
-from print_shop.rounds import end_checks, steps, transcript
+from print_shop.rounds import end_checks, paths, steps, transcript
 from print_shop.rounds.box import Ran
 from print_shop.rounds.run import Run
 from tests import test_assembly_part as parts_test
@@ -109,7 +109,8 @@ class Box(parts_test.Box):
     def __init__(self, work: Path, *answers: Any) -> None:
         super().__init__(work, *answers)
         self.ways: list[list[str]] = []
-        self.arms: dict[str, str] = {}
+        #: Each file an arm is found on, and `bend`'s verdict there: one, or one a layers axis.
+        self.arms: dict[str, Any] = {}
 
     def said(
         self, args: list[str], verdict: str, numbers: dict[str, Any], where: Path | None
@@ -126,7 +127,10 @@ class Box(parts_test.Box):
     def bench(self, args: list[str], where: Path | None = None, timeout: int | None = None) -> Ran:
         if "bend" in args:
             file = args[args.index("bend") + 1]
-            return self.said(args, self.arms[file], {"across_layers_pct": 0.3}, where)
+            verdict = self.arms[file]
+            if isinstance(verdict, dict):
+                verdict = verdict[args[args.index("--layers") + 1]]
+            return self.said(args, verdict, {"across_layers_pct": 0.3}, where)
         if "fit-on" not in args:
             return super().bench(args, where, timeout)
         self.ways.append(args)
@@ -216,13 +220,21 @@ def need(files: list[str]) -> dict[str, Any]:
     }
 
 
-def _run(root: Path, assembly: dict[str, Any], *after: Any) -> Run:
+def _run(
+    root: Path,
+    assembly: dict[str, Any],
+    *after: Any,
+    request: str = REQUEST,
+    extra: dict[str, bytes] | None = None,
+) -> Run:
     names = [p["name"] for p in assembly["parts"]]
     files = [p["file"] for p in assembly["parts"]]
     folder = root / "given"
     folder.mkdir(exist_ok=True)
     for name in names:
         (folder / f"{name}.step").write_bytes(FILES[name])
+    for name, data in (extra or {}).items():
+        (folder / name).write_bytes(data)
     model = Scripted(
         [broken_down(names)],
         [tool("needs", needs=[need(files)])],
@@ -230,8 +242,8 @@ def _run(root: Path, assembly: dict[str, Any], *after: Any) -> Run:
         *[[one] for one in after],
         [tool("blocked", reason="Out of turns.")],
     )
-    given = [folder / f"{n}.step" for n in names]
-    run = Run.start(root / "runs", "r", REQUEST, given, model, sleep=lambda _: None)
+    given = [folder / f"{n}.step" for n in names] + [folder / n for n in extra or {}]
+    run = Run.start(root / "runs", "r", request, given, model, sleep=lambda _: None)
     (run.work / "make.py").write_text("print('placed')\n")
     (run.work / "table.json").write_text(json.dumps(assembly))
     pairs = [{"a": names[0], "b": names[1], "verdict": "TOUCHING"}]
@@ -400,6 +412,93 @@ def test_a_latch_whose_bend_fails_doesn_t_go_on(tmp_path: Path) -> None:
     assert "reads FAIL" in done["reply"]
 
 
+#: The tab's arm bends past along its layers in z, and is over its limit along x.
+BY_LAYERS = {"x": "FAIL", "y": "FAIL", "z": "OK"}
+TAIL_SHA = hashlib.sha256(FILES["tail"]).hexdigest()
+
+
+def approved_on(run: Run, side: str) -> None:
+    """A made-up approving run in the run's own ledger: its stop for approval printed the tail,
+    by what it holds, on `side`."""
+    run.ledger.run_started(
+        "tail-run",
+        request_sha="",
+        events="",
+        harness_commit="",
+        skills_sha="",
+        image="",
+        image_id="",
+        alias="",
+        limits={},
+    )
+    holds = paths.content_hash("tail.step", FILES["tail"])
+    run.ledger.approval_asked(
+        "tail-run",
+        1,
+        round=1,
+        at_call=1,
+        sheet=None,
+        sheet_sha=None,
+        part_rows=[],
+        part_hashes={"tail.step": holds},
+        closing="",
+        review={"folder": "review", "on_bed": {"tail.step": side}},
+    )
+
+
+APPROVED = REQUEST.replace(
+    "## Kind", f"`tail.step` {TAIL_SHA[:12]} approved in tail-run\n\n## Kind"
+)
+
+
+@pytest.mark.parametrize(
+    ("side", "goes"), [("-x", False), ("-z", True)], ids=["printed-on-x", "printed-on-z"]
+)
+def test_a_bend_reads_the_layers_the_approving_run_printed_the_part_with(
+    tmp_path: Path, side: str, goes: bool
+) -> None:
+    """The assembly file says the tail's layers run along z, where its tab bends past. The run
+    that approved it printed it on its -x side: that's what's read, and it's over its limit."""
+    run = _run(tmp_path, LATCH, request=APPROVED)
+    approved_on(run, side)
+    run.box.arms = {"references/tail.step": BY_LAYERS}  # type: ignore[attr-defined]
+    run.drive()
+    kept = json.loads((run.folder / "rounds" / "001" / "steps.json").read_text())
+    assert kept["works"] is goes
+    asked = run.box.asked  # type: ignore[attr-defined]
+    layers = [a[a.index("--layers") + 1] for a in asked if "bend" in a]
+    assert layers and set(layers) == {side[1]}, layers
+    said = "\n".join(kept["said"])
+    assert (
+        f"its layers along {side[1]} from `tail-run`'s `on_bed` at its stop for approval 1" in said
+    )
+
+
+def test_a_bend_reads_a_sidecar_s_down_where_no_run_records_it(tmp_path: Path) -> None:
+    sidecar = {"tail.part.json": json.dumps({"down": "-x"}).encode()}
+    run = _run(tmp_path, LATCH, extra=sidecar)
+    run.box.arms = {"references/tail.step": BY_LAYERS}  # type: ignore[attr-defined]
+    run.drive()
+    kept = json.loads((run.folder / "rounds" / "001" / "steps.json").read_text())
+    assert kept["works"] is False
+    assert "from its sidecar `references/tail.part.json`, `down` -x" in "\n".join(kept["said"])
+
+
+def test_with_no_print_pose_recorded_every_axis_is_bent_and_the_worst_taken(
+    tmp_path: Path,
+) -> None:
+    """The model's `layers: z` would pass it: with nothing recording how the tail prints, it's
+    bent along each axis, x and y read FAIL, and it doesn't go on."""
+    assert all(p["layers"] == "z" for p in LATCH["parts"])
+    run = _run(tmp_path, LATCH)
+    run.box.arms = {"references/tail.step": BY_LAYERS}  # type: ignore[attr-defined]
+    assert run.drive().name == "blocked"
+    kept = json.loads((run.folder / "rounds" / "001" / "steps.json").read_text())
+    assert kept["works"] is False and kept["status"] == steps.SENT_BACK
+    said = "\n".join(kept["said"])
+    assert "so it was bent with its layers along each axis, and the worst taken: x FAIL" in said
+
+
 # The search, alone
 
 
@@ -545,3 +644,16 @@ def test_a_two_piece_reference_over_a_printed_arm_s_limit_still_doesn_t_pass() -
     checked.places.append(one)
     assert checked.fails()
     assert "DOESN'T PASS" in end_checks.said([checked])[0]
+
+
+def test_an_order_that_can_t_be_told_leads_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(steps, "MOST_READS", 1)
+    monkeypatch.setattr(steps, "PER_PART", 0)
+    run = _run(tmp_path, {**POST, "steps": JOINED_FIRST})
+    assert run.drive().name == "met"
+    text = (run.folder / "approvals" / "1" / "stop.md").read_text()
+    lead = f"## {steps.UNTOLD}\n\n- can't tell: no order was found in 1 `fit-on` readings"
+    assert lead in text
+    assert text.index(lead) < text.index("## What the model said")
