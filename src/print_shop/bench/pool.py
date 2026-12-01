@@ -264,7 +264,10 @@ class Pool:
 
         return [p for _, p in sorted(enumerate(places), key=key)]
 
-    def _try(self, place: Place, memory_mb: int, cpus: int, kind: str | None) -> _Held | None:
+    def _try(self, place: Place, memory_mb: int, cpus: int, kind: str | None,
+             refused: set[str] | None = None) -> _Held | None:
+        """A slot on `place` where it holds the job now, else None; and where its reservation
+        was refused for the host's room as read now, its name added to `refused`."""
         if place.remote is not None and time.monotonic() < place.no_room_until:
             return None
         cores = place.slots.hold(memory_mb, cpus)
@@ -280,6 +283,8 @@ class Pool:
                 place.no_room, place.refusals = str(exc), place.refusals + 1
                 place.refused = exc
                 place.no_room_until = time.monotonic() + LOOK_AGAIN
+            if refused is not None:
+                refused.add(place.name)
             return None
         except HostLost as exc:
             place.slots.let_go(memory_mb, cpus, cores)
@@ -405,8 +410,10 @@ class Pool:
                 raise NoPlace(str(exc)) from exc
             raise NoPlace(f"no host takes a job of {memory_mb} MiB: "
                           + "; ".join(f"{p.name} {p.down}" for p in self.places[1:]))
+        #: The places whose reservation this look itself refused, the host's room read now.
+        fresh: set[str] = set()
         held = next((h for p in self._order(places, kind)
-                     if (h := self._try(p, memory_mb, cpus, kind)) is not None), None)
+                     if (h := self._try(p, memory_mb, cpus, kind, fresh)) is not None), None)
         if held is not None:
             if group is not None:
                 held.group = group
@@ -424,23 +431,24 @@ class Pool:
                 self._tell(f"{what} waited {_for(time.monotonic() - began)} for room, and "
                            f"was placed on {held.place.name}")
             return held, None
-        began = self._waiting(places, take, what, began)
+        began = self._waiting(places, take, what, began, fresh)
         with self._lock:
             if sum(p.slots.ended for p in self.places) == seen:
                 self._lock.wait(timeout=LOOK_AGAIN)
         return None, began
 
     def _waiting(self, places: list[Place], take: tuple[int, float], what: str,
-                 began: float | None) -> float | None:
+                 began: float | None, fresh: set[str]) -> float | None:
         """Since when the job has waited for a host's own room, where every place it may go to
         refused it for its free memory or disk with none of this process's jobs there to end
         and make room, or None: said once, again on a material change or hourly, and ended as
         NO ROOM past `room_wait` (mqucifer/print-shop#429). `take` is the job's token and when
-        it came.
+        it came; `fresh` the places whose reservation this look itself refused.
 
         Raises:
-            NoRoomInTime: Past `room_wait`, or where each of them ended a wait so before the job
-                came and hasn't taken a job since.
+            NoRoomInTime: Where this look's own reservation was refused on each place, past
+                `room_wait`, or where each ended a wait so before the job came and hasn't taken
+                a job since.
         """
         token, arrived = take
         now = time.monotonic()
@@ -458,13 +466,17 @@ class Pool:
             self._not_waiting(token)
             return None
         with self._lock:
-            # A host that ended a wait as NO ROOM before this job came is looked at again once,
-            # its MemFree read afresh as its last refusal's `LOOK_AGAIN` is up, and not waited
-            # for past that. A job waiting already as it ran out keeps its own bound.
+            # Ended only where this look's own reservation was refused on each, against the
+            # room it read there now: never on another's refusal while a job reserving there
+            # holds its budget for a moment (mqucifer/print-shop#431's review).
+            own = all(p.name in fresh for p in refused)
+            # A host that ended a wait as NO ROOM before this job came isn't waited for past
+            # one such refusal of its own. A job waiting already as it ran out keeps its own
+            # bound.
             before = [p.ran_out_at is not None and p.ran_out_at <= arrived for p in refused]
-            ran_out = began is not None and all(before)
+            ran_out = own and all(before)
             began = now if began is None else began
-            if now - began >= self.room_wait or ran_out:
+            if own and now - began >= self.room_wait or ran_out:
                 for place in refused:
                     place.ran_out_at = min(now, place.ran_out_at or now)
                     self._leave(place, token)

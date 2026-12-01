@@ -222,6 +222,53 @@ def test_each_waiting_read_keeps_its_own_bound_and_its_own_line(tmp_path: Path) 
     assert found.waiting() == []
 
 
+def test_a_read_is_ended_only_on_its_own_refusal_never_while_another_reserves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """spark ended a wait as NO ROOM; then its MemFree rose to hold one read. c2 reserves there,
+    which takes 0.6 s, and holds spark's budget as it does; c3 comes in that gap and finds no
+    slot. It isn't ended on spark's old refusal: it waits for c2, and then reads there itself,
+    by the MemFree it read (mqucifer/print-shop#431's review)."""
+    found, root, said = _pool(tmp_path, 15.0, bound=30.0)
+    spark = found.places[1]
+    assert spark.remote is not None
+    found.room_wait = BOUND
+    with pytest.raises(NoRoomInTime), _take(found):
+        pass
+    found.room_wait = 30.0
+    _meminfo(root, 20.0)
+    reserve = spark.remote.reserve
+
+    def slowly(memory_mb: int) -> str:
+        time.sleep(0.6)
+        return reserve(memory_mb)
+
+    monkeypatch.setattr(spark.remote, "reserve", slowly)
+    placed: dict[str, str | None] = {}
+    reserving, let_go = threading.Event(), threading.Event()
+
+    def read(group: str, hold: bool) -> None:
+        try:
+            with _take(found, group=group):
+                placed[group] = found.where()
+                if hold:
+                    let_go.wait(timeout=30)
+        except NoRoomInTime as exc:
+            placed[group] = f"NO ROOM: {exc}"
+
+    c2 = threading.Thread(target=read, args=("c2", True))
+    c2.start()
+    _later(0.2, reserving.set)
+    assert reserving.wait(timeout=30)
+    c3 = threading.Thread(target=read, args=("c3", False))
+    c3.start()
+    _later(1.5, let_go.set)
+    c2.join()
+    c3.join()
+    assert placed == {"c2": "spark", "c3": "spark"}, placed
+    assert not any("c3's" in line and "NO ROOM:" in line for line in said), said
+
+
 def test_a_read_with_no_stated_memory_that_only_a_remote_holds_waits_bounded_too(
     tmp_path: Path,
 ) -> None:
