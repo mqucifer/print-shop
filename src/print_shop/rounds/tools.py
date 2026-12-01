@@ -580,14 +580,15 @@ def specs(toolset: Toolset = toolsets.EVERY) -> list[dict[str, Any]]:
             "the harness runs each need's check itself. Needs that fail come back to you, and the "
             "next round starts. Every file in `part` is also read by `thin`, at the nozzle's "
             "width, and files printed together mustn't take the same space. Each file of `part` "
-            "is read by a need's check, or set aside with `set_aside` and your reason, and a need "
-            "isn't checked on a given file the part has its own copy of. When all of that "
-            "passes, the run stops for approval, and the harness writes the folder to print "
-            "from, one folder for each of `groups`.",
+            "is read by a need's check, or set aside with `set_aside`, and a need isn't checked "
+            "on a given file the part has its own copy of. When all of that passes, the run "
+            "stops for approval, and the harness writes a folder to print from for each of "
+            "`groups`.",
             {
                 **LOOKS,
                 **_glass(toolset, "done"),
                 **WAYS,
+                "again": {"type": "boolean"},
                 "on_bed": {
                     "type": "object",
                     "description": "Which side of each file, as your script stores it, lies on "
@@ -784,6 +785,7 @@ class Desk(Protocol):
     def ask(self, args: dict[str, Any]) -> Judged: ...
     def send_ask(self, args: dict[str, Any]) -> Judged: ...
     def done(self, args: dict[str, Any]) -> Judged: ...
+    def done_kept(self) -> dict[str, Any] | None: ...
     def set_aside(self, args: dict[str, Any]) -> Judged: ...
     def restate(self, args: dict[str, Any]) -> Judged: ...
     def fact(self, args: dict[str, Any]) -> Judged: ...
@@ -1053,7 +1055,7 @@ class WorkTools:
 
     def call(self, name: Any, raw: Any) -> Judged:
         args = parse(raw)
-        for key in ("run", "try", "end_checks"):
+        for key in ("run", "try", "end_checks", "again"):
             # Sent as text, as `cad_eval`'s V5 model sent `run`, it's read as the boolean it names.
             if isinstance(args, dict) and isinstance(args.get(key), str):
                 said = args[key].strip().lower()
@@ -1085,6 +1087,11 @@ class WorkTools:
         args, slip = self._json_text(name, args)
         if slip is not None:
             return slip
+        if name == "done" and name in self.accepted and isinstance(args, dict) and "again" in args:
+            again = self._done_again(args)
+            if isinstance(again, Judged):
+                return again
+            args = again
         bad = self._well_formed(name, args)
         if bad is not None:
             return bad
@@ -1188,6 +1195,26 @@ class WorkTools:
             )
             return args, Judged(str(name), "ill_typed", said, "json_text")
         return args, None
+
+    def _done_again(self, args: dict[str, Any]) -> dict[str, Any] | Judged:
+        """`done` with `"again": true`: the latest well-formed `done`'s arguments, the run keeps
+        them, with any given beside it in place of its own (mqucifer/print-shop#417). On a design
+        run the model re-read a long arguments file after each compaction to call `done` again.
+        What comes of it is checked as any `done` is."""
+        rest = {k: v for k, v in args.items() if k != "again"}
+        if args["again"] is not True:
+            if args["again"] is False:
+                return rest
+            said = '`done` wasn\'t run: `again` is true, to send the kept arguments again.'
+            return Judged("done", "ill_typed", said, "type")
+        kept = self.desk.done_kept()
+        if not kept:
+            said = (
+                "`done` wasn't run: no earlier `done` has its arguments kept, so `again` has "
+                "nothing to send. Send them whole, once: they're kept from then on."
+            )
+            return Judged("done", "failed", said, "nothing_again")
+        return {**kept, **rest}
 
     def _well_formed(self, name: Any, args: Any) -> Judged | None:
         """The AST category: crew's `check_arguments` over these tools, then BFCL's type check."""

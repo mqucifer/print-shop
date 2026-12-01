@@ -17,7 +17,7 @@ import pytest
 from print_shop.bench import overlap as overlap_module
 from print_shop.rounds import assembled, placing, transcript
 from print_shop.rounds.box import Ran
-from print_shop.rounds.run import Run
+from print_shop.rounds.run import DONE_KEPT, Run
 from tests import test_print_side
 from tests.rounds_fakes import Scripted, tool
 from tests.test_holding import Answers
@@ -444,7 +444,8 @@ def test_a_part_run_naming_an_assembly_file_is_refused_as_on_main(tmp_path: Path
     assert run._assembly_run_by() is None
     done = _refused(run)
     assert (done["why"], done["reply"]) == (
-        "not_geometry", "`part` names STEP or STL files, and `table.json` isn't one."
+        "not_geometry",
+        f"`part` names STEP or STL files, and `table.json` isn't one.\n\n{DONE_KEPT}",
     )  # fmt: skip
     assert run.ledger.rows("SELECT * FROM assemblies") == []
 
