@@ -193,11 +193,13 @@ class Checked:
         if not self.pieces:
             return ""
         return (
-            f"`{self.way.moving}` is {self.pieces} pieces, and `fit-on` slid them as one body. "
-            "Whether that's how it goes on depends on the order its pieces go together in, each "
-            "against what's in place by then: the assembly run that puts the parts together "
-            "reads that order (mqucifer/print-shop#434), and this run doesn't. A place on a "
-            "printed arm of this run's own that bends over its limit still doesn't pass"
+            f"`{self.way.moving}` is {self.pieces} pieces in one file, and `fit-on` slid them as "
+            "one body. Whether that's how it goes on depends on the order its pieces go together "
+            "in, each against what's in place by then, which this run doesn't read. An assembly "
+            "run reads that order where its assembly file names each piece as a part of its own, "
+            "its own file (mqucifer/print-shop#434); one file of several pieces is moved as one "
+            "body there too. A place on a printed arm of this run's own that bends over its "
+            "limit still doesn't pass"
         )
 
     def failing(self, accepted: Sequence[str] = ()) -> list[Place]:

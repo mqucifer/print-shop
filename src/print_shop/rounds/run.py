@@ -4101,8 +4101,9 @@ class Run:
         end_failed = any(one.fails(list(accepted)) for one in ends)
         met = met and not end_failed
         # An assembly run's steps: the order its parts go together in, each step's way on read
-        # against what's in place by then (`steps.py`, mqucifer/print-shop#434). Said at the
-        # stop, a step that doesn't read CLEAR never in it.
+        # against what's in place by then (`steps.py`, mqucifer/print-shop#434). A step that
+        # doesn't go on is never in it, and where no order works the run is sent back, as for
+        # any check that doesn't pass.
         order: assembly_steps.Order | None = None
         if met and given is not None:
             judged = folder / "judged"
@@ -4110,6 +4111,22 @@ class Run:
             (folder / "steps.json").write_text(
                 json.dumps(order.plain(), indent=1), encoding="utf-8"
             )
+            self._stood(
+                judge.Standing(
+                    assembly_steps.CHECK,
+                    given.assembly,
+                    "the order of steps",
+                    order.status == assembly_steps.WORKS,
+                    order.status == assembly_steps.UNSURE,
+                    order.status,
+                    " ".join(assembly_steps.said(order)[:1])[:600],
+                    {"readings": order.readings, "steps": len(order.steps)},
+                ),
+                "done",
+                judged,
+            )
+        steps_failed = order is not None and order.status == assembly_steps.SENT_BACK
+        met = met and not steps_failed
         files = paths.snapshot(self.work)
         diff = self._diff(folder)
         (folder / "diff.patch").write_text(diff, encoding="utf-8")
@@ -4154,7 +4171,11 @@ class Run:
             reply += "\n" + "\n".join(_assembly_said(given, placed_read, others))
             if order is not None:
                 said_steps = [f"{assembly_steps.HEADING}:", *assembly_steps.said(order)]
+                if steps_failed:
+                    said_steps.append(assembly_steps.SENT_BACK_SAID)
                 reply += "\n" + "\n".join(said_steps)
+        if steps_failed:
+            reply = reply.replace(OWN_CHECKS_DIDNT, assembly_steps.DIDNT)
         if only_faults:
             reply = reply.replace(OWN_CHECKS_DIDNT, "and a fault named to fix first still stands.")
         if faults_read:
@@ -4212,6 +4233,21 @@ class Run:
         if end_failed:
             return self._end_sent_back(reply, detail, ends, on_bed)
         return self._next_round(reply, detail)
+
+    def _steps_failing(self) -> list[str]:
+        """The latest `done`'s order of an assembly's steps, where it sent the run back: at the
+        top of an ask's question, so a person sees it (mqucifer/print-shop#434)."""
+        kept = sorted((self.folder / "rounds").glob("*/steps.json"))
+        if not kept:
+            return []
+        try:
+            read = json.loads(kept[-1].read_text(encoding="utf-8"))
+        except ValueError:
+            return []
+        if read.get("status") != assembly_steps.SENT_BACK:
+            return []
+        heading = f"## {assembly_steps.HEADING}: as the last `done` read it, it doesn't pass"
+        return [heading, "", *[str(line) for line in read.get("said") or []], ""]
 
     def _end_accepted(self) -> dict[str, dict[str, Any]]:
         """Each failing pair of files a person accepted at an ask that showed the end checks."""
@@ -5788,6 +5824,7 @@ class Run:
                 "",
             ]
         lines += [draft["question"], ""]
+        lines += self._steps_failing()
         lines += self._eyes_said(draft)
         if about:
             lines += [about, ""]

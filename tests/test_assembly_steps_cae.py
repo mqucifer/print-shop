@@ -20,6 +20,7 @@ import pytest
 from print_shop.bench import host
 from print_shop.rounds import steps
 from print_shop.rounds.box import Box
+from tests.test_cae import cae  # noqa: F401 - the session's planted parts, made once
 
 #: `cae` alone: CI's bench shards have only the first image, and its `cae` job has both.
 pytestmark = pytest.mark.cae
@@ -54,7 +55,7 @@ def verdicts(order: steps.Order) -> list[tuple[list[str], str, list[str], str]]:
     ]
 
 
-def test_lower_plate_upper_reads_clear_at_every_step(planted: Path, tmp_path: Path) -> None:
+def test_lower_plate_upper_goes_on_at_every_step(planted: Path, tmp_path: Path) -> None:
     given = [{"parts": ["lower"]}, {"parts": ["plate"], "way": "-z"}, "upper"]
     assembly = proposed(planted, "post", "in_order.json", given)
     order = steps.find(Box(planted), planted, tmp_path, assembly)
@@ -92,12 +93,18 @@ def test_the_leg_joined_first_reads_blocked_and_lower_plate_upper_is_found(
         (["plate"], "-z", ["lower"], "CLEAR"),
         (["upper"], "-z", ["lower", "plate"], "CLEAR"),
     ]
-    assert order.readings == 4, [(r.parts, r.way, r.onto, r.verdict) for r in order.reads]
-    # The leg moved on as one body, `fit-on --with`, onto the plate in place: refused too, as
-    # its lower piece passes through the plate.
-    assert order.found is not None
-    search = steps.Steps(Box(planted), planted, tmp_path / "again", order.found)
-    again = search.one(("lower", "upper"), frozenset({"plate"}), "-z")
+    # Mended: the plate moved before the leg that blocks it; the leg moved on as one body,
+    # `fit-on --with`, onto the plate, refused too, as its lower piece passes through the plate,
+    # so split where it stands; and its lower piece moved before the plate.
+    assert [(r.parts, r.onto, r.verdict) for r in order.reads] == [
+        (["upper"], ["lower"], "CLEAR"),
+        (["plate"], ["lower", "upper"], "BLOCKED"),
+        (["lower", "upper"], ["plate"], "BLOCKED"),
+        (["lower"], ["plate"], "BLOCKED"),
+        (["plate"], ["lower"], "CLEAR"),
+        (["upper"], ["lower", "plate"], "CLEAR"),
+    ]
+    again = order.reads[2]
     assert "--as lower --with upper --onto post/plate.step" in again.command
     assert again.verdict == "BLOCKED", again.why
     assert again.numbers["moving_with"] == ["upper"] and again.numbers["moving_solids"] == 2
@@ -113,8 +120,39 @@ def test_a_ring_trapped_between_a_spool_s_flanges_has_no_order(
     assert not order.works and not order.spent
     assert order.readings == 2
     said = "\n".join(steps.said(order))
+    assert order.status == steps.SENT_BACK
     assert "DOESN'T PASS: no order works." in said
-    assert "The first step of the proposal that doesn't: `ring`, onto `spool`." in said
+    assert "The first step of the proposal that doesn't go on: `ring`, onto `spool`." in said
     assert "in the way: `spool/spool.step`" in said
-    # The bend at its deepest place is looked for, and said: it never lets the step by.
-    assert order.bent, said
+    # Where it's blocked the arm is looked for and said: nothing bends past a flange.
+    assert order.blocked is not None and order.blocked.bends, said
+    assert not order.blocked.snaps
+    assert "what would have to give way, at `spool/spool.step`" in said
+
+
+def test_a_dovetail_s_latch_reads_blocked_bends_past_and_goes_on_as_a_snap(
+    cae: Any,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    """The planted latch the end checks pass (`test_end_checks_cae.py`): a tab on the tail whose
+    hook passes the socket 0.6 mm deep on the way in, and `bend` reads it OK. As a step it
+    reads BLOCKED, every place bends past, and it goes on."""
+    work = tmp_path / "leg"
+    work.mkdir()
+    for name in ("socket", "tail"):
+        shutil.copy(cae.work / "dovetail" / f"{name}-latch.step", work / f"{name}.step")
+    joint = {"between": ["tail", "socket"], "kind": "dovetail", "slides": "-z"}
+    parts = [{"name": n, "file": f"{n}.step", "layers": "z"} for n in ("socket", "tail")]
+    (work / "leg.json").write_text(json.dumps({"parts": parts, "joints": [joint]}))
+    order = steps.find(Box(work), work, tmp_path / "kept", "leg.json")
+    assert order.works and order.same_as_proposed, steps.said(order)
+    (read,) = order.steps[1].reads
+    assert (read.parts, read.way, read.verdict, read.snaps) == (["tail"], "-z", "BLOCKED", True)
+    assert read.places[0]["depth_mm"] == pytest.approx(0.6, abs=0.005)
+    (bent,) = read.bends
+    assert bent["command"] == (
+        "bend tail.step --arm -2.6,-0.7,9.9,2.6,1.7,30 --root z=30 --push 0.6 --toward +y "
+        "--layers z"
+    )
+    assert bent["verdict"] == "OK"
+    assert "It's a snap" in "\n".join(steps.said(order))

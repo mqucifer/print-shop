@@ -109,6 +109,9 @@ ASSEMBLY: dict[str, Any] = {
             "at": [[20, 10, 5]],
         }
     ],
+    # The order they go together in: a bolt says where it is, not which way its parts meet
+    # (mqucifer/print-shop#434).
+    "steps": ["left", {"parts": ["right"], "way": "-x"}],
 }
 DONE = {"script": "make.py", "part": ["table.json"], "fix_shape": "first", "closing": "Bolted."}
 #: The placed pair touching: what `clearance` gives two blocks face to face.
@@ -118,7 +121,18 @@ INTO = ("INTERFERE", {"pairs": [{"a": "left.step", "b": "right.step", "verdict":
 
 class Box(Answers):
     """`Answers`, keeping where each command ran, and writing `bracket.step` from the script,
-    as a run that made a file would."""
+    as a run that made a file would. A step's `fit-on` reads CLEAR (mqucifer/print-shop#434)."""
+
+    def bench(self, args: list[str], where: Path | None = None, timeout: int | None = None) -> Ran:
+        if "fit-on" not in args:
+            return super().bench(args, where, timeout)
+        self.asked.append(args)
+        here = where or self.work
+        (here / "bench-out").mkdir(exist_ok=True)
+        n = len(self.asked)
+        record = {"verdict": "CLEAR", "why": "clear", "numbers": {"places": []}}
+        (here / "bench-out" / f"{n}.json").write_text(json.dumps(record))
+        return Ran(0, f"verdict: CLEAR\nsaved: bench-out/{n}.txt and .json\n", 0.1)
 
     def python(self, script: str, where: Path | None = None, timeout: int | None = None) -> Ran:
         (where or self.work).joinpath("bracket.step").write_bytes(b"made")
@@ -204,7 +218,7 @@ def test_two_given_blocks_bolted_finish_with_the_assembly_and_the_stop_draws_bot
     assert "aren't run on the given parts: each was read in its own approved run" in reply
     assert not any("thin" in a for a in asked), asked
     # The stop draws the placed whole: both given blocks, placed, each its own colour and hash.
-    (render,) = [a for a in asked if "render" in a]
+    (render,) = [a for a in asked if "final-render" in a]
     assert "table=references/left.step,references/right.step" in render
     assert render[render.index("--placed") + 1] == "table.json"
     looks = [a for a in render if a.startswith("--look=")]

@@ -70,8 +70,10 @@ from print_shop.rounds.needs import Need
 from print_shop.rounds.tools import recorded
 
 WAYS = ("+x", "-x", "+y", "-y", "+z", "-z")
-#: The most `fit-on` readings one `done` reads looking for an order.
+#: The most `fit-on` readings one `done` reads looking for an order: this many, or `PER_PART` a
+#: part, whichever is more. Mending the proposal where it's blocked takes about one a part.
 MOST_READS = 40
+PER_PART = 6
 #: The places of a reading kept and said, deepest first.
 PLACES = 3
 HEADING = "The order to put it together in, each step read against what's in place by `fit-on`"
@@ -81,8 +83,16 @@ MOVING, IN_PLACE = "orange", "grey"
 VIEWS = ("iso",)
 #: How far a step's part moves between readings, in mm: `fit-on`'s own 0.25 reads a whole leg's
 #: way on in more than its 2000 readings. Something thinner than this along the way, passing
-#: something as thin, can be stepped over.
+#: something as thin, can be stepped over. To move to `fit-on`'s own once its readings are cheaper
+#: (mqucifer/print-shop#432).
 STEP = 1.0
+#: What an order comes to: it works; it doesn't, which sends the run back to the model, as every
+#: check that doesn't pass does; or it can't be told, said at the stop.
+WORKS, SENT_BACK, UNSURE = "works", "sent back", "can't tell"
+#: The ledger's `standing` row for it.
+CHECK = "steps"
+#: The round's opening where it's what didn't pass.
+DIDNT = "and the order its parts go together in doesn't pass."
 SIZE = "512"
 
 
@@ -116,10 +126,18 @@ class Read:
     why: str = ""
     places: list[dict[str, Any]] = field(default_factory=list)
     numbers: dict[str, Any] = field(default_factory=dict)
+    #: Where it reads `BLOCKED`: each place's arm and `bend`, as the end checks read them, until
+    #: one doesn't take it; and whether every place's did, a snap, which goes on.
+    bends: list[dict[str, Any]] = field(default_factory=list)
+    snaps: bool = False
 
     @property
     def clear(self) -> bool:
-        return self.verdict == "CLEAR" or (not self.onto and self.verdict == FIRST)
+        """Whether the step goes on: nothing in its way, or a snap, every place it passes an
+        arm that `bend` reads `OK`, as the end checks pass one. Never otherwise."""
+        if not self.onto and self.verdict == FIRST:
+            return True
+        return self.verdict == "CLEAR" or (self.verdict == "BLOCKED" and self.snaps)
 
     def plain(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if k != "numbers"}
@@ -154,9 +172,9 @@ class Order:
     works: bool = False
     #: The proposal's first step that doesn't read `CLEAR`, where one doesn't.
     blocked: Read | None = None
-    #: What's bent at the blocked step's deepest place, as the end checks read it.
-    bent: list[dict[str, Any]] = field(default_factory=list)
     readings: int = 0
+    #: The most readings it could take.
+    most: int = MOST_READS
     #: Every `fit-on` reading the search took, in order.
     reads: list[Read] = field(default_factory=list)
     spent: bool = False
@@ -170,6 +188,21 @@ class Order:
     def same_as_proposed(self) -> bool:
         return self.works and self.blocked is None
 
+    @property
+    def status(self) -> str:
+        """`WORKS`; `SENT_BACK` where the steps can't be read, a step has no way on, or every
+        order has a step that reads `BLOCKED` and doesn't bend past; else `UNSURE`: past the
+        most readings, or the bench had no answer at the step that stops it."""
+        if self.works:
+            return WORKS
+        if self.unread:
+            return SENT_BACK
+        if self.blocked is not None and not self.blocked.command:
+            return SENT_BACK
+        if self.spent or self.blocked is None or self.blocked.verdict != "BLOCKED":
+            return UNSURE
+        return SENT_BACK
+
     def plain(self) -> dict[str, Any]:
         return {
             "assembly": self.assembly,
@@ -177,13 +210,15 @@ class Order:
             "proposed": [{"parts": list(s.parts), "way": s.way} for s in self.proposed],
             "proposed_from": self.proposed_from,
             "steps": [one.plain() for one in self.steps],
+            "status": self.status,
             "blocked": self.blocked.plain() if self.blocked else None,
-            "bent": self.bent,
             "readings": self.readings,
+            "most": self.most,
             "reads": [r.plain() for r in self.reads],
             "spent": self.spent,
             "unread": self.unread,
             "pictures": {str(k): v for k, v in self.pictures.items()},
+            "said": said(self),
         }
 
 
@@ -271,6 +306,9 @@ class Steps:
         #: Each reading by its moving parts and way: the parts in place, and what it read.
         self.read: dict[tuple[tuple[str, ...], str], list[tuple[frozenset[str], Read]]] = {}
         self.readings = 0
+        self.bends = 0
+        #: The most readings: `MOST_READS`, or `PER_PART` a part, whichever is more.
+        self.most = max(MOST_READS, PER_PART * len(found.files))
         self.taken: list[Read] = []
         self.dead: set[tuple[frozenset[str], frozenset[Step]]] = set()
 
@@ -308,14 +346,15 @@ class Steps:
         return shlex.join(words)
 
     def known(self, parts: tuple[str, ...], way: str, in_place: frozenset[str]) -> Read | None:
-        """A reading that answers this one: the same, or `BLOCKED` against fewer of what's in
-        place, or `CLEAR` against more."""
+        """A reading that answers this one: the same; or `BLOCKED` and not bent past, against
+        fewer of what's in place; or clear, or bent past at every place, against more, as what
+        it passes against fewer is some of what it passed then."""
         for onto, one in self.read.get((parts, way), []):
             if onto == in_place:
                 return one
-            if one.verdict == "BLOCKED" and onto <= in_place:
+            if one.verdict == "BLOCKED" and not one.snaps and onto <= in_place:
                 return one
-            if one.verdict == "CLEAR" and in_place <= onto:
+            if one.clear and in_place <= onto:
                 return one
         return None
 
@@ -334,15 +373,15 @@ class Steps:
                 onto,
                 verdict="",
                 why=(
-                    f"{named}'s way on isn't given: no dovetail joins it to a part in place, and "
-                    f"the assembly's `steps` gives it no `way`. Give it as `{example}`, the way it "
+                    f"no way on for `{named}`: no dovetail joins it to a part in place, and the "
+                    f"assembly's `steps` gives it no `way`. Give it as `{example}`, the way it "
                     "moves going on"
                 ),
             )
         known = self.known(parts, way, in_place)
         if known is not None:
             return known
-        if self.readings >= MOST_READS:
+        if self.readings >= self.most:
             raise Spent
         self.readings += 1
         command = self.command(parts, onto, way)
@@ -368,14 +407,87 @@ class Steps:
             [_place(p) for p in (numbers.get("places") or [])[:PLACES]],
             numbers,
         )
+        if found.verdict == "BLOCKED":
+            found.bends, found.snaps = self.bent(found)
         self.read.setdefault((parts, way), []).append((in_place, found))
         self.taken.append(found)
         return found
 
+    def bent(self, read: Read) -> tuple[list[dict[str, Any]], bool]:
+        """Each place a step reads `BLOCKED` at, deepest first, as the end checks read a place:
+        the arm `bench/arm.py` finds there, on the file in the way and then on the part that
+        moves, and `bend` on the first found. A place goes where `bend` reads it `OK`; a place
+        where the parts overlap as they sit, where no arm is found, or `bend` reads anything
+        else, stops it, and the rest aren't read. Every place going is a snap: the step goes on.
+        A sub-assembly's own arms aren't looked for, as which of its parts is at a place isn't
+        said."""
+        places = list(read.numbers.get("places") or [])
+        if not places:
+            return [], False
+        if len(places) > end_checks.MOST:
+            many = f"it passes {len(places)} places, past the {end_checks.MOST} bent"
+            return [{"why": many}], False
+        out: list[dict[str, Any]] = []
+        for place in places:
+            one = self.place_bent(read, place)
+            out.append(one)
+            if one.get("verdict") != "OK":
+                return out, False
+        return out, True
+
+    def place_bent(self, read: Read, place: dict[str, Any]) -> dict[str, Any]:
+        where = _place_said(place)
+        if place.get("seated"):
+            return {"place": where, "why": "the parts overlap where they sit, which no bend clears"}
+        across = end_checks._axis(place.get("across"))
+        if not across:
+            return {"place": where, "why": "its depth isn't across x, y or z"}
+        placed = read.numbers.get("placed") or {}
+        sides = [(str(place.get("file")), str(place.get("read_as") or place.get("file")), False)]
+        if len(read.parts) == 1:
+            moving = str(read.numbers.get("moving") or "")
+            sides.append((self.shape.files[read.parts[0]], moving, True))
+        no_arm: list[str] = []
+        for file, copy, moves in sides:
+            corners = [list(map(float, place["box"][0])), list(map(float, place["box"][1]))]
+            if moves:
+                # The place is where the part was `out_mm` out: in its own file it's back along
+                # its way out by that much.
+                out = opposite(read.way)
+                back = (1 if out[0] == "+" else -1) * float(place.get("out_mm") or 0)
+                for corner in corners:
+                    corner["xyz".index(out[1])] -= back
+            turned = across
+            if copy in placed:
+                corners, turned = end_checks.own_frame(corners, across, placed[copy])
+            if not turned:
+                no_arm.append(f"on `{file}`: its push isn't along an axis of the file as built")
+                continue
+            arm = end_checks._find_arm(self.box, file, corners, turned, self.where)
+            if not arm.get("found"):
+                no_arm.append(f"on `{file}`: {arm.get('why') or 'no arm was found'}")
+                continue
+            part = next((p for p, f in self.shape.files.items() if f == file), "")
+            layers = self.shape.layers.get(part, "z")
+            command = end_checks.bend_command(file, arm, float(place["depth_mm"]), layers)
+            self.bends += 1
+            reading = end_checks._read(
+                self.box, f"step-bend-{self.bends}", command, ["OK"], self.where, self.kept
+            )
+            record = reading.record or {}
+            return {
+                "place": where,
+                "file": file,
+                "command": command,
+                "verdict": reading.verdict,
+                "why": str(record.get("why") or reading.why)[: end_checks.WHY_CHARS],
+            }
+        return {"place": where, "why": "no arm that could give way was found: " + "; ".join(no_arm)}
+
     def step(self, step: Step, in_place: frozenset[str]) -> list[Read]:
         """A step's readings: a sub-assembly's own parts going together, each onto those before
-        it, then the whole onto what's in place. It's taken where every one reads clear; the
-        readings stop at the first that doesn't."""
+        it, then the whole onto what's in place. It's taken where every one goes; the readings
+        stop at the first that doesn't."""
         reads: list[Read] = []
         for k in range(1, len(step.parts)):
             one = self.one((step.parts[k],), frozenset(step.parts[:k]), step.way)
@@ -387,12 +499,57 @@ class Steps:
 
     # The search
 
-    def order(
-        self, in_place: frozenset[str], units: tuple[Step, ...]
-    ) -> list[tuple[Step, frozenset[str], list[Read]]] | None:
-        """The nearest order of `units` that reads clear at every step, or None: each unit in
-        turn goes on next, as it is, or a sub-assembly split into its parts where it stands, so
-        the proposal's order is kept as long as anything keeps it."""
+    def blockers(self, read: Read) -> set[str]:
+        """The parts in place a reading names at a place it's blocked at."""
+        found: set[str] = set()
+        for place in read.numbers.get("places") or []:
+            named = str(place.get("read_as") or place.get("file") or "")
+            if " as " in named:
+                found.add(named.rsplit(" as ", 1)[1])
+                continue
+            found |= {p for p in read.onto if self.shape.files.get(p) == named}
+        return found
+
+    def mended(self, units: tuple[Step, ...]) -> Walked | None:
+        """The proposal, mended where it's blocked, before anything wider is tried: a
+        sub-assembly whose step doesn't go is split into its parts where it stands, and a part
+        blocked by parts already in place is moved to go before the first of them. Each order is
+        walked from the start, reading again only what's new. None where a step has no way on,
+        nothing it names is in place, or an order comes round again."""
+        order = list(units)
+        seen: set[tuple[Step, ...]] = set()
+        while tuple(order) not in seen:
+            seen.add(tuple(order))
+            walked: Walked = []
+            in_place: frozenset[str] = frozenset()
+            stuck: tuple[int, Read] | None = None
+            for k, unit in enumerate(order):
+                reads = self.step(unit, in_place)
+                bad = next((r for r in reads if not r.clear), None)
+                if bad is not None:
+                    stuck = (k, bad)
+                    break
+                walked.append((unit, in_place, reads))
+                in_place = in_place | set(unit.parts)
+            if stuck is None:
+                return walked
+            k, bad = stuck
+            unit = order[k]
+            if not bad.command:
+                return None
+            if len(unit.parts) > 1:
+                order[k : k + 1] = [Step((part,), unit.way) for part in unit.parts]
+                continue
+            before = [i for i, one in enumerate(order[:k]) if set(one.parts) & self.blockers(bad)]
+            if not before:
+                return None
+            order.insert(before[0], order.pop(k))
+        return None
+
+    def order(self, in_place: frozenset[str], units: tuple[Step, ...]) -> Walked | None:
+        """The nearest order of `units` that goes at every step, or None, every order tried:
+        each unit in turn goes on next, as it is, or a sub-assembly split into its parts where
+        it stands, so the proposal's order is kept as long as anything keeps it."""
         if not units:
             return []
         key = (in_place, frozenset(units))
@@ -413,7 +570,7 @@ class Steps:
         return None
 
     def proposal_blocked(self, proposed: list[Step]) -> Read | None:
-        """The proposal's first step that doesn't read clear, read as the search read it."""
+        """The proposal's first step that doesn't go, read as the search read it."""
         in_place: frozenset[str] = frozenset()
         for step in proposed:
             reads = self.step(step, in_place)
@@ -424,8 +581,12 @@ class Steps:
         return None
 
 
+#: An order as walked: each step, what was in place, and its readings.
+Walked = list[tuple[Step, frozenset[str], list[Read]]]
+
+
 class Spent(RuntimeError):
-    """More readings than `MOST_READS`."""
+    """More readings than the most."""
 
 
 def _place(place: dict[str, Any]) -> dict[str, Any]:
@@ -435,7 +596,7 @@ def _place(place: dict[str, Any]) -> dict[str, Any]:
 
 def find(box: Box, where: Path, kept: Path, assembly: str) -> Order:
     """The order the assembly's parts go together in, read in `where`, every reading kept under
-    `kept`."""
+    `kept`: the proposal; else the proposal mended where it's blocked; else every order."""
     order = Order(assembly)
     try:
         found = shape(where, assembly)
@@ -445,16 +606,17 @@ def find(box: Box, where: Path, kept: Path, assembly: str) -> Order:
     order.found = found
     order.proposed, order.proposed_from = found.proposed, found.proposed_from
     steps = Steps(box, where, kept, found)
+    order.most = steps.most
+    done: Walked | None = None
     try:
-        done = steps.order(frozenset(), tuple(found.proposed))
         order.blocked = steps.proposal_blocked(found.proposed)
+        no_way = order.blocked is not None and not order.blocked.command
+        if not no_way:
+            done = steps.mended(tuple(found.proposed))
+            if done is None:
+                done = steps.order(frozenset(), tuple(found.proposed))
     except Spent:
-        done = None
         order.spent = True
-        try:
-            order.blocked = steps.proposal_blocked(found.proposed)
-        except Spent:
-            order.blocked = None
     order.readings, order.reads = steps.readings, steps.taken
     if done is not None:
         order.works = True
@@ -462,61 +624,7 @@ def find(box: Box, where: Path, kept: Path, assembly: str) -> Order:
             Done(n, step, sorted(onto, key=list(found.files).index), reads)
             for n, (step, onto, reads) in enumerate(done, 1)
         ]
-    if not order.works and order.blocked is not None and order.blocked.verdict == "BLOCKED":
-        order.bent = bent(box, where, kept, found, order.blocked)
     return order
-
-
-def bent(box: Box, where: Path, kept: Path, found: Shape, read: Read) -> list[dict[str, Any]]:
-    """At a blocked step's deepest place, the arm `bench/arm.py` finds there on each part's
-    file of the two, bent by `bend` as the end checks read one: what would have to give way. It
-    says; it never lets the step by."""
-    if not read.places:
-        return []
-    place = read.places[0]
-    if place.get("seated"):
-        return [{"why": "the parts overlap where they sit, which no bend clears"}]
-    across = end_checks._axis(place.get("across"))
-    placed = read.numbers.get("placed") or {}
-    moving_name = str(read.numbers.get("moving") or "")
-    sides = [(str(place.get("file")), str(place.get("read_as") or place.get("file")), False)]
-    if len(read.parts) == 1:
-        sides.append((found.files[read.parts[0]], moving_name, True))
-    out: list[dict[str, Any]] = []
-    for k, (file, copy, moves) in enumerate(sides):
-        corners = [list(map(float, place["box"][0])), list(map(float, place["box"][1]))]
-        if moves:
-            axis = "xyz".index(read.way[1])
-            back = (1 if opposite(read.way)[0] == "+" else -1) * float(place.get("out_mm") or 0)
-            for corner in corners:
-                corner[axis] -= back
-        if not across:
-            out.append({"file": file, "why": "its depth isn't across x, y or z"})
-            continue
-        turned_across = across
-        if copy in placed:
-            corners, turned_across = end_checks.own_frame(corners, across, placed[copy])
-        if not turned_across:
-            out.append({"file": file, "why": "its push isn't along an axis of the file as built"})
-            continue
-        arm = end_checks._find_arm(box, file, corners, turned_across, where)
-        if not arm.get("found"):
-            out.append({"file": file, "why": str(arm.get("why") or "no arm was found")})
-            continue
-        part = next((p for p, f in found.files.items() if f == file), "")
-        layers = found.layers.get(part, "z")
-        command = end_checks.bend_command(file, arm, float(place["depth_mm"]), layers)
-        reading = end_checks._read(box, f"step-bend-{k}", command, ["OK"], where, kept)
-        record = reading.record or {}
-        out.append(
-            {
-                "file": file,
-                "command": command,
-                "verdict": reading.verdict,
-                "why": str(record.get("why") or reading.why)[: end_checks.WHY_CHARS],
-            }
-        )
-    return out
 
 
 # What's said
@@ -552,8 +660,20 @@ def _read_said(read: Read) -> str:
     if read.verdict == FIRST:
         return "nothing is in place yet, so nothing is in its way"
     if not read.command:
-        return read.why
-    return f"`{read.command}` reads {read.verdict or 'no verdict'}: {read.why}"
+        return f"can't tell: {read.why}"
+    said = f"`{read.command}` reads {read.verdict or 'no verdict'}: {read.why}"
+    if read.snaps:
+        said += (
+            ". It's a snap: at every place it passes, an arm gives way and `bend` reads it OK, as "
+            "the end checks pass one"
+        )
+    return said
+
+
+def _bend_said(one: dict[str, Any]) -> str:
+    if one.get("command"):
+        return f"at {one.get('place')}: `{one['command']}` reads {one['verdict']}: {one['why']}"
+    return f"at {one.get('place') or 'it'}: {one['why']}"
 
 
 def _place_said(place: dict[str, Any]) -> str:
@@ -598,47 +718,50 @@ def step_lines(order: Order) -> list[str]:
 
 
 def said(order: Order) -> list[str]:
-    """The order, or why there's none, as `done`'s reply and the stop say it."""
+    """The order, or why there's none, as `done`'s reply, a send-back and the stop say it."""
     if order.unread:
-        return [f"- can't tell: the order wasn't read. {order.unread}."]
+        return [
+            f"- DOESN'T PASS: the assembly's `steps` can't be read, so no order was. "
+            f"{order.unread}."
+        ]
     lines: list[str] = []
     if order.works:
         if order.same_as_proposed:
             lines.append(
-                f"The steps, from {order.proposed_from}, read CLEAR at every step against what's "
-                f"in place, in {order.readings} `fit-on` reading(s):"
+                f"The steps, from {order.proposed_from}, each go on against what's in place, in "
+                f"{order.readings} `fit-on` reading(s):"
             )
         else:
             lines.append(
-                f"The steps from {order.proposed_from} don't all read CLEAR, so they were put in "
-                f"another order, or a sub-assembly split into its parts: this one reads CLEAR at "
-                f"every step, in {order.readings} `fit-on` reading(s)."
+                f"The steps from {order.proposed_from} don't all go on, so they were put in "
+                "another order, or a sub-assembly split into its parts: in this one every step "
+                f"goes on, in {order.readings} `fit-on` reading(s)."
             )
             lines += _blocked_lines(order)
             lines.append("The order that works:")
         return lines + step_lines(order)
-    lines.append(
-        "DOESN'T PASS: no order works. Every order of the steps, and each sub-assembly split into "
-        f"its parts, was tried, in {order.readings} `fit-on` reading(s), and in each a step "
-        "doesn't read CLEAR. A step that doesn't read CLEAR is never taken."
-        if not order.spent
-        else f"can't tell: no order was found in {MOST_READS} `fit-on` readings, the most one "
-        "`done` reads, and a step that doesn't read CLEAR is never taken."
-    )
-    lines += _blocked_lines(order)
-    for one in order.bent:
-        if one.get("command"):
-            lines.append(
-                f"   - what would have to give way on `{one['file']}`: `{one['command']}` reads "
-                f"{one['verdict']}: {one['why']}. It's said, and the step still isn't taken."
-            )
-        else:
-            lines.append(
-                "   - no arm that could give way was read"
-                + (f" on `{one['file']}`" if one.get("file") else "")
-                + f": {one['why']}."
-            )
-    return lines
+    blocked = order.blocked
+    if blocked is not None and not blocked.command:
+        lines.append(
+            f"- DOESN'T PASS: can't tell the order, as a step has no way on. {blocked.why}."
+        )
+        return lines
+    if order.spent:
+        lines.append(
+            f"- can't tell: no order was found in {order.most} `fit-on` readings, the most this "
+            f"`done` reads for {len(order.found.files) if order.found else 0} parts. A step that "
+            "doesn't go on is never taken."
+        )
+    elif order.status == UNSURE:
+        lines.append("- can't tell: the bench had no answer at the step that stops the order.")
+    else:
+        lines.append(
+            "- DOESN'T PASS: no order works. The proposal, mended where it's blocked, and then "
+            f"every order of its steps, each sub-assembly split too, was tried, in "
+            f"{order.readings} `fit-on` reading(s), and in each a step reads BLOCKED and doesn't "
+            "bend past. A step like that is never taken."
+        )
+    return lines + _blocked_lines(order)
 
 
 def _blocked_lines(order: Order) -> list[str]:
@@ -647,12 +770,22 @@ def _blocked_lines(order: Order) -> list[str]:
         return []
     onto = f", onto {_named(read.onto)}" if read.onto else ""
     lines = [
-        f"- The first step of the proposal that doesn't: {_named(read.parts)}{onto}. "
+        f"- The first step of the proposal that doesn't go on: {_named(read.parts)}{onto}. "
         f"{_read_said(read)}."
     ]
     for place in read.places:
         lines.append(f"   - in the way: {_place_said(place)}")
+    for one in read.bends:
+        lines.append(f"   - what would have to give way, {_bend_said(one)}.")
     return lines
+
+
+SENT_BACK_SAID = (
+    "The order isn't one a person can build, so the round isn't met. Change the assembly file's "
+    "`steps`, each a part or a sub-assembly put together first, with the `way` it moves going on, "
+    "or the placement, and send `done` again. If the given parts can't go together in any order, "
+    "that's a person's to know: `ask`, and the question shows this reading at its top."
+)
 
 
 def at_stop(order: Order) -> list[str]:
@@ -662,9 +795,10 @@ def at_stop(order: Order) -> list[str]:
         "",
         "Each step is one part, or a sub-assembly put together first, moving along its way on "
         "into place. Its way on is read by `fit-on` against only the parts in place by then, "
-        "from where it's clear of them all to where it sits. A step that doesn't read CLEAR is "
-        "never taken. The steps and every reading are kept in `steps.json`, beside the assembly "
-        "file.",
+        "from where it's clear of them all to where it sits. A step goes on where it reads "
+        "CLEAR, or where it reads BLOCKED and at every place it passes an arm gives way that "
+        "`bend` reads OK, a snap, as the end checks pass one; never otherwise. The steps and "
+        "every reading are kept in `steps.json`, beside the assembly file.",
         "",
         *said(order),
     ]
