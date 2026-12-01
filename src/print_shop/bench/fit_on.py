@@ -28,6 +28,11 @@ overlap the booleans didn't find, at every step, and rays `FINE` apart over each
 depth again, from the outline of the rays that pass through both parts. A depth past `DEPTH`
 apart, a place the rays don't find, or an overlap only the rays find is `DISAGREE`.
 
+**A file as printed so far** (mqucifer/print-shop#424). `--printed-to FILE=Z` reads a file of
+`--onto` cut at height Z along its own z, what's above taken off: a stained-glass frame at its
+pause, where a pane is dropped in before the lip over it is printed. The finished frame traps the
+pane, so it always reads `BLOCKED` against it.
+
 **What it can't read:** friction, how hard the part has to be pushed, whether what's in the way
 can bend at all (that's `bend`), a way on that isn't one straight line, and anything thinner
 along the way than a step that passes something as thin.
@@ -274,6 +279,27 @@ def _box(shape: Any) -> tuple[np.ndarray, np.ndarray]:
     return np.array([box.XMin, box.YMin, box.ZMin]), np.array([box.XMax, box.YMax, box.ZMax])
 
 
+def printed_to(Part: Any, FreeCAD: Any, shape: Any, name: str, height: float) -> Any:  # noqa: N803
+    """A file as it's printed up to `height` along its own z, what's above taken off: a frame at
+    its pause, before the lip over its pockets is printed (mqucifer/print-shop#424)."""
+    box = shape.BoundBox
+    if height <= box.ZMin:
+        raise NoAnswer(
+            f"--printed-to {name}={height:g} is at or under its underside, z={box.ZMin:g}: none "
+            "of it is printed there"
+        )
+    if height >= box.ZMax:
+        return shape
+    pad = 1.0
+    below = Part.makeBox(
+        box.XLength + 2 * pad,
+        box.YLength + 2 * pad,
+        height - box.ZMin + pad,
+        FreeCAD.Vector(box.XMin - pad, box.YMin - pad, box.ZMin - pad),
+    )
+    return shape.common(below)
+
+
 class Way:
     """The moving part, what it goes onto, and its way on."""
 
@@ -303,8 +329,19 @@ class Way:
             others = [o for o in self.placed.get(args.moving, []) if o.part != moving.part]
             self.placed[args.moving] = [moving, *others]
 
+        #: Each file read as printed up to a height in its own frame (mqucifer/print-shop#424).
+        self.printed_to = dict(getattr(args, "printed_to", None) or [])
+        for name in self.printed_to:
+            if name not in args.onto or name == args.moving:
+                raise NoAnswer(
+                    f"--printed-to names {name}, which isn't a file the part goes onto: name one "
+                    "of --onto"
+                )
+
         def read(name: str, one: Any) -> Any:
             shape = Part.read(name)
+            if name in self.printed_to:
+                shape = printed_to(Part, FreeCAD, shape, name, self.printed_to[name])
             if one is not None:
                 shape = shape.copy()
                 shape.transformShape(placed_module.freecad_matrix(FreeCAD, one))
@@ -639,6 +676,12 @@ def _say(
         "dropped": rays.dropped,
         "strays": strays,
     }
+    report.numbers["printed_to"] = way.printed_to
+    for name, height in way.printed_to.items():
+        report.line(
+            f"--printed-to: {name} as it's printed up to z={height:g} in its own frame, what's "
+            "above taken off"
+        )
     read = (
         f"from {outs[0]:g} mm out along {args.along} to where it sits, read every {args.step:g} mm"
     )

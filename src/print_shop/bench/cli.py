@@ -191,6 +191,18 @@ def _from(text: str) -> float | str:
         raise argparse.ArgumentTypeError("a distance in mm, or `clear`") from None
 
 
+def _printed_to(text: str) -> tuple[str, float]:
+    """`frame.step=3.4`: a file, and the height it's printed up to in its own frame."""
+    name, sep, value = text.rpartition("=")
+    try:
+        height = float(value)
+    except ValueError:
+        height = math.nan
+    if not sep or not name or not math.isfinite(height):
+        raise argparse.ArgumentTypeError("FILE=Z: a file of --onto, and a height in mm")
+    return name, height
+
+
 def _plane(text: str) -> tuple[str, float]:
     """`z=3.75`: the axis a plane is square to, and where along it."""
     axis, sep, value = text.partition("=")
@@ -698,6 +710,17 @@ def parser() -> Parser:
         default=0.25,
         help="how far it moves between readings, in mm (0.25 unless given): something thinner "
         "than this along the way, passing something as thin, can be stepped over",
+    )
+    fit.add_argument(
+        "--printed-to",
+        dest="printed_to",
+        action="append",
+        default=[],
+        type=_printed_to,
+        metavar="FILE=Z",
+        help="a file of --onto as it's printed up to height Z in its own frame, what's above "
+        "taken off: a stained-glass frame at its pause, where a pane is dropped in before its "
+        "lip is printed over it. Give it once for each such file",
     )
     bend = sub.add_parser(
         "bend",

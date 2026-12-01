@@ -176,6 +176,7 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "onto",
         "placed",
         "places",
+        "printed_to",
         "rays",
         "readings",
         "step_mm",
@@ -1033,6 +1034,8 @@ SHAPES: dict[str, dict[str, Any]] = {
                 }
             )
         ),
+        # Each file read as printed up to a height, by its name (mqucifer/print-shop#424).
+        "printed_to": Keyed(NUMBER),
         "readings": NUMBER,
         "step_mm": NUMBER,
         "steps": Rows(

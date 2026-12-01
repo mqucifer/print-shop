@@ -4080,7 +4080,9 @@ class Run:
         ends_unread: list[str] = []
         accepted = self._end_accepted()
         if met:
-            ends, ends_unread = self._end_checks(part, folder / "judged", folder / "end", on_bed)
+            ends, ends_unread = self._end_checks(
+                part, folder / "judged", folder / "end", on_bed, glass, panes_read
+            )
             for one in end_checks.standing(ends, list(accepted)):
                 self._stood(one, "done", folder / "judged")
             if ends or ends_unread:
@@ -4200,12 +4202,19 @@ class Run:
         return {str(one["key"]): one for one in self.state.end_accepted}
 
     def _end_checks(
-        self, part: list[str], where: Path, kept: Path, on_bed: dict[str, str] | None = None
+        self,
+        part: list[str],
+        where: Path,
+        kept: Path,
+        on_bed: dict[str, str] | None = None,
+        glass: list[glass_checks.Glass] | None = None,
+        panes_read: list[judge.Standing] | None = None,
     ) -> tuple[list[end_checks.Checked], list[str]]:
         """Each held part's way on and what bends on the way, read on the files in `where`, and
         each held part whose way on couldn't be read (`end_checks.py`,
         mqucifer/print-shop#150). The holds are the run's own (`holds.py`), and a run from
-        before the request's form carries on as it began."""
+        before the request's form carries on as it began. A stained-glass pane's way in is read
+        at the pause, by the run's own `pause` in `panes_read` (mqucifer/print-shop#424)."""
         if self.toolset.legacy:
             return [], []
         held = self._holds()
@@ -4219,7 +4228,16 @@ class Run:
         ]
         present = [p.as_posix() for p in paths.walk_plain(where)]
         found, unread = end_checks.ways(held, self._needs_now(), rows, present, part)
-        return end_checks.read(self.box, found, on_bed or {}, where, kept), unread
+        if glass is None:
+            glass = glass_checks.load(self.state.glass)
+        # The cut is from the harness's own `pause` at `glass`'s figures, never a need's at
+        # figures of its own: where `done`'s readings have none for a frame, it's read here.
+        own, to_read = end_checks.own_pauses(found, glass, panes_read or [])
+        if to_read:
+            only = (glass_checks.INSERT,)
+            own += glass_checks.check(self.box, to_read, where, kept / "pause", only=only)
+        found, paused = end_checks.at_pause(found, glass, own)
+        return end_checks.read(self.box, found, on_bed or {}, where, kept), unread + paused
 
     def _end_sent_back(
         self,

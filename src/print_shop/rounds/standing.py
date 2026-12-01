@@ -719,14 +719,17 @@ def check(
     kept: Path,
     ran: list[tuple[Need, Reading]] | None = None,
     lips: dict[str, Any] | None = None,
+    only: tuple[str, ...] = (),
 ) -> list[judge.Standing]:
     """`light`, `capture` and `pause` on each frame and its panes, each in a fresh container, or as
     a settled need already read it (`ran`); `capture` at the person's lip rule for that frame
-    where the run has one (`lips`, `rule_for`)."""
+    where the run has one (`lips`, `rule_for`). With `only`, those checks alone."""
     found = []
     for one in glass:
         rule = rule_for(lips, one.frame)
         for name, command in one.commands(rule).items():
+            if only and name not in only:
+                continue
             mine = _as_a_need(name, one, ran or [], rule)
             if mine is not None:
                 need, reading = mine
