@@ -186,6 +186,60 @@ def test_a_host_that_ended_a_wait_isnt_waited_for_again_until_it_takes_a_job(
     assert time.monotonic() - began >= BOUND
 
 
+def test_each_waiting_read_keeps_its_own_bound_and_its_own_line(tmp_path: Path) -> None:
+    """c2 comes to spark 1 s after c1, both refused: c1 ending at its bound doesn't end c2,
+    which waits its own whole bound, says its own line, and ends having waited; while both
+    wait, each is named, and once c1 ends only c2 is (mqucifer/print-shop#431's review)."""
+    found, _, said = _pool(tmp_path, 15.0)
+    ended: dict[str, tuple[float, str]] = {}
+    lines: list[list[str]] = []
+
+    def wait(group: str) -> None:
+        began = time.monotonic()
+        try:
+            with _take(found, group=group):
+                pass
+        except NoRoomInTime as exc:
+            ended[group] = (time.monotonic() - began, str(exc))
+
+    first = threading.Thread(target=wait, args=("c1",))
+    first.start()
+    time.sleep(1.0)
+    second = threading.Thread(target=wait, args=("c2",))
+    second.start()
+    _later(0.5, lambda: lines.append(found.waiting()))
+    first.join()
+    time.sleep(0.3)
+    lines.append(found.waiting())
+    second.join()
+    assert ended["c1"][0] >= BOUND and ended["c2"][0] >= BOUND, ended
+    assert "it waited 0 min for room on spark" in ended["c2"][1]
+    assert [w.split(" waits")[0] for w in _waits(said)] == ["c1's `load standing`",
+                                                           "c2's `load standing`"]
+    assert [w.split(" waits")[0] for w in lines[0]] == ["c1's `load standing`",
+                                                       "c2's `load standing`"]
+    assert [w.split(" waits")[0] for w in lines[1]] == ["c2's `load standing`"]
+    assert found.waiting() == []
+
+
+def test_a_read_with_no_stated_memory_that_only_a_remote_holds_waits_bounded_too(
+    tmp_path: Path,
+) -> None:
+    """Not only a read projected past its own memory: a candidate whose largest case here's
+    budget can't hold may go only to spark, and used to wait for ever where spark's MemFree
+    held none. It's said and bounded the same way."""
+    root = tmp_path / "spark"
+    there = _remote(root)
+    _meminfo(root, 15.0)
+    found = Pool(Slots(Budget(4 * 1024, 4)), [there], here_runner=_never, room_wait=BOUND)
+    said: list[str] = []
+    found.on_said = lambda line: said.append(line) if line else None
+    with pytest.raises(NoRoomInTime, match=r"spark needs MemFree 16\.0 GiB, has 15\.0"), \
+            found.take(6 * 1024, 2, kind="load standing", group="c1", group_mb=6 * 1024):
+        pass
+    assert len(_waits(said)) == 1
+
+
 def test_a_memfree_that_rises_in_time_lets_it_run_there(tmp_path: Path) -> None:
     found, root, said = _pool(tmp_path, 15.0, bound=30.0)
     _later(0.6, lambda: _meminfo(root, 20.0))
