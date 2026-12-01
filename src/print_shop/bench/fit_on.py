@@ -50,11 +50,13 @@ along the way than a step that passes something as thin.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from . import pace, progress
 from . import placed as placed_module
 from .cae import freecad
 from .placed import say_placed
@@ -95,10 +97,23 @@ FAR = 100
 
 
 def hull(points: np.ndarray) -> np.ndarray:
-    """The convex outline of points in a plane, anticlockwise (Andrew's monotone chain)."""
+    """The convex outline of points in a plane, anticlockwise: by Qhull, or where the points
+    are too few or in a line for it, Andrew's monotone chain."""
     unique = np.unique(np.round(points, 9), axis=0)
     if len(unique) < 3:
         return unique
+    try:
+        from scipy.spatial import ConvexHull, QhullError
+    except ImportError:  # the first image's tests, with no scipy
+        return _chain(unique)
+    try:
+        return np.asarray(unique[ConvexHull(unique).vertices])
+    except QhullError:
+        return _chain(unique)
+
+
+def _chain(unique: np.ndarray) -> np.ndarray:
+    """Andrew's monotone chain over points with no two alike."""
     order = unique[np.lexsort((unique[:, 1], unique[:, 0]))]
 
     def half(run: np.ndarray) -> list[np.ndarray]:
@@ -226,6 +241,14 @@ def spans(cells: np.ndarray, depths: np.ndarray, count: int) -> tuple[np.ndarray
         return np.full((count, 1), np.nan), np.full((count, 1), np.nan), 0
     order = np.lexsort((depths, cells))
     cells, depths = cells[order], depths[order]
+    # A ray through an edge or a corner two or more triangles share crosses each at one place:
+    # one crossing, said once. Two along a ray's top and bottom diagonals were in at 0, out at 0,
+    # in at 10 and out at 10, and lost the inside between.
+    alike = np.zeros(len(cells), dtype=bool)
+    alike[1:] = (cells[1:] == cells[:-1]) & (
+        np.abs(depths[1:] - depths[:-1]) <= 1e-9 + 1e-12 * np.abs(depths[1:])
+    )
+    cells, depths = cells[~alike], depths[~alike]
     each = np.bincount(cells, minlength=count)
     rank = np.arange(len(cells)) - (np.cumsum(each) - each)[cells]
     most = max(1, int(each.max()) // 2)
@@ -308,6 +331,23 @@ def far_step(start: float, step: float, near: list[tuple[float, float]], most: i
     `step`s, enough to keep to about `most` readings there."""
     far = max(0.0, start - sum(hi - lo for lo, hi in near))
     return max(1, math.ceil(far / max(1, most) / step - 1e-9)) * step
+
+
+def readings_for(
+    start: float, step: float, near: list[tuple[float, float]]
+) -> tuple[list[float], float] | None:
+    """Where `--step` isn't given, the readings and the far step, never more than `READINGS`
+    readings: the far ones further apart till they're kept to it. None where the near ones,
+    the start and where it sits are over it alone."""
+    fine = fine_readings(start, step, near)
+    if fine > READINGS:
+        return None
+    far = far_step(start, step, near, min(FAR, READINGS - fine))
+    outs = planned(start, step, near, far)
+    while len(outs) > READINGS and far < start:
+        far += step
+        outs = planned(start, step, near, far)
+    return (outs, far) if len(outs) <= READINGS else None
 
 
 def fine_readings(start: float, step: float, near: list[tuple[float, float]]) -> int:
@@ -613,15 +653,14 @@ class Way:
             return
         self.near = self.in_the_way(start)
         fine = fine_readings(start, self.step, self.near)
-        if fine > READINGS:
-            said = _stretches(self.near)
+        plan = readings_for(start, self.step, self.near)
+        if plan is None:
             raise NoAnswer(
-                f"--from {start:g}: something of what it goes onto can meet it from {said} mm "
-                f"out, {fine} readings in steps of {self.step:g}, over {READINGS}: give a larger "
-                "--step"
+                f"--from {start:g}: something of what it goes onto can meet it from "
+                f"{_stretches(self.near)} mm out, {fine} readings in steps of {self.step:g}, "
+                f"and the start and where it sits, over {READINGS}: give a larger --step"
             )
-        self.far = far_step(start, self.step, self.near, min(FAR, READINGS - fine))
-        self.offsets = planned(start, self.step, self.near, self.far)
+        self.offsets, self.far = plan
 
     def meshes(self) -> tuple[tuple[np.ndarray, np.ndarray], list[tuple[np.ndarray, np.ndarray]]]:
         """The moving part's mesh and each other's, made once for both their uses."""
@@ -693,6 +732,52 @@ class Way:
         return found
 
 
+def _read(way: Way, report: Report) -> list[dict[str, Any]]:
+    """Every piece at every reading, in the readings' order. They're read in an order spread
+    through them, so the time each takes so far is like the rest's, and a way whose readings
+    project past the host's limit takes up the longer one offered and states its own, as
+    `clearance` does (`pace`, mqucifer/print-shop#430); past any limit it stops itself, saying
+    how far it got."""
+    paced = pace.Pace.from_env()
+    under = paced.limit
+    count = len(way.offsets)
+    found: dict[int, list[dict[str, Any]]] = {}
+    spent = 0.0
+    said = f"fit-on: reading {count} steps"
+    with progress.step(said):
+        last = time.monotonic()
+        for done, j in enumerate(pace.spread(count), 1):
+            clock = time.monotonic()
+            found[j] = way.pieces(way.offsets[j])
+            spent += time.monotonic() - clock
+            what = paced.after(progress.since(), done, spent, count - done)
+            if what == "stop":
+                assert paced.limit is not None
+                raise NoAnswer(
+                    f"it stopped itself before its {paced.limit:.0f} s limit, having read {done} "
+                    f"of its {count} readings, {spent / done:.3g} s each: give a larger --step"
+                )
+            if what is not None or time.monotonic() - last > progress.EVERY:
+                limit = f", under a limit of {paced.limit:.0f} s" if paced.took else ""
+                progress.again(f"{said}: {done} read{limit}")
+                last = time.monotonic()
+    if paced.took is not None:
+        projected, after = paced.took
+        report.numbers["limit"] = {
+            "limit_s": under,
+            "offered_s": paced.offer,
+            "stated_s": paced.limit,
+            "projected_s": round(projected, 1),
+            "taken_after": after,
+        }
+        report.line(
+            f"limit: {under:.0f} s, and its {count} readings projected {projected:.0f} s after "
+            f"{after} of them, so it took up the longer limit offered, {paced.offer:.0f} s, and "
+            f"stated {paced.limit:.0f} s of it, {pace.ROOM:g} times the projection at most"
+        )
+    return [piece for j in range(count) for piece in found[j]]
+
+
 def _over(one: dict[str, Any], other: dict[str, Any], across: tuple[int, ...]) -> bool:
     """Whether two pieces lie over each other seen along the way on: the same place."""
     return one["file"] == other["file"] and all(
@@ -703,22 +788,43 @@ def _over(one: dict[str, Any], other: dict[str, Any], across: tuple[int, ...]) -
 
 
 def _places(pieces: list[dict[str, Any]], across: tuple[int, ...]) -> list[list[dict[str, Any]]]:
-    """The pieces of every step, gathered into places: those that lie over each other."""
-    group = list(range(len(pieces)))
-
-    def find(i: int) -> int:
-        while group[i] != i:
-            group[i] = group[group[i]]
-            i = group[i]
-        return i
-
-    for i, one in enumerate(pieces):
-        for j in range(i):
-            if _over(one, pieces[j], across):
-                group[find(i)] = find(j)
+    """The pieces of every step, gathered into places: those that lie over each other, and
+    those over them, as `_over` reads two. Each piece is joined to every earlier one it lies
+    over at once, by their roots, so a long way's thousands of pieces gather in seconds."""
+    count = len(pieces)
+    if not count:
+        return []
+    names: dict[str, int] = {}
+    files = np.array([names.setdefault(p["file"], len(names)) for p in pieces])
+    low = np.array([[p["box"][0][a] for a in across] for p in pieces], dtype=float)
+    high = np.array([[p["box"][1][a] for a in across] for p in pieces], dtype=float)
+    parent = np.arange(count)
+    for i in range(1, count):
+        over = (
+            (files[:i] == files[i])
+            & np.all(low[:i] <= high[i] + 1e-6, axis=1)
+            & np.all(low[i] <= high[:i] + 1e-6, axis=1)
+        )
+        joined = np.flatnonzero(over)
+        if not len(joined):
+            continue
+        roots = joined
+        while True:
+            up = parent[roots]
+            if (up == roots).all():
+                break
+            roots = up
+        parent[np.unique(roots)] = i
+        parent[joined] = i
+    roots = np.arange(count)
+    while True:
+        up = parent[roots]
+        if (up == roots).all():
+            break
+        roots = up
     gathered: dict[int, list[dict[str, Any]]] = {}
     for i, one in enumerate(pieces):
-        gathered.setdefault(find(i), []).append(one)
+        gathered.setdefault(int(roots[i]), []).append(one)
     return list(gathered.values())
 
 
@@ -837,7 +943,7 @@ def run(args: Any, report: Report) -> None:
         way.parts,
         way.moved,
     )
-    every = [piece for out in way.offsets for piece in way.pieces(out)]
+    every = _read(way, report)
     places = []
     for group in _places(every, way.across):
         outs = sorted({p["out_mm"] for p in group})

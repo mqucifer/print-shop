@@ -85,8 +85,8 @@ micro-arc no print has.
 `tall/` (mqucifer/print-shop#430): a shelf on the floor of a case whose walls stand 600 mm over
 it, lifted out the whole way; with a lip 0.5 mm thick 0.3 mm over the shelf, 6.5 mm above it;
 and with a post up the case's middle through a hole in the shelf it fits. An angle-section leg
-600 tall going out down past a shelf's corner in its notch; and a disc in a tube 600 tall, with
-and without a tab 0.3 mm over its edge.
+600 tall going out down past a shelf's corner in its notch; a disc in a tube 600 tall, with
+and without a tab 0.3 mm over its edge; and a lofted leg out down through an apron's hole.
 """
 
 from __future__ import annotations
@@ -1467,6 +1467,22 @@ def tall() -> None:
     tab = box((30.0 - TALL_TAB_IN, -3, TALL_LIP_LOW), (31, 3, TALL_LIP_HIGH))
     save(tube.fuse(tab).removeSplitter(), out / "tube-tab.step")
     save(Part.makeCylinder(30, 1.5, App.Vector(0, 0, 2)), out / "disc.step")
+    # A leg lofted through four ellipses, its side one B-spline face as a CAD export's is, from
+    # 24 x 22 at its foot to 36 x 32 at its top 600 mm up, leaning 3 mm toward +x; going out
+    # down through an apron 10 thick at z 100, its hole a rounded rectangle. The wider hole
+    # meets it from about 237 mm out, about 1,150 readings; the narrower from about 24, about
+    # 1,950: each a long true overlap, read at every one (mqucifer/print-shop#430).
+    sections = [(24, 22, 0, 0), (28, 25, 200, 1.5), (33, 29, 400, 2.5), (36, 32, 600, 3)]
+    wires = [
+        Part.Wire([Part.Ellipse(App.Vector(dx, 0, z), a / 2, b / 2).toShape()])
+        for a, b, z, dx in sections
+    ]
+    save(Part.makeLoft(wires, True, False), out / "taper.step")
+    for name, (wide, deep) in (("apron-wide", (35.6, 29.0)), ("apron-narrow", (28.0, 25.5))):
+        hole = box((-wide / 2 + 0.5, -deep / 2, 95), (wide / 2 + 0.5, deep / 2, 115))
+        upright = [e for e in hole.Edges if abs(e.tangentAt(e.FirstParameter).z) > 0.99]
+        apron = box((-40, -40, 100), (40, 40, 110)).cut(hole.makeFillet(5, upright))
+        save(apron, out / f"{name}.step")
 
 
 def main() -> None:

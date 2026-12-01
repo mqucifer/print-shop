@@ -87,9 +87,10 @@ TWO_PASSES = 3600
 #: keeps `MEMORY`, so what each proves of the 3 GiB stands.
 TWO_PASSES_MEMORY = "4g"
 OFFER = "BENCH_TIMEOUT_TWO_PASSES"
-#: The commands offered the longer limit: `load` for two passes, and `clearance` for a whole
-#: assembly whose exact reads project past `TIMEOUT` (`bench/pace.py`, mqucifer/print-shop#354).
-OFFERED = ("load", "clearance")
+#: The commands offered the longer limit: `load` for two passes, `clearance` for a whole
+#: assembly whose exact reads project past `TIMEOUT` (`bench/pace.py`, mqucifer/print-shop#354),
+#: and `fit-on` for a long way whose readings do (mqucifer/print-shop#430).
+OFFERED = ("load", "clearance", "fit-on")
 TAKEN = "bench: two passes take the longer limit"
 ABLE = "bench: two passes could read it"
 #: What a command says on stderr as it goes (`progress.py`, mqucifer/print-shop#336): each step
@@ -367,8 +368,8 @@ def memory_for(args: list[str]) -> str:
 
 def offered(args: list[str], folder: Path | None = None) -> int | None:
     """The longer limit a bench command may take up as it runs, or None: `TWO_PASSES` for a
-    `load` that may come to two passes, or a `clearance` whose exact reads may run past
-    `TIMEOUT`, where it isn't already given it."""
+    `load` that may come to two passes, a `clearance` whose exact reads may run past `TIMEOUT`,
+    or a `fit-on` whose readings may, where it isn't already given it."""
     if command_word(args) in OFFERED and timeout_for(args, folder) < TWO_PASSES:
         return TWO_PASSES
     return None

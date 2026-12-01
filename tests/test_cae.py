@@ -360,8 +360,72 @@ def test_a_long_way_with_something_that_can_meet_it_all_along_says_where(cae: An
     assert post.verdict == "NO ANSWER", post.text
     assert post.record["why"].startswith(
         "--from 600.25: something of what it goes onto can meet it from 0 to 600.01 mm out, "
-        "2402 readings in steps of 0.25, over 2000: give a larger --step"
+        "2402 readings in steps of 0.25, and the start and where it sits, over 2000: give a "
+        "larger --step"
     ), post.record["why"]
+
+
+def _fit_on_under(
+    cae: Any, limit: int, offer: int | None, *args: str
+) -> tuple[str, dict[str, Any], int]:
+    """`fit-on` with the container told its limit is `limit` s, and offered `offer`, as the
+    host tells it, while the host waits 600 s, or the offer once it's taken: so a way of a few
+    seconds meets its limit as a long one does."""
+    import uuid
+
+    env = {"BENCH_TIMEOUT": str(limit), **({host.OFFER: str(offer)} if offer else {})}
+    command = host.bench_command(["fit-on", *args])
+    name = f"print-bench-{uuid.uuid4().hex[:12]}"
+    argv = host.container(cae.work, command, name, image=host.CAE_IMAGE, env=env)
+    done, waited, _ = host._waited(argv, 600, offer)
+    assert done is not None, "stopped by the host"
+    saved = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
+    assert saved, f"nothing saved: {done.stdout}{done.stderr}"
+    return done.stdout, json.loads((cae.work / f"{saved.group(1)}.json").read_text()), waited
+
+
+def test_a_way_whose_readings_project_past_its_limit_takes_up_the_offer(cae: Any) -> None:
+    """The disc past the tube's tab, its 114 readings, told its limit is 1 s and offered the
+    hour: its readings begin past that, as meshing both comes first, so it takes it up, states
+    its own, and reads the tab as before. Offered nothing, it stops itself, saying how far it
+    got (mqucifer/print-shop#430)."""
+    args = ("tall/disc.step", "--onto", "tall/tube-tab.step", *TALL)
+    text, record, waited = _fit_on_under(cae, 1, 3600, *args)
+    assert waited == 3600, "the host waits for the longer limit once it's taken"
+    assert record["verdict"] == "BLOCKED", text
+    limit = record["numbers"]["limit"]
+    assert limit["limit_s"] == 1 and limit["offered_s"] == 3600
+    assert 1 <= limit["taken_after"] < 114 and 1 < limit["stated_s"] < 3600
+    assert "so it took up the longer limit offered, 3600 s, and stated" in text, text
+    assert record["ran"]["limit_s"] == int(limit["stated_s"]), "the `ran:` line's limit"
+    assert record["numbers"]["readings"] == 114
+    assert not reports.unlike("fit-on", record["numbers"])
+    text, record, waited = _fit_on_under(cae, 1, None, *args)
+    assert waited == 600 and record["verdict"] == "NO ANSWER", text
+    read = re.search(r"it stopped itself before its 1 s limit, having read (\d+) of its 114 ", text)
+    assert read and 1 <= int(read.group(1)) < 114, text
+    assert host.offered(["fit-on", *args]) == host.TWO_PASSES
+
+
+@pytest.mark.proof
+@pytest.mark.parametrize(("apron", "readings"), [("apron-wide", 1151), ("apron-narrow", 1955)])
+def test_a_lofted_leg_s_long_way_through_an_apron_reads_inside_its_limit(
+    cae: Any, apron: str, readings: int
+) -> None:
+    """A leg of one B-spline side 600 mm long going out down through an apron's hole, a true
+    overlap for hundreds of millimetres, every reading of it OCCT's common on the B-spline:
+    near 1,000 readings and near 2,000. Each is read to the end under the host's limit, or the
+    longer one it takes up, and says its time (mqucifer/print-shop#430). By hand: `-m proof`."""
+    answer = cae(
+        "fit-on", "tall/taper.step", "--onto", f"tall/{apron}.step", "--along", "-z",
+        "--from", "clear",
+    )  # fmt: skip
+    assert answer.verdict == "BLOCKED", answer.text
+    numbers = answer.numbers
+    assert numbers["readings"] == readings and not numbers["step_given"]
+    seconds = answer.record["seconds"]
+    print(f"{apron}: {numbers['readings']} readings in {seconds} s")
+    assert seconds < (numbers.get("limit") or {}).get("stated_s", host.TIMEOUT)
 
 
 def test_a_way_thats_no_axis_is_a_usage_error(cae: Any) -> None:

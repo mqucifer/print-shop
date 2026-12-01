@@ -221,3 +221,36 @@ def test_stretches_in_a_cell_that_meet_are_one() -> None:
     )
     assert cells.tolist() == [1, 1, 3, 3]
     assert low.tolist() == [0, 5, 0, 9] and high.tolist() == [1, 6, 4, 10]
+
+
+def test_the_readings_are_never_past_the_cap() -> None:
+    """Fine readings just under the cap, 1989 to 1999 of them, leave room for few far ones:
+    never more than 2000 in all, the far ones further apart till they fit. 2000 fine and the
+    start are over it, and so is 2401 fine (mqucifer/print-shop#430)."""
+    for fine_mm in (497.0, 498.5, 499.0, 499.25, 499.5):
+        near = [(0.0, fine_mm - 0.25)]
+        assert fit_on.fine_readings(900.0, 0.25, near) == fine_mm / 0.25 + 1
+        plan = fit_on.readings_for(900.0, 0.25, near)
+        assert plan is not None, fine_mm
+        outs, far = plan
+        assert len(outs) <= fit_on.READINGS and outs[0] == 900 and outs[-1] == 0, fine_mm
+        assert far / 0.25 == round(far / 0.25)
+    assert fit_on.fine_readings(900.0, 0.25, [(0.0, 499.5)]) == fit_on.READINGS
+    assert fit_on.readings_for(900.0, 0.25, [(0.0, 499.5)]) is None
+    assert fit_on.readings_for(900.0, 0.25, [(0.0, 600.0)]) is None
+
+
+def test_a_ray_along_a_box_s_diagonals_is_inside_it_once() -> None:
+    """The ray at x = y crosses the top's and the bottom's diagonal, each an edge of two
+    triangles: at 0, 0, 10 and 10. Said once each, it's inside from 0 to 10, as every other
+    ray is."""
+    points, facets = block((0, 0, 0), (2, 2, 10))
+    grid = fit_on.Grid(2, (0.5, 0.5), 1.0, (1, 1))
+    cells, depths = fit_on.crossings(points, facets, grid)
+    assert sorted(depths.tolist()) == [0, 0, 10, 10], "both triangles of each face"
+    low, high, odd = fit_on.spans(cells, depths, grid.cells)
+    assert odd == 0 and (low[0, 0], high[0, 0]) == (0, 10)
+    assert np.isnan(low[0, 1:]).all()
+    pad = fit_on.CHORD
+    cell, lo, hi = fit_on.heights((points, facets), grid, pad)
+    assert cell.tolist() == [0] and (lo[0], hi[0]) == (pytest.approx(-pad), pytest.approx(10 + pad))
