@@ -124,6 +124,9 @@ LOCK = "studies.lock"
 LOG = "studies.log"
 #: Where the worker holding the lock says the orders' format it reads, as it takes the lock.
 FORMAT_FILE = "studies.format"
+#: In a study's folder while one of its reads waits for a host's room: each host's line, as
+#: the study said it (`pool.Pool.waiting`, mqucifer/print-shop#429). `queued` shows it.
+WAITING = "waiting.txt"
 #: The study's own script, which runs the worker.
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "settings_study.py"
 #: An order not yet ended: one of these isn't queued again. `copying` is one whose inputs are
@@ -631,6 +634,13 @@ def orphaned(ledger: DesignLedger) -> list[int]:
     return found
 
 
+def started(ledger: DesignLedger, order: Order, out: Path) -> None:
+    """Where a running order's study writes, kept as it starts: so `queued` can say what it
+    waits for (`WAITING`)."""
+    ledger.change("UPDATE study_orders SET out=? WHERE id=? AND status='running'", str(out),
+                  order.id)
+
+
 def finish(ledger: DesignLedger, order: Order, status: str, said: str,
            out: Path | None = None) -> None:
     ledger.change("UPDATE study_orders SET status=?, said=?, out=?, ended_at=? WHERE id=?",
@@ -740,6 +750,17 @@ def start_worker(root: Path, env: dict[str, str] | None = None,
     return f"a worker started for them from {home}, one at a time; it writes to {root / LOG}"
 
 
+def _waits(order: Order) -> list[str]:
+    """What a running order's study waits for, each host's line as it said it (`WAITING`)."""
+    if order.status != "running" or order.out is None:
+        return []
+    try:
+        text = (order.out / WAITING).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if line.strip()]
+
+
 def listing(ledger: DesignLedger) -> str:
     found = orders(ledger)
     if not found:
@@ -750,8 +771,13 @@ def listing(ledger: DesignLedger) -> str:
         again = f", attempt {o.attempt}" if o.attempt > 1 else ""
         retry_said = (f" (`settings_study.py retry {o.id} --root ROOT --by WHO` queues it "
                       "again)" if o.status == "failed" and "retry" not in o.said else "")
-        lines.append(f"order {o.id}: {o.run} {o.part} ({o.kind}{again}), {o.status}{where}"
-                     + (f": {o.said}" if o.said else "") + retry_said)
+        status, said = o.status, o.said
+        if waits := _waits(o):
+            # Running, and a read of it waits for a host's room: said as the study said it
+            # (mqucifer/print-shop#429).
+            status, said = "running, waiting", "; ".join(waits)
+        lines.append(f"order {o.id}: {o.run} {o.part} ({o.kind}{again}), {status}{where}"
+                     + (f": {said}" if said else "") + retry_said)
     return "\n".join(lines) + "\n"
 
 

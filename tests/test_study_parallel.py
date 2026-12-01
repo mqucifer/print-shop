@@ -366,10 +366,15 @@ def test_the_model_goes_on_while_its_candidates_are_read(part: StudyPart) -> Non
             assert reply.index("c1: 3 walls") < reply.index("c2: 4 walls")
     assert result.recommended == "c1"
     assert [r.candidate.name for r in result.readings] == ["defaults", "c1", "c2"]
-    # The table fills in as they land: the defaults first, then each, never one still reading
-    # at the end.
-    assert "| c1 |" not in tables[0] and "| defaults |" in tables[0]
-    assert len(tables) == 3, "the defaults, then c1 and c2 as each lands"
+    # The table fills in as they land: from the start, the defaults reading, so a wait for a
+    # host's room before anything lands is in it too (mqucifer/print-shop#429); then the
+    # defaults, then each, never one still reading at the end.
+    first = next(t for t in tables[0].splitlines() if t.startswith("| defaults |"))
+    assert "| reading |" in first and "| c1 |" not in tables[0]
+    assert "| c1 |" not in tables[1] and "| defaults |" in tables[1]
+    assert "| reading |" not in next(t for t in tables[1].splitlines()
+                                     if t.startswith("| defaults |"))
+    assert len(tables) == 4, "the start, the defaults, then c1 and c2 as each lands"
     assert "reading |" not in table(result, "bar", ["standing", "lifted"])
 
 
