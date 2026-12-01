@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -96,9 +97,11 @@ MEMORY_LINE = "bench: memory"
 #: And as it ends, where its read met the container's memory on the way to an answer that isn't
 #: the whole read (`progress.say_met`, mqucifer/print-shop#380): kept with the others, for a
 #: host with more memory to be offered it (`job.Met`). A command the kernel killed is said so
-#: by the host, `MET_KILLED` in place of its seconds.
+#: by the host, `MET_KILLED` in place of its seconds; one whose container held its limit as it was
+#: stopped at its time limit, `MET_CAPPED` (mqucifer/print-shop#423).
 MET_LINE = "bench: met"
 MET_KILLED = "killed"
+MET_CAPPED = "capped"
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parent.parent.parent
 #: The container's own mount of this package: read-only, so nothing in it can change the bench.
@@ -436,21 +439,32 @@ def run(
     done, limit, could = _waited(argv, timeout, longer)
     if done is None:
         # Bounded: a host that stopped answering mustn't hold the study here for ever.
+        stopping(name)
         with contextlib.suppress(subprocess.TimeoutExpired):
             subprocess.run([*docker, "kill", name], capture_output=True, check=False,
                            timeout=KILL_TIMEOUT)
         stopped = list(STOPPED_SAID)
         if trace is not None:
             trace.extend(stopped)
+            if not any(line.startswith(MET_LINE + " ") for line in stopped) and capped(
+                    stopped, memory):
+                # Its memory held at its container's limit as it ran out of time, as a solve
+                # that slows at the cap: met on the way, so it's offered more
+                # (mqucifer/print-shop#423).
+                trace.append(capped_met(stopped, memory))
         return subprocess.CompletedProcess(argv, 2, past(limit, could, stopped), "")
     err, said = progress_lines(done.stderr)
     if trace is not None:
         trace.extend(said)
     if done.returncode == KILLED:
         # A process that's killed takes its buffered output with it, so this may be all there is.
-        if trace is not None and oom_killed(docker, name, time.monotonic() - began):
-            # Met only where Docker says the kernel stopped a process of its own for memory:
-            # any other kill, as a stopped study's, is no memory met (mqucifer/print-shop#380).
+        ours = stopped_by_us(name)
+        if trace is not None and ((capped(said, memory) and not ours)
+                                  or oom_killed(docker, name, time.monotonic() - began)):
+            # Met only where Docker says the kernel stopped a process of its own for memory, or,
+            # where this process didn't kill it, the container's own count last said it held its
+            # limit (mqucifer/print-shop#423): a kill of this process's own, as a stopped
+            # study's, is no memory met (mqucifer/print-shop#380).
             trace.append(killed_met(said, memory))
         return subprocess.CompletedProcess(argv, 2, done.stdout + killed(said, memory), err)
     return subprocess.CompletedProcess(argv, done.returncode, done.stdout, err)
@@ -537,6 +551,64 @@ def killed_met(said: list[str], memory: str) -> str:
     at = steps[-1][1] if steps and len(steps[-1]) == 2 else "where it last said"
     return (f"{MET_LINE} {MET_KILLED} limit={megabytes(memory) * 1024**2} "
             f"peak={peak if peak.isdigit() else '-'} need=- room=- at {at}")
+
+
+#: The containers this process killed, by name (`stopping`): a kill of its own is never memory
+#: met, however much the container held (mqucifer/print-shop#423).
+_STOPPED: set[str] = set()
+_STOPPED_LOCK = threading.Lock()
+
+
+def stopping(name: str) -> None:
+    """Say that this process is about to kill the container `name`, as a stopped study does."""
+    with _STOPPED_LOCK:
+        _STOPPED.add(name)
+
+
+def stopped_by_us(name: str) -> bool:
+    """Whether this process killed the container `name` (`stopping`)."""
+    with _STOPPED_LOCK:
+        return name in _STOPPED
+
+
+#: The share of its container's limit at which the most a container held, as its command last
+#: said it (`MEMORY_LINE`'s `peak`), is its limit met (mqucifer/print-shop#423): the kernel holds
+#: a cgroup at its `memory.max`, reclaiming its files' pages to keep it there, so a container that
+#: needs more sits just under it. A read killed with no `oom` event from Docker, or stopped at its
+#: time limit while it held this, met its memory as surely as one that said so.
+CAPPED = 0.95
+
+
+def _peak(said: list[str]) -> int | None:
+    """The most the container held, in bytes, as its command last said, or None."""
+    counts = [line[len(MEMORY_LINE) + 1 :].split() for line in said
+              if line.startswith(MEMORY_LINE + " ")]
+    found = dict(f.split("=", 1) for f in (counts[-1][1:] if counts else []) if "=" in f)
+    peak = found.get("peak", "-")
+    return int(peak) if peak.isdigit() else None
+
+
+def capped(said: list[str], memory: str) -> bool:
+    """Whether the most a command's container held, as it last said, reached `CAPPED` of its
+    limit, `memory` (mqucifer/print-shop#423)."""
+    from .budget import megabytes
+
+    peak = _peak(said)
+    return peak is not None and peak >= CAPPED * megabytes(memory) * 2**20
+
+
+def capped_met(said: list[str], memory: str) -> str:
+    """The `MET_LINE` the host says, as met on the way (`final=0`), of a command stopped at its
+    time limit while its container held its limit (`capped`): its limit, that peak, and the step
+    it was in (mqucifer/print-shop#423)."""
+    from .budget import megabytes
+
+    steps = [line[len(STEP_LINE) + 1 :].split(" ", 1) for line in said
+             if line.startswith(STEP_LINE + " ")]
+    at = steps[-1][1] if steps and len(steps[-1]) == 2 else "where it last said"
+    return (f"{MET_LINE} {MET_CAPPED} limit={megabytes(memory) * 1024**2} "
+            f"peak={_peak(said) or '-'} "
+            f"need=- room=- final=0 at {at}")
 
 
 def _gib(count: str) -> str:
@@ -672,9 +744,33 @@ def _waited(
     return subprocess.CompletedProcess(argv, code, "".join(out), "".join(err)), limit, False
 
 
-#: What the last command `_waited` stopped at its limit had said as it went (`STEP_LINE`,
-#: `MEMORY_LINE`), so its reply can say where it was (mqucifer/print-shop#354).
-STOPPED_SAID: list[str] = []
+class _Said(threading.local):
+    """A list of lines of each thread's own: a study reads several commands at once, each on a
+    thread of its own, and one's start never clears what another stopped had said
+    (mqucifer/print-shop#423)."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def clear(self) -> None:
+        self.lines.clear()
+
+    def extend(self, lines: list[str]) -> None:
+        self.lines.extend(lines)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(list(self.lines))
+
+    def __len__(self) -> int:
+        return len(self.lines)
+
+    def __repr__(self) -> str:
+        return repr(self.lines)
+
+
+#: What the last command `_waited` stopped at its limit on this thread had said as it went
+#: (`STEP_LINE`, `MEMORY_LINE`), so its reply can say where it was (mqucifer/print-shop#354).
+STOPPED_SAID = _Said()
 
 
 def others(image: str) -> list[str]:

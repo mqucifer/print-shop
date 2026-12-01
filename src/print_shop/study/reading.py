@@ -34,6 +34,7 @@ import math
 import re
 import shlex
 import shutil
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -41,6 +42,7 @@ from typing import Any
 
 from print_shop.bench import host, infill
 from print_shop.bench.as_printed import wall_thickness
+from print_shop.bench.budget import megabytes
 from print_shop.bench.job import BenchJob, Runner, run_here, stop_here
 from print_shop.bench.printed import Printed, Settings, as_json
 from print_shop.rounds.needs import Need, _judge_number
@@ -216,6 +218,30 @@ class CaseRead:
     #: Where it was read before, where its reply is that read's, not read again
     #: (mqucifer/print-shop#384, `Known`): "" where it was read for this candidate.
     reused: str = ""
+    #: Its container's memory and the most it held, in MiB, as its record says, None where
+    #: unsaid; whether it was read there as offered a host with more, having met its memory
+    #: where it ran first (mqucifer/print-shop#380); and its mesh's elements, where it says
+    #: (mqucifer/print-shop#423).
+    memory_mb: int | None = None
+    peak_mb: int | None = None
+    offered: bool = False
+    elements: int | None = None
+
+    def where_said(self) -> str:
+        """Where it was read, the most its container held of its memory, and how long it took:
+        `spark, 2.1 of 8.0 GiB, 12 min`, or `read before` (mqucifer/print-shop#423)."""
+        if self.reused:
+            return "read before"
+        said = [self.host or "unsaid"]
+        if self.memory_mb is not None:
+            held = f"{self.peak_mb / 1024:.1f} of " if self.peak_mb is not None else ""
+            said.append(f"{held}{self.memory_mb / 1024:.1f} GiB")
+        if isinstance(self.seconds, int | float):
+            said.append(f"{self.seconds / 60:.0f} min" if self.seconds >= 90
+                        else f"{self.seconds:.0f} s")
+        if self.offered:
+            said.append("offered there as it met its memory first")
+        return ", ".join(said)
 
     @property
     def worst(self) -> Figure | None:
@@ -228,7 +254,9 @@ class CaseRead:
     def plain(self) -> dict[str, Any]:
         return {"case": self.case, "verdict": self.verdict, "why": self.why,
                 "figures": [f.plain() for f in self.figures], "notes": self.notes,
-                "seconds": self.seconds, "host": self.host, "reused": self.reused}
+                "seconds": self.seconds, "host": self.host, "reused": self.reused,
+                "memory_mb": self.memory_mb, "peak_mb": self.peak_mb, "offered": self.offered,
+                "elements": self.elements}
 
 
 @dataclass
@@ -473,17 +501,26 @@ def unchecked(printed: dict[str, Any]) -> list[str]:
     return found
 
 
+def _mib(count: Any) -> int | None:
+    """A count of bytes, as a record says it, in MiB; None where it isn't one."""
+    return int(count) // 2**20 if str(count).isdigit() else None
+
+
 def figures(record: dict[str, Any], part: str, case: Case,
             also: tuple[str, ...] = ()) -> CaseRead:
     """This part's figures in one `load` reply (its saved record), each against its limit: and
     each of `also`'s, the parts identical to it that share its study (mqucifer/print-shop#384),
     named, with each joint any of them is in once."""
     numbers = record.get("numbers") or {}
-    ran = record.get("ran")
-    on = ran.get("host") if isinstance(ran, dict) else None
+    given = record.get("ran")
+    ran: dict[str, Any] = given if isinstance(given, dict) else {}
+    on = ran.get("host")
+    elements = numbers.get("elements")
     read = CaseRead(case.name, str(record.get("verdict", "NO ANSWER")),
                     str(record.get("why", "")), seconds=record.get("seconds"),
-                    host=str(on) if on else None)
+                    host=str(on) if on else None, memory_mb=_mib(ran.get("memory_max")),
+                    peak_mb=_mib(ran.get("memory_peak")), offered=bool(ran.get("offered")),
+                    elements=elements if isinstance(elements, int) else None)
     names = (part, *also)
     for each in names:
         one = (numbers.get("parts") or {}).get(each)
@@ -735,12 +772,20 @@ class BenchLoad:
         return self._reply(self.job(candidate, sliced, case, out))
 
     def _reply(self, job: BenchJob) -> dict[str, Any]:
+        began = time.monotonic()
         done = self.runner(job)
         found = _SAVED.search(done.stdout)
         if not found:
             tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
+            # Where it ran, in what memory and how long, as the host knows them: it saved no
+            # record to say so (mqucifer/print-shop#423).
+            memory = done.memory or job.memory or host.memory_for(list(job.args))
             return {"verdict": "NO ANSWER", "why": "the bench saved no reply: " + " / ".join(tail),
-                    "numbers": {}}
+                    "numbers": {}, "seconds": round(time.monotonic() - began, 1),
+                    "ran": {"host": done.host,
+                            "memory_max": str(megabytes(memory) * 2**20),
+                            "memory_peak": (str(done.met.peak) if done.met is not None
+                                            and done.met.peak is not None else None)}}
         record: dict[str, Any] = json.loads(
             (job.folder / f"{found.group(1)}.json").read_text())
         return record

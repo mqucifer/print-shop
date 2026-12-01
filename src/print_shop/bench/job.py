@@ -98,6 +98,9 @@ class Met:
     #: Whether it met the memory on the way, and was then stopped at its time limit, as a read
     #: that went on to a slower way, before it could say its answer.
     stopped: bool = False
+    #: Whether what it met was its container's own count held at its limit, as the host read it
+    #: (`host.capped`, mqucifer/print-shop#423): no step checked a need against its room.
+    capped: bool = False
 
     @classmethod
     def of(cls, said: list[str], host_name: str = HERE, ended: bool = True) -> Met | None:
@@ -121,12 +124,13 @@ class Met:
 
         return cls(number("limit"), number("peak"), number("need"), number("room"),
                    at.strip() or "where it last said", first == host.MET_KILLED, host_name,
-                   stopped=not finals)
+                   stopped=not finals, capped=first == host.MET_CAPPED)
 
     def said(self) -> str:
         """What it met, in words: `on here, meshing ...: need 5.2 GiB, room 3.0 GiB of its
         container's 4.0 GiB, at most 4.0 GiB held`."""
         how = ("the kernel killed it, most likely at the memory" if self.killed
+               else "it held its container's limit" if self.capped
                else "need " + _gib(self.need) + ", room " + _gib(self.room)
                if self.need is not None or self.room is not None
                else "the kernel stopped a process of it for memory, by the container's own count")
@@ -140,7 +144,7 @@ class Met:
         counts = {"limit": self.limit, "peak": self.peak, "need": self.need, "room": self.room}
         fields = " ".join(f"{k}={'-' if v is None else v}" for k, v in counts.items())
         return (f"host={self.host} {fields} killed={int(self.killed)} "
-                f"stopped={int(self.stopped)} at {self.at}")
+                f"stopped={int(self.stopped)} capped={int(self.capped)} at {self.at}")
 
 
 def reads(folder: Path, saved: tuple[str, ...] | list[str]) -> int:
@@ -251,6 +255,9 @@ class JobResult:
     #: Where its read met its container's memory on the way to an answer that isn't the whole
     #: read, as it said, or None (mqucifer/print-shop#380).
     met: Met | None = None
+    #: The memory its container was given, as `docker run --memory` takes it: "" where unsaid
+    #: (mqucifer/print-shop#423).
+    memory: str = ""
 
 
 #: Runs a job and returns its result, with what it saved in the job's folder.
@@ -277,7 +284,8 @@ def run_here(job: BenchJob) -> JobResult:
         with _LOCK:
             _RUNNING.discard(name)
     return JobResult(done.returncode, done.stdout, done.stderr, saved_files(done.stdout),
-                     met=Met.of(said, ended=not done.stdout.startswith(host.RAN_PAST)))
+                     met=Met.of(said, ended=not done.stdout.startswith(host.RAN_PAST)),
+                     memory=job.memory or host.memory_for(list(job.args)))
 
 
 def running_here() -> set[str]:
@@ -290,4 +298,5 @@ def stop_here() -> None:
     """Stop every container this process's jobs are running in: a study that's interrupted
     doesn't leave its reads running for hours."""
     for name in running_here():
+        host.stopping(name)
         subprocess.run(["docker", "kill", name], capture_output=True, check=False, timeout=60)

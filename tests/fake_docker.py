@@ -27,7 +27,12 @@ time is in the window asked, by its clock: `CLOCK_BEHIND` s behind this host's, 
 may be, and said by `info`.
 `ROOT/in_fails` makes the helper's `tar -x` say what it holds on its stderr and exit 2. An
 assembly that plants `stalls` as well says it met its memory on the way and then runs until
-it's killed, as a read that goes on to a slower way and runs past its time limit.
+it's killed, as a read that goes on to a slower way and runs past its time limit; one that
+plants `stalls_capped` instead says nothing of meeting it, only its memory at its container's
+limit, and runs until it's killed, as a solve that slows at the cap (mqucifer/print-shop#423).
+`ROOT/capped` makes a command `ROOT/kill` kills say its memory at its container's limit first,
+with no `oom` event. An assembly that plants `elements` gives its record that many
+(`numbers.elements`), as a mesh's.
 
 Standard library only, and nothing of the tests' own: it runs as a program of its own.
 """
@@ -113,6 +118,7 @@ def bench(args: list[str], work: Path, env: dict[str, str],
             }},
             "joints": {"bar+post": {"nearest_share": bolt, "gives_first": "the bolt"}},
             "moves_mm": 3.0 / walls,
+            **({"elements": int(raw["elements"])} if "elements" in raw else {}),
         },
         "notes": ["the infill's figures are published tests"],
         "ran": {"host": env.get("BENCH_HOST"), "image_id": env.get("BENCH_IMAGE_ID"),
@@ -134,6 +140,14 @@ def bench(args: list[str], work: Path, env: dict[str, str],
     (out / f"{stem}.txt").write_text(f"verdict: {record['verdict']}\n")
     said = f"verdict: {record['verdict']}\nsaved: bench-out/{stem}.txt and .json\n"
     return (2 if record["verdict"] == "NO ANSWER" else 1 if over else 0), said
+
+
+def capped_line(memory: str | None) -> str:
+    """The `bench: memory` line of a container that holds its limit, `memory`, as `load` says
+    it every few seconds."""
+    limit = _mib(memory or "3g") * 2**20
+    return (f"bench: step 30.0 solving the part\nbench: memory 31.0 current={limit} "
+            f"peak={limit - 2**20} anon={limit // 2} shmem=0")
 
 
 def _log(root: Path, entry: dict[str, Any]) -> None:
@@ -268,6 +282,8 @@ def _run(argv: list[str], root: Path) -> int:
         memory = options.get("--memory", [None])[0]
         if (root / "kill").exists():
             (root / "kill").unlink()
+            if (root / "capped").exists():
+                print(capped_line(memory), file=sys.stderr, flush=True)
             if (root / "oom").exists():
                 stopped = (root / "oom_name").read_text() if (root / "oom_name").exists() else name
                 with (root / "oom").open("a") as events:
@@ -275,6 +291,13 @@ def _run(argv: list[str], root: Path) -> int:
             return 137
         raw = json.loads((mounts["/work"] / args[1]).read_text())
         on_the_way = met(args, mounts["/work"], memory, final=False)
+        if raw.get("stalls_capped") and on_the_way is not None:
+            # Its memory at its limit, and a solve that doesn't end: stopped at its time limit.
+            print(capped_line(memory), file=sys.stderr, flush=True)
+            until = time.monotonic() + 60
+            while time.monotonic() < until and not (root / "killed" / name).exists():
+                time.sleep(0.05)
+            return 137
         if raw.get("stalls") and on_the_way is not None:
             # Met on the way, then a slower way that doesn't end: stopped at its time limit.
             print(on_the_way, file=sys.stderr, flush=True)
