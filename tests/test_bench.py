@@ -1992,6 +1992,20 @@ def test_the_overlap_helper_reads_what_two_files_share_by_two_methods(bench: Any
     assert pairs[("share-a.step", "outer.step")]["mesh_mm3"] == pytest.approx(600, abs=0.5)
     assert not any("row-7.step" in p for p in pairs)
     assert found["files"]["outer.step"]["bounds_mm"][1] == pytest.approx([120, 20, 10], abs=0.01)
+    # Given its plates, only the pairs on one are read, and every file's box still comes
+    # (mqucifer/print-shop#421).
+    done = host.run(
+        ["-I", "-c", "import sys; sys.path.insert(0, '/opt/bench'); from bench.overlap import "
+         "main; main()", "share-a.step", "share-b.step", "outer.step",
+         '--plates=[["share-a.step", "outer.step"], ["share-b.step"]]'],
+        bench.work,
+        python=True,
+    )  # fmt: skip
+    line = next(x for x in done.stdout.splitlines() if x.startswith("ROUNDS_OVERLAP "))
+    plated = json.loads(line[len("ROUNDS_OVERLAP ") :])
+    assert [p["files"] for p in plated["pairs"]] == [["share-a.step", "outer.step"]]
+    assert set(plated["files"]) == {"share-a.step", "share-b.step", "outer.step"}
+    assert plated["unreached"] == [] and plated["read_pairs"] == 1
 
 
 # Light through each pane, and each pane's thickness (mqucifer/print-shop#37): the stained-glass

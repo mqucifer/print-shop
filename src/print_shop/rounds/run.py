@@ -115,6 +115,11 @@ DONE_KEPT = (
 #: steps are.
 DONE_REFUSED_HEAD = 600
 DONE_REFUSED_TAIL = 900
+#: The overlap helper's limit beyond the run's own, in s, for each file it loads and each pair it
+#: may read (mqucifer/print-shop#421): a pair whose boxes don't meet reads in no time, and one
+#: that does by OCCT's `common`.
+OVERLAP_FILE_S = 5
+OVERLAP_PAIR_S = 2
 #: A call, ask or round's number in a refusal, which moves while the refusal is the same.
 NUMBERED = re.compile(r"\b(calls?|asks?|rounds?) \d+")
 #: Who a note is from, unless a person says.
@@ -470,26 +475,97 @@ def shared_files(groups: list[dict[str, Any]], part: list[str]) -> list[str]:
     return [f for f in part if f not in owned]
 
 
-def _clashes(groups: list[dict[str, Any]], part: list[str], overlap: dict[str, Any]) -> list[str]:
-    """Each pair of files printed together that takes the same space, by both methods."""
+def plates(
+    groups: list[dict[str, Any]], part: list[str], glass: list[glass_checks.Glass]
+) -> list[dict[str, Any]]:
+    """What prints together, read for the same space: each group with the files in no group,
+    as before, but a flush pane where it sits is left out, as it prints as its laid file; and a
+    group holding a flush frame or a laid file prints as its plates (mqucifer/print-shop#421):
+    each frame with its `with`, any flat panes, and every other printed file of the group, read
+    against each other as before; and each flush frame's laid files on a plate of their own, read
+    together. A laid file lies at its pane's place, in the frame, by design. One frame is never
+    read against another, nor one frame's laid files against another's, because each flush frame
+    prints alone, at its own pause: frames built each in their own flat coordinates, as quarters
+    of a panel, lie on one another as drawn. Should two ever share a bed, this is the rule to
+    change (`docs/rounds.md`). Each is {"group", "plate", "files"}, "plate" None for a group
+    read whole."""
+    seated = {p for one in glass if one.flush for p in one.panes}
+    laid_of = [(one.frame, [laid for _, laid in one.laid]) for one in glass if one.flush]
+    laid = {f for _, files in laid_of for f in files}
+    shared = shared_files(groups, part)
+    found: list[dict[str, Any]] = []
+    for group in groups:
+        name = group["name"]
+        together = [f for f in dict.fromkeys([*group["files"], *shared]) if f not in seated]
+        frames = [one for one in glass if one.frame in together]
+        if not any(one.flush for one in frames) and not laid & set(together):
+            found.append({"group": name, "plate": None, "files": together})
+            continue
+        owned = {f for one in frames for f in [one.frame, *one.others, *one.panes]}
+        others = [f for f in together if f not in owned and f not in laid]
+        for one in frames:
+            own = [one.frame, *one.others, *one.panes]
+            files = [f for f in together if f in own or f in others]
+            found.append({"group": name, "plate": f"the frame `{one.frame}`", "files": files})
+        if others and not frames:
+            found.append({"group": name, "plate": "the other files", "files": others})
+        for frame, files in laid_of:
+            on = [f for f in together if f in files]
+            if on:
+                found.append({"group": name, "plate": f"`{frame}`'s laid panes", "files": on})
+    return found
+
+
+def overlap_seconds(base: int, plated: list[dict[str, Any]]) -> int:
+    """The overlap helper's limit, by the files it loads and the pairs it may read: the run's own
+    limit at least, and the hour at most (mqucifer/print-shop#421)."""
+    files = {f for plate in plated for f in plate["files"]}
+    pairs = len(overlap_module.pairs_of(sorted(files), [p["files"] for p in plated]))
+    wanted = base + OVERLAP_FILE_S * len(files) + OVERLAP_PAIR_S * pairs
+    return max(base, min(host.TWO_PASSES, wanted))
+
+
+def _clashes(plated: list[dict[str, Any]], overlap: dict[str, Any]) -> list[str]:
+    """Each pair of files printed together that takes the same space, by both methods, and each
+    such pair the helper didn't reach, which isn't taken as clear."""
     if overlap.get("error"):
         return [f"which files take the same space couldn't be read: {overlap['error']}"]
-    shared = shared_files(groups, part)
     unread = overlap.get("unread") or {}
     found = [f"`{name}` couldn't be read: {why}" for name, why in unread.items()]
-    for group in groups:
-        together = set(group["files"]) | set(shared)
+    unreached = {tuple(sorted(p)) for p in overlap.get("unreached") or []}
+    # A file on every frame's plate of a group is said with its pair once in that group.
+    said_of: set[tuple[str, str, str]] = set()
+    for plate in plated:
+        together = set(plate["files"])
+        on = f" on one plate, {plate['plate']}" if plate["plate"] else ""
         for pair in overlap.get("pairs") or []:
             a, b = pair["files"]
             occt = pair.get("occt_mm3")
             agreed = occt is None or occt > overlap_module.SLIVER_MM3
-            if a in together and b in together and agreed:
+            key = (plate["group"], *sorted((a, b)))
+            if a in together and b in together and agreed and key not in said_of:
+                said_of.add(key)
                 shown = f"{pair['mesh_mm3']:g} mm³" + (f", {occt:g} by OCCT" if occt else "")
                 found.append(
-                    f"`{a}` and `{b}` share {shown}, and the group `{group['name']}` prints them "
-                    "together: files printed together can't take the same space. Name `groups`, "
-                    "each with its own files, for the ways it prints"
+                    f"`{a}` and `{b}` share {shown}, and the group `{plate['group']}` prints them "
+                    f"together{on}: files printed together can't take the same space. Name "
+                    "`groups`, each with its own files, for the ways it prints"
                 )
+        missed = [
+            p
+            for p in unreached
+            if p[0] in together and p[1] in together and (plate["group"], *p) not in said_of
+        ]
+        said_of.update((plate["group"], *p) for p in missed)
+        if missed:
+            limit = overlap.get("limit_s")
+            said = ", ".join(f"`{a}` and `{b}`" for a, b in sorted(missed))
+            found.append(
+                f"{said}, which the group `{plate['group']}` prints together{on}, weren't read "
+                "for the same space before the overlap helper's "
+                + (f"{limit:g} s " if limit else "")
+                + "limit, so they aren't taken as clear"
+            )
     return found
 
 
@@ -3938,9 +4014,12 @@ class Run:
             faces = self._downward(part, judged, folder / "standing", on_bed)
             for one in faces:
                 self._stood(one, "done", judged)
-            # An assembly run that made nothing has no printed files to read together.
-            overlap = self._overlap(judged, part) if part else {}
-            clashes = _clashes(groups, part, overlap)
+            # An assembly run that made nothing has no printed files to read together. A flush
+            # pane where it sits isn't printed, and a flush frame's group prints as its plates
+            # (mqucifer/print-shop#421).
+            plated = plates(groups, part, glass)
+            overlap = self._overlap(judged, part, plated) if part else {}
+            clashes = _clashes(plated, overlap)
             (folder / "standing.json").write_text(
                 json.dumps(
                     {
@@ -4296,7 +4375,7 @@ class Run:
             for pane, one in sits.items()
         ]
         heading = "A flush pane where it sits is of the part and checked as it is:"
-        return "\n".join([said, heading, *lines, glass_checks.FLUSH_SHAPE])
+        return "\n".join([said, heading, *lines, glass_checks.FLUSH_FORM])
 
     def _seated_off(
         self, off: list[tuple[str, str, str]], part: list[str], glass: list[glass_checks.Glass]
@@ -4396,9 +4475,20 @@ class Run:
             file_sha=sha,
         )
 
-    def _overlap(self, where: Path, files: list[str]) -> dict[str, Any]:
-        """Each file's box, and each pair that takes the same space, read in a fresh container."""
-        done = self.box.helper("overlap", files, timeout=self.limits.command_seconds, where=where)
+    def _overlap(
+        self, where: Path, files: list[str], plated: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Each file's box, and each pair on one plate that takes the same space, read in a fresh
+        container given time by its pairs. A flush pane where it sits isn't read: it isn't
+        printed, and lies inside its frame's box."""
+        read = [f for f in files if any(f in plate["files"] for plate in plated)]
+        together = json.dumps([plate["files"] for plate in plated])
+        done = self.box.helper(
+            "overlap",
+            [*read, f"{overlap_module.PLATES}{together}"],
+            timeout=overlap_seconds(self.limits.command_seconds, plated),
+            where=where,
+        )
         for line in reversed(done.output.splitlines()):
             if line.startswith(overlap_module.MARK):
                 found: dict[str, Any] = json.loads(line[len(overlap_module.MARK) :])
@@ -5498,7 +5588,7 @@ class Run:
                 reply = (
                     f"Nothing was checked: `done` names the frames and panes in `glass`, as "
                     f"{self.toolset.title}'s own checks read every pane. {glass_checks.SHAPE}\n"
-                    f"{glass_checks.FLUSH_SHAPE}"
+                    f"{glass_checks.FLUSH_FORM}"
                 )
                 return Judged("done", "failed", reply, "no_glass")
             return glass_checks.load(self.state.glass)
@@ -6258,7 +6348,7 @@ def _off_part_refused(
         "question, so a person can reopen them."
     )
     if seated:
-        lines.append(glass_checks.FLUSH_SHAPE)
+        lines.append(glass_checks.FLUSH_FORM)
     return "\n".join(lines)
 
 

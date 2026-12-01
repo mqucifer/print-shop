@@ -101,6 +101,15 @@ FLUSH_SHAPE = (
     "needs on it too, but prints as its laid file, which `on_bed` names. `pane_thickness` is "
     "the body's. A variant's `files` hold both."
 )
+#: And at `done`, its `groups` (mqucifer/print-shop#421): what every refusal on the way shows. The
+#: tool list keeps `FLUSH_SHAPE`, as it's held to its size.
+FLUSH_GROUPS = (
+    "`groups` may be left out: each frame is then read alone for the same space and the laid "
+    "files as their own plate, and a pane where it sits isn't, as it isn't printed. Named, a "
+    'flush frame\'s group holds all three, "groups": [{"name": "flush", "files": ["frame.step", '
+    '"pane.step", "pane-laid.step"]}], read the same way.'
+)
+FLUSH_FORM = f"{FLUSH_SHAPE} {FLUSH_GROUPS}"
 #: The ending `pieces build --flush` gives a pane's laid file, beside the file where it sits.
 LAID_ENDING = "-laid"
 HEADING = "Every pane, by `light`, `capture` and `pause`, whatever the needs say:"
@@ -292,10 +301,10 @@ def refused(faults: list[str], lips: bool = False) -> str:
     run a flush declaration was refused three times, a fault at a time (mqucifer/print-shop#395)."""
     head = LIPS_REFUSED if lips else ""
     if not faults:
-        return f"{head}{SHAPE}\n{FLUSH_SHAPE}"
+        return f"{head}{SHAPE}\n{FLUSH_FORM}"
     listed = "\n".join(f"- {fault}" for fault in faults)
     return (
-        f"{head}`glass` isn't taken, for each of these at once:\n{listed}\n{SHAPE}\n{FLUSH_SHAPE}"
+        f"{head}`glass` isn't taken, for each of these at once:\n{listed}\n{SHAPE}\n{FLUSH_FORM}"
     )
 
 
@@ -563,7 +572,7 @@ def borne_out(glass: list[Glass], steps: dict[str, Any]) -> str:
     return (
         "`glass` declares a flush frame its files don't bear out: "
         + "; ".join(wrong)
-        + f". {FLUSH_SHAPE}"
+        + f". {FLUSH_FORM}"
     )
 
 
@@ -796,7 +805,7 @@ def _stepped_flat(name: str, one: Glass, numbers: dict[str, Any]) -> str:
     return (
         f"{said} {each} body over a raised face, as a flush pane is, and `glass` declares "
         f"`{one.frame}` flat, with no file for {it} to print from: declare {it} flush, each pane "
-        f"with its laid file. {FLUSH_SHAPE}"
+        f"with its laid file. {FLUSH_FORM}"
     )
 
 
