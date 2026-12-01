@@ -9,7 +9,10 @@ pointed there:
 1. **Slice first.** Every candidate is sliced through Orca before its strength read, for its
    grams and time. One heavier and slower than a pass already read, or that would save less
    than `LEAST_SAVING` of the best pass's grams and of its time, is dropped without a read
-   (`worth`), and the study says so.
+   (`worth`), and the study says so; but under a thin margin (7), one stronger than the thin
+   pass at what gives first in it is weighed only against the passes with the margin
+   (`under_thin`, mqucifer/print-shop#440). Where the budget can't read every candidate
+   sliced, the reads go by the model's rank, then the lightest first (`read_order`).
 2. **A solid pass finds where** (`study.solid`, mqucifer/print-shop#403): before any strength
    read, the part read solid under each case, outside the budget, names the places it gives
    first, each near its surface (its skin: walls or shells) or deep (its core: infill). Where
@@ -42,7 +45,9 @@ pointed there:
    `MODIFIER_AT` of its limit or more gets a candidate with a modifier region there, read the
    same way. The loop holds the study to them while its budget lasts. And the recommendation
    is the lightest pass with at least `THIN_MARGIN`'s margin, else the pass with the most
-   (`choose`).
+   (`choose`). Under a thin margin, every candidate stronger than the thin pass at what gives
+   first in it is read though it's heavier than a pass without the margin, not only the first
+   to take it (mqucifer/print-shop#440).
 
 Nothing here runs Orca or `load`: it reads readings, as the loop gives them.
 """
@@ -75,8 +80,10 @@ __all__ = [
     "Strategy",
     "choose",
     "gives_first",
+    "has_margin",
     "joint_of",
     "reaches",
+    "read_order",
     "stronger_at",
     "thin",
     "unchecked_margin",
@@ -536,12 +543,15 @@ class Strategy:
         return None
 
     def settled(self, candidate: Candidate, readings: Sequence[Reading],
-                defaults: Settings, exploring: bool = False) -> str:
+                defaults: Settings, exploring: bool = False, under_thin: bool = False) -> str:
         """Why the reads so far settle a candidate, so it isn't read; "" where they don't. One no
         stronger on every ordered setting than a known fail fails too, and one no lighter than a
         known pass passes too, all else the same. One `exploring` an open target (a thin margin,
         or a solid place's modifier) is read though it's no lighter than a pass: what's asked of
-        it is its margin, not whether it passes."""
+        it is its margin, not whether it passes. One `under_thin`, stronger than the lightest
+        pass where it gives first while that pass's margin is thin (mqucifer/print-shop#440), is
+        read though it's no lighter than a pass without the margin; a pass with it still settles
+        it, as the rule would recommend that pass first."""
         for reading in readings:
             other = reading.candidate
             if other.key() == candidate.key() or other.name == candidate.name:
@@ -550,18 +560,24 @@ class Strategy:
             if reading.fails and _no_stronger(candidate, other, defaults) and not same:
                 return (f"settled by {other.name}: it's no stronger than {other.name} on any "
                         f"setting, and {other.name} fails ({reading.why_not()[:200]})")
-            if reading.passes and not exploring and _no_stronger(other, candidate, defaults) \
-                    and not same:
+            if exploring or (under_thin and not has_margin(reading, self.thin_margin)):
+                continue
+            if reading.passes and _no_stronger(other, candidate, defaults) and not same:
                 return (f"settled by {other.name}: it's no lighter than {other.name} on any "
                         f"setting, and {other.name} passes")
         return ""
 
     def worth(self, time_s: int | None, grams: float | None,
-              readings: Sequence[Reading]) -> str:
+              readings: Sequence[Reading], under_thin: bool = False) -> str:
         """Why a candidate sliced to `time_s` and `grams` isn't worth a strength read against
-        the passes read so far; "" where it is."""
+        the passes read so far; "" where it is. `under_thin`, stronger than the lightest pass
+        where it gives first while that pass's margin is thin (mqucifer/print-shop#440), it's
+        weighed only against the passes with the margin: what's asked of it is margin, so a
+        thin pass it's heavier than doesn't drop it, while one with the margin, which the rule
+        would recommend first, does."""
         passing = [r for r in readings if r.passes and r.sliced is not None
-                   and r.sliced.time_s is not None and r.sliced.grams is not None]
+                   and r.sliced.time_s is not None and r.sliced.grams is not None
+                   and (not under_thin or has_margin(r, self.thin_margin))]
         if not passing or time_s is None or grams is None:
             return ""
         for p in passing:
@@ -683,6 +699,25 @@ def thin(reading: Reading, thin_margin: float = THIN_MARGIN) -> bool:
     return share is not None and share > 1.0 - thin_margin + NOISE
 
 
+def has_margin(reading: Reading, thin_margin: float = THIN_MARGIN) -> bool:
+    """Whether a pass has the margin the rule asks (`choose`): a worst figure against a limit,
+    leaving at least `thin_margin` of it, that a published test checks."""
+    return reading.passes and _share(reading) is not None and not thin(reading, thin_margin) \
+        and not unchecked_margin(reading)
+
+
+def read_order(rank: int | None, grams: float | None, time_s: int | None,
+               asked: int) -> tuple[float, ...]:
+    """Where a candidate sliced comes in the reads, where the budget can't read every one
+    (mqucifer/print-shop#440): by what most likely gains margin for each gram, which is the
+    model's to rank, so the model's rank first, the lowest first; then those it didn't rank,
+    the lightest first, then the quickest; and last the order they were asked in."""
+    if rank is not None:
+        return (0.0, float(rank), float(asked))
+    return (1.0, grams if grams is not None else math.inf,
+            float(time_s) if time_s is not None else math.inf, float(asked))
+
+
 def _region_key(region: Region) -> tuple[str, str, str]:
     return region.name, repr(region.shape), repr(region.settings)
 
@@ -786,8 +821,7 @@ def choose(readings: Sequence[Reading], thin_margin: float = THIN_MARGIN) -> Cho
                        why=f"{lightest.candidate.name} is the lightest pass; with no figure "
                            "against a limit there's no margin to weigh")
     need = _pct(thin_margin)
-    wide = [r for r in passing if _share(r) is not None and not thin(r, thin_margin)
-            and not unchecked_margin(r)]
+    wide = [r for r in passing if has_margin(r, thin_margin)]
     chosen = wide[0] if wide else most
     # Each pass lighter than the one chosen, and why it isn't: thin, no figure, or unchecked.
     lighter = []

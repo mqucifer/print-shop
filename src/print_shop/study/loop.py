@@ -28,7 +28,10 @@ with tools, as the print loop is (`setup.loop`, mqucifer/print-shop#129), never 
 
 **The model proposes inside a stated strategy** (`study.strategy`, mqucifer/print-shop#384):
 each candidate is sliced before its strength read, and one heavier and slower than a pass, or
-saving too little, is dropped without one; a solid pass, the part read solid under each case
+saving too little, is dropped without one, but under a thin margin one stronger where the thin
+pass gives first is read against the passes with the margin alone, and where the budget can't
+read every candidate sliced, the reads go by the model's rank, then the lightest first
+(mqucifer/print-shop#440); a solid pass, the part read solid under each case
 before any as-printed read and outside the budget, says where it gives first, near its surface
 or deep (`study.solid`, mqucifer/print-shop#403), and where an as-printed read's worst lies far
 from all of them, that's said and targeted too; a candidate may make stronger only what gives
@@ -76,7 +79,7 @@ from print_shop.bench.printed import Settings
 from print_shop.core.state import Orientation
 from print_shop.expert.client import CutOff, LLMConfig, Stopped, TimedOut, chat_with_tools
 from print_shop.setup.proposal import LoopCall
-from print_shop.slicer.regions import walls_depth
+from print_shop.slicer.regions import INFILL_LINES, infill_depth, walls_depth, walls_held
 from print_shop.study.candidate import (
     DEFAULTS,
     OWN,
@@ -122,6 +125,7 @@ from print_shop.study.strategy import (
     gives_first,
     joint_of,
     moves,
+    read_order,
     stronger_at,
     thin,
     unchecked_margin,
@@ -186,7 +190,8 @@ _SYSTEM = (
     "read; make stronger only what gives first, where it does, and anything lighter; a "
     "candidate the reads so far settle isn't read; between a pass and a fail on one setting, "
     "halve the gap; and the strength reads have a budget, so choose each because the last "
-    "pointed there. "
+    "pointed there, and rank what you queue past it: the reads go by your rank, then the "
+    "lightest first. "
     "Read where the part is stressed and which way, and choose candidates for that stress: a "
     "pattern is strongest along its lines (`published` says which way each runs and what the "
     "published tests give it), walls run along the outline, and a pull across the layers is "
@@ -199,7 +204,8 @@ _SYSTEM = (
     "readings as they land. Go on from what you read: where the trade-off is still open, read a "
     "candidate between. Where the lightest pass's worst figure is close to its limit (its "
     "margin thin), read a stronger candidate that targets what gives first in it, though it's "
-    "heavier; and put a modifier region at each place the solid pass found loaded, the most "
+    "heavier, each such candidate, not only the first; and put a modifier region at each place "
+    "the solid pass found loaded, the most "
     "loaded first: the study doesn't end while its budget has reads and one of these is open, "
     "and builds one itself where you recommend without. Once every candidate you queued has "
     "landed, `recommend` the pass the rule picks (the lightest with the margin it asks, else "
@@ -248,8 +254,10 @@ TOOLS: list[dict[str, Any]] = [
         "its own is walled round its own outline from every side, so it holds one wall for each "
         "two bead spacings of its depth in the part (a face mesh 1 mm deep holds 1): choose its "
         "depth (margin) and walls together. One asking more than it holds is refused before "
-        "it's sliced, saying what fits.",
-        {"why": _TEXT,
+        "it's sliced, saying what fits. Where the budget can't read every candidate queued, "
+        "each is sliced and the reads go by `rank` (1 first: what most likely gains margin for "
+        "each gram), then the lightest first.",
+        {"why": _TEXT, "rank": {"type": "integer", "minimum": 1},
          "settings": {"type": "object", "properties": _OWN, "additionalProperties": False},
          "wall_sequence": {"type": "string", "enum": list(WALL_SEQUENCES)},
          "turn": {"type": "array", "items": _NUMBER, "minItems": 3, "maxItems": 3},
@@ -797,6 +805,14 @@ class _State:
     #: (mqucifer/print-shop#433), by its key: the target in words, and the candidate's name, or
     #: why none could be built. Each is built once.
     built: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: Each candidate sliced and weighed that waits for a strength read where the budget may not
+    #: read every one, by its place in the reads (`strategy.read_order`); and the condition,
+    #: under `lock`, that a gate or a read's end notifies (mqucifer/print-shop#440).
+    asking: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    ready: threading.Condition = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.ready = threading.Condition(self.lock)
 
     def done(self) -> list[Reading]:
         """The readings read through, in the candidates' order."""
@@ -883,15 +899,17 @@ def _only(reading: Reading, cases: set[str]) -> Reading:
                    reading.ruled_out, reading.skipped)
 
 
-def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
+def _aims(part: StudyPart, state: _State, done: list[Reading] | None = None
+          ) -> list[GivesFirst]:
     """What gives first, as the strategy targets it, each once.
 
     Where the solid pass named places (`study.solid`): each of them; each as-printed read's
     worst, under the cases the solid pass answered, that lies far from all of them, or at one
     but of the other kind, where the as-printed kind chooses what targets that place, each said
     (`state.disagree`); and under each case it had no answer under, as before it. As before it,
-    and where it named none: in the defaults' reading, and in each read since that fails."""
-    done = state.done()
+    and where it named none: in the defaults' reading, and in each read since that fails. Of
+    `done`, the readings read through, where they're in hand: else the state's own."""
+    done = state.done() if done is None else done
     own, joints, others = _placing(part, state)
     named = list(state.solid.places) if state.solid is not None else []
     unread = set(state.solid.unread()) if state.solid is not None and named else set()
@@ -952,38 +970,104 @@ def _aims(part: StudyPart, state: _State) -> list[GivesFirst]:
     return [relabelled.get(id(p), p) for p in named] + extra
 
 
+#: What a candidate waiting for its strength read says where the study ends first.
+ENDED_FIRST = "the study ended before its strength read"
+
+
 def _gate(loop: StudyLoop, part: StudyPart, state: _State) -> Gate:
     """Whether a candidate, sliced, gets its strength read: not where the reads so far settle
     it, nor where it's heavier and slower than a pass or saves too little against the best, nor
-    past the budget (`study.strategy`). Judged against the readings read through, in the reads'
-    threads, under the state's lock, so the budget is never overrun."""
+    past the budget (`study.strategy`). Under a thin margin, one stronger than the thin pass
+    where it gives first is weighed only against the passes with the margin
+    (mqucifer/print-shop#440). Where the budget may not read every candidate queued, the reads
+    go by the model's rank, then the lightest first (`strategy.read_order`): one waits while a
+    candidate still to be sliced may come before it, and isn't read where those before it take
+    every read left. Judged against the readings read through, in the reads' threads, under the
+    state's lock, so the budget is never overrun."""
+
+    def weighed(candidate: Candidate, sliced: Sliced, reads: bool, strategy: Strategy) -> str:
+        """Why the reads so far drop it, under the lock; "" where they don't."""
+        if candidate.name == DEFAULTS:
+            return ""
+        done = [r for r in state.readings if r.candidate.name in state.finished]
+        # What's read before costs no strength read: only one that would is weighed. One queued
+        # to take an open target is read though it's heavier than a pass: what's asked of it is
+        # its margin (mqucifer/print-shop#433). And under a thin margin, so is one stronger
+        # than the thin pass where it gives first, but against a pass with the margin
+        # (mqucifer/print-shop#440).
+        exploring = bool(candidate.explores)
+        try:
+            under_thin = not exploring and bool(_thin_explores(loop, part, state, candidate,
+                                                               done))
+        except Exception:  # noqa: BLE001 - where it can't be told, it's weighed as any is
+            under_thin = False
+        return (strategy.settled(candidate, done, part.defaults, exploring, under_thin)
+                or (strategy.worth(sliced.time_s, sliced.grams, done, under_thin)
+                    if reads and not exploring else ""))
 
     def gate(candidate: Candidate, sliced: Sliced, reads: bool) -> str:
-        with state.lock:
-            state.gated.add(candidate.name)
-            strategy = loop.strategy
-            if strategy is None or not part.cases:
-                state.reads_made += int(reads)
-                return ""
-            done = [r for r in state.readings if r.candidate.name in state.finished]
-            if candidate.name != DEFAULTS:
-                # What's read before costs no strength read: only one that would is weighed. One
-                # queued to take an open target is read though it's heavier than a pass: what's
-                # asked of it is its margin (mqucifer/print-shop#433).
-                exploring = bool(candidate.explores)
-                why = (strategy.settled(candidate, done, part.defaults, exploring)
-                       or (strategy.worth(sliced.time_s, sliced.grams, done)
-                           if reads and not exploring else ""))
-                if why:
+        name = candidate.name
+        with state.ready:
+            try:
+                strategy = loop.strategy
+                if strategy is None or not part.cases:
+                    state.reads_made += int(reads)
+                    return ""
+                if why := weighed(candidate, sliced, reads, strategy):
                     return why
-            if reads:
-                if state.reads_made >= strategy.most_reads:
-                    return (f"its strength read would be past the budget of "
-                            f"{strategy.most_reads}, all spent")
-                state.reads_made += 1
-            return ""
+                if not reads:
+                    return ""
+                asked = next((k for k, r in enumerate(state.readings)
+                              if r.candidate.name == name), len(state.readings))
+                place = read_order(candidate.rank, sliced.grams, sliced.time_s, asked)
+                state.asking[name] = place
+                seen = len(state.finished)
+                while True:
+                    left = strategy.most_reads - state.reads_made
+                    if left <= 0:
+                        return (f"its strength read would be past the budget of "
+                                f"{strategy.most_reads}, all spent")
+                    if state.cancel.is_set():
+                        return ENDED_FIRST
+                    if len(state.finished) != seen:
+                        # A reading landed while it waited: it may settle it now.
+                        seen = len(state.finished)
+                        if why := weighed(candidate, sliced, reads, strategy):
+                            return why
+                    before = sorted((p, n) for n, p in state.asking.items() if p < place)
+                    unsliced = [r.candidate for r in state.readings
+                                if r.candidate.name not in state.finished
+                                and r.candidate.name not in state.gated
+                                and r.candidate.name not in state.asking
+                                and r.candidate.name not in (name, DEFAULTS)]
+                    may = [c for c in unsliced if _may_come_before(c, place, state)]
+                    if len(before) + len(may) < left:
+                        state.reads_made += 1
+                        return ""
+                    if not may:
+                        took = ", ".join(n for _, n in before[:left])
+                        return (f"the budget's last {left} strength "
+                                f"read{'s' if left != 1 else ''} went to {took}, read before it "
+                                "by the model's rank, then the lightest first: the budget of "
+                                f"{strategy.most_reads} held no more")
+                    state.ready.wait(timeout=1.0)
+            finally:
+                state.gated.add(name)
+                state.asking.pop(name, None)
+                state.ready.notify_all()
 
     return gate
+
+
+def _may_come_before(candidate: Candidate, place: tuple[float, ...], state: _State) -> bool:
+    """Whether a candidate not yet sliced may come before `place` in the reads: one the model
+    ranked, by its rank; one it didn't, before one it didn't either, as its grams aren't known
+    yet."""
+    asked = next((k for k, r in enumerate(state.readings)
+                  if r.candidate.name == candidate.name), len(state.readings))
+    if candidate.rank is not None:
+        return read_order(candidate.rank, None, None, asked) < place
+    return place[0] > 0
 
 
 def _joints(part: StudyPart, whose: str | None) -> list[Any]:
@@ -1116,26 +1200,63 @@ def _all_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Targe
     strategy = loop.strategy
     if strategy is None or not part.cases:
         return []
-    aims = _aims(part, state)
+    done = state.done()
+    aims = _aims(part, state, done)
     found = [_Target("modifier at " + (str(a.at) if a.at is not None else a.joint), "modifier",
                      a.share, (a,))
              for a in aims if a.solid and a.share >= strategy.modifier_at - NOISE
              and (a.at is not None or bool(a.joint))]
-    lightest = choose(state.done(), strategy.thin_margin).lightest
-    if lightest is not None and thin(lightest, strategy.thin_margin):
-        own, joints, others = _placing(part, state)
-        first = gives_first(lightest, own, joints, part.name, others)
-        if first is not None:
-            near = tuple(a for a in aims if a.solid and a.part == first.part and (
-                (a.at is not None and first.at is not None
-                 and math.dist(a.at, first.at) <= PLACE_MM)
-                or (bool(a.joint) and bool(first.joint)
-                    and joint_of(a.joint) == joint_of(first.joint))))
-            worst = lightest.worst
-            assert worst is not None
-            found.append(_Target(f"thin {lightest.candidate.name}", "thin", worst.share,
-                                 (first, *near), lightest))
+    if (target := _thin_target(loop, part, state, done, aims)) is not None:
+        found.append(target)
     return sorted(found, key=lambda t: -t.share)
+
+
+def _thin_target(loop: StudyLoop, part: StudyPart, state: _State, done: list[Reading],
+                 aims: list[GivesFirst] | None = None) -> _Target | None:
+    """Where the lightest pass of `done` is thin, a stronger read at what gives first in it and
+    the solid pass's places there: None where it isn't, or nothing gives first in it."""
+    strategy = loop.strategy
+    if strategy is None:
+        return None
+    lightest = choose(done, strategy.thin_margin).lightest
+    if lightest is None or not thin(lightest, strategy.thin_margin):
+        return None
+    own, joints, others = _placing(part, state)
+    first = gives_first(lightest, own, joints, part.name, others)
+    if first is None:
+        return None
+    aims = _aims(part, state, done) if aims is None else aims
+    near = tuple(a for a in aims if a.solid and a.part == first.part and (
+        (a.at is not None and first.at is not None
+         and math.dist(a.at, first.at) <= PLACE_MM)
+        or (bool(a.joint) and bool(first.joint)
+            and joint_of(a.joint) == joint_of(first.joint))))
+    worst = lightest.worst
+    assert worst is not None
+    return _Target(f"thin {lightest.candidate.name}", "thin", worst.share, (first, *near),
+                   lightest)
+
+
+def _thin_explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate,
+                   done: list[Reading]) -> str:
+    """Under a thin margin, how `candidate` is stronger than the thin pass where it gives first,
+    in words (mqucifer/print-shop#440): whether or not another candidate took that target
+    first, it's read though it's heavier than a pass without the margin. "" where the lightest
+    pass isn't thin, or it isn't stronger there."""
+    if loop.strategy is None or not part.cases or candidate.name == DEFAULTS:
+        return ""
+    target = _thin_target(loop, part, state, done)
+    if target is None or target.base is None:
+        return ""
+    base = target.base.candidate
+    if candidate.name == base.name:
+        return ""
+    found = stronger_at(candidate, base, part.defaults, target.aims, _holds(part, candidate),
+                        part.may_turn and len(part.shaper.poses) > 1)
+    if not found:
+        return ""
+    return (f"stronger than {base.name}, the lightest pass, its worst at "
+            f"{100 * target.share:.0f}% of its limit, where it gives first: {'; '.join(found)}")
 
 
 def _targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
@@ -1158,13 +1279,21 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
     """What the study builds for a target, each in words and how it's made under a name, in
     the order it's tried: that place's region, walls +2 near the surface or infill +10 points
     deep, and the other where the first can't be; at a thin pass, the same on the whole part,
-    or round the joint where a joint gives first."""
+    or round the joint where a joint gives first. A region asking infill is made deep enough in
+    the part for Orca to build it as asked (`regions.infill_depth`), or isn't made, and the
+    walls are asked in its place; a region asking walls asks what its depth holds, where that's
+    more than the base's own, as a region too shallow for infill is too shallow for 2 more
+    walls than the part's (mqucifer/print-shop#440)."""
     thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
     base = target.base or choose(state.done(), thin_margin).lightest or state.readings[0]
     own = base.candidate.settings.over(part.defaults)
     first = target.aims[0]
     changes: list[tuple[str, float]] = []
     walls, dense = int(own.walls or 0), float(own.infill or 0)
+    width = float(part.defaults.line_width or 0.45)
+    height = float(part.defaults.layer_height or 0.2)
+    # The depth a region of infill needs: past the base's own walls, room for its lines.
+    room = infill_depth(walls, width, height)
     if walls < WALLS[1]:
         changes.append(("walls", min(walls + MORE_WALLS, WALLS[1])))
     if dense < infill.MOST:
@@ -1182,13 +1311,26 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
 
     def region(setting: str, value: float, item: dict[str, Any]) -> Callable[[str], Candidate]:
         def make(name: str) -> Candidate:
-            asked = int(value) if setting == "walls" else value
+            asked: float = int(value) if setting == "walls" else value
             args: dict[str, Any] = {"settings": base.candidate.settings.given(),
                                     "turn": list(base.candidate.turn),
                                     "regions": [{**item, setting: asked}]}
             if base.candidate.wall_sequence:
                 args["wall_sequence"] = base.candidate.wall_sequence
-            return part.shaper.candidate(name, args)
+            if setting == "walls":
+                # As many as its depth holds, up to those asked: more than the base's own, or
+                # it isn't stronger there.
+                held = _walls_held(part, part.shaper.candidate(name, {
+                    **args, "regions": [{**item, "infill": float(dense or infill.LEAST)}]}))
+                if held is not None and held < asked:
+                    if held <= walls:
+                        raise ValueError(f"its region holds {held} wall{'s' if held != 1 else ''}"
+                                         f" of its own, no more than the part's {walls}")
+                    args["regions"] = [{**item, setting: held}]
+            made = part.shaper.candidate(name, args)
+            if setting == "infill":
+                _infill_room(part, made, room, walls)
+            return made
         return make
 
     found: list[tuple[str, Callable[[str], Candidate]]] = []
@@ -1201,9 +1343,7 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
             found.append((f"{on} with {said} on the whole part", whole(setting, value)))
             continue
         if named:
-            depth = walls_depth(int(value), float(part.defaults.line_width or 0.45),
-                                float(part.defaults.layer_height or 0.2)) \
-                if setting == "walls" else 0.0
+            depth = walls_depth(int(value), width, height) if setting == "walls" else room
             margin = min(max(JOINT_MARGIN_MM, math.ceil(10 * depth + 5) / 10), 20.0)
             found.append((f"{on} with a region round {', '.join(named)}, {said}", region(
                 setting, value, {"joints": named, "margin": margin})))
@@ -1214,6 +1354,50 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
                               setting, value, {"name": f"study-{len(state.built) + 1}",
                                                "cylinder": cylinder})))
     return found
+
+
+def _walls_held(part: StudyPart, candidate: Candidate) -> int | None:
+    """The fewest walls of their own any of a candidate's regions holds, by its depth in the part
+    (`regions.walls_held`): None where none is read."""
+    from print_shop.slicer.regions import Pose
+
+    layers = Pose.of(part.shaper.mesh, candidate.turn).layers()
+    if layers is None:
+        return None
+    found = [walls_held(part.shaper.mesh, r, layers, part.shaper.folder,
+                        float(part.defaults.line_width or 0.45),
+                        float(part.defaults.layer_height or 0.2)) for r in candidate.regions]
+    held = [d.holds for d in found if d is not None]
+    return min(held) if held else None
+
+
+def _infill_room(part: StudyPart, candidate: Candidate, room: float, walls: int) -> None:
+    """Whether each of the study's own regions asking infill lies `room` deep in the part, as
+    `walls_held` reads its section (mqucifer/print-shop#440): shallower, Orca lays the part's
+    walls through most of it and too little or no infill, so the candidate would fail as not as
+    sliced, or its infill go unread.
+
+    Raises:
+        ValueError: Naming the region, its depth and the depth it needs.
+    """
+    from print_shop.slicer.regions import Pose
+
+    layers = Pose.of(part.shaper.mesh, candidate.turn).layers()
+    if layers is None:
+        raise ValueError("its pose stands no own axis up, so its regions' depth can't be read")
+    width = float(part.defaults.line_width or 0.45)
+    height = float(part.defaults.layer_height or 0.2)
+    for region in candidate.regions:
+        if region.settings.infill is None:
+            continue
+        depth = walls_held(part.shaper.mesh, region, layers, part.shaper.folder, width, height)
+        if depth is None or depth.depth_mm < room:
+            deep = (f"{depth.depth_mm:.2f} mm deep in the part" if depth is not None
+                    else "holds none of the part")
+            raise ValueError(
+                f"region {region.name} {deep}, where infill of its own needs {room:.2f} mm: the "
+                f"part's {walls} walls and {INFILL_LINES} lines' width past them, or Orca can't "
+                "build it as asked")
 
 
 def _round(part: StudyPart, at: tuple[float, float, float],
@@ -1683,20 +1867,30 @@ def _queue(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate
         # An open target it takes reads it though it's no lighter than a pass, or saves too
         # little (mqucifer/print-shop#433); what it makes stronger is still what gives first.
         candidate = replace(candidate, aim=aim, explores=_explores(loop, part, state, candidate))
-        if why := strategy.settled(candidate, state.done(), part.defaults,
-                                   bool(candidate.explores)):
+        done = state.done()
+        # Under a thin margin, so does any stronger than the thin pass where it gives first,
+        # against a pass without the margin (mqucifer/print-shop#440).
+        thin_said = "" if candidate.explores else _thin_explores(loop, part, state, candidate,
+                                                                 done)
+        if why := strategy.settled(candidate, done, part.defaults, bool(candidate.explores),
+                                   bool(thin_said)):
             raise ValueError(f"not read, as it's {why}")
         with state.lock:
             waiting = [n for n in state.pending if n not in state.gated]
             made = state.reads_made
-        if made + len(waiting) >= strategy.most_reads:
-            if waiting:
-                raise _Spent(
-                    f"the budget of {strategy.most_reads} strength reads is held: {made} made, "
-                    f"and {', '.join(waiting)} not yet sliced, which may take the rest. `wait` "
-                    "for them: one the strategy drops gives its read back")
+        if made >= strategy.most_reads:
             raise _Spent(f"the budget of {strategy.most_reads} strength reads is spent: "
                          f"recommend {_by_rule(loop, state)}")
+        ranked = ""
+        if made + len(waiting) >= strategy.most_reads:
+            # Sliced, as every candidate is; its read is weighed with the others' as each is
+            # sliced, by the model's rank, then the lightest first (mqucifer/print-shop#440).
+            ranked = (f"the {strategy.most_reads - made} strength reads left are fewer than the "
+                      f"candidates queued ({', '.join([*waiting, candidate.name])}): each is "
+                      "sliced, and the reads go by your rank, then the lightest first; the rest "
+                      "are sliced only")
+    else:
+        thin_said = ranked = ""
     state.own += 1
     reading = Reading(candidate)
     state.readings.append(reading)
@@ -1713,9 +1907,11 @@ def _queue(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate
                 reading.ruled_out = found.ruled_out
                 reading.cases, reading.sliced = found.cases, found.sliced
         finally:
-            with state.lock:
+            with state.ready:
                 state.finished.add(name)
                 state.gated.add(name)
+                # A candidate waiting for its read may come next, or be settled by this one.
+                state.ready.notify_all()
             state.landed.put(name)
 
     state.pending[name] = state.reads.submit(read)
@@ -1725,6 +1921,11 @@ def _queue(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate
     if candidate.explores:
         notes.append(f"  it takes what's open, so it's read though it's heavier: "
                      f"{candidate.explores}")
+    elif thin_said:
+        notes.append(f"  it's {thin_said}, so it's read though it's heavier than a pass without "
+                     "the margin")
+    if ranked:
+        notes.append(f"  {ranked}")
     return "\n".join([
         f"queued {name}: {candidate.said()}", *notes,
         f"Reading or queued: {', '.join(state.pending)}, within the host's budget "

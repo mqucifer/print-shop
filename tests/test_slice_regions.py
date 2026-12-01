@@ -665,6 +665,32 @@ def test_a_mesh_region_round_the_hole_rings_it_with_walls(
     assert result.time_added_s is not None and result.time_added_s > 0
 
 
+@pytest.mark.slicer
+@needs_orca
+@pytest.mark.parametrize("infill", [25.0, 60.0])
+def test_a_ring_as_deep_as_infill_needs_lays_it_as_asked_and_a_shallow_one_doesnt(
+    tmp_path: Path, infill: float
+) -> None:
+    """mqucifer/print-shop#440: a ring round the hole asking infill of its own and no walls,
+    `infill_depth` deep past the bar's own 2 walls, lays what it asks; 1.5 mm deep, Orca lays
+    the part's walls through it and no infill the reader can read as asked."""
+    from print_shop.ingest.orientation import read_part as read_mesh  # noqa: PLC0415
+    from print_shop.slicer.regions import infill_depth, walls_held  # noqa: PLC0415
+
+    deep = infill_depth(2, 0.45, 0.2)
+    for depth, asked in ((deep, True), (1.5, False)):
+        folder = tmp_path / f"{depth:g}"
+        stl = bar(folder)
+        printed = read({"regions": [{"name": "ring", "cylinder": {
+            "at": [*HOLE, -1], "axis": "z", "radius": 3 + depth, "length": 12},
+            "infill": infill}]})
+        held = walls_held(read_mesh(stl), printed.regions[0], "z", folder, 0.45, 0.2)
+        assert held is not None and held.depth_mm == pytest.approx(depth, abs=0.05)
+        result = slice_regions(stl, printed, STORE_PROFILES, folder / "out")
+        said = next(s for s in result.regions[0].said if s.name == "infill")
+        assert (said.verdict == "as asked") is asked, (depth, said.read, said.verdict)
+
+
 def _script() -> Any:
     import importlib.util  # noqa: PLC0415
 

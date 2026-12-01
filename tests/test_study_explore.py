@@ -3,7 +3,10 @@ thin margin leads to a stronger read at what gives first, though it's heavier; e
 solid pass found at `MODIFIER_AT` of its limit or more gets a modifier read, the model's or the
 study's own; the study doesn't end with reads left in its budget and a target open; and the
 review shows the lightest pass and the pass with the most margin side by side, recommending by
-the rule.
+the rule. And (mqucifer/print-shop#440): under a thin margin every candidate stronger where the
+thin pass gives first is read, not only the first to take it, while a wide margin drops it as
+before; the reads go by the model's rank, then the lightest, where the budget can't take every
+candidate; and the study's own infill region is deep enough, or asks walls.
 
 Every reading here is made up: the bar of `test_slice_regions.py`, a fake Orca
 (`test_study_strategy.slicing`), a fake as-printed `load` (`test_study_strategy.Loading`) and a
@@ -462,3 +465,174 @@ def test_the_studys_own_modifier_lies_along_the_layers_of_the_pose_it_builds_on(
     (region,) = made.regions
     assert made.turn == turn and region.shape.axis == (0.0, 1.0, 0.0)  # type: ignore[union-attr]
     assert region.contains(DEEP)
+
+
+# --------------------------------------------------------------------------
+# Under a thin margin, every stronger candidate is read; the study's own regions are deep
+# enough; and the reads go by rank, then the lightest (mqucifer/print-shop#440)
+# --------------------------------------------------------------------------
+
+
+def _thin_core(strategy: Strategy | None = None) -> StudyLoop:
+    """The defaults' core at 90% of its limit, thin. c1, denser at 16%, takes the thin target
+    and reads thin too; then c2 asks grid at 20%, heavier and slower than the defaults, a pass,
+    and targets the core that gives first in them."""
+    return StudyLoop(strategy=strategy or Strategy(), least_own=1, chat=Script(
+        ("read", {"why": "denser", "settings": {"infill": 16}}), ("wait", {}),
+        ("read", {"why": "across the layers, grid", "settings": {"pattern": "grid",
+                                                                 "infill": 20}}),
+        ("wait", {}),
+        ("recommend", {"candidate": "c2", "reason": "the margin"}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"})))
+
+
+def test_under_a_thin_margin_a_heavier_grid_at_the_core_is_read_after_another_took_it(
+    part: StudyPart,
+) -> None:
+    """mqucifer/print-shop#440: a real part's study read one stronger candidate, then dropped
+    the model's grid candidates at its core as heavier and slower than the defaults, a pass.
+    Here c1 takes the thin target first; c2, grid at 20%, is read though it's heavier than the
+    defaults, whose margin is thin, and gives the margin the rule recommends."""
+    loading = _with(part, skin=0.6, core=13.5)
+    result = run(_thin_core(), part)
+    base, c1, c2 = (_named(result, n) for n in (DEFAULTS, "c1", "c2"))
+    assert thin(base) and base.passes and c1.candidate.explores and thin(c1)
+    assert c2.candidate.explores == "", "the thin target was taken by c1"
+    heavier, lighter = c2.sliced, base.sliced
+    assert heavier is not None and lighter is not None
+    assert heavier.grams is not None and lighter.grams is not None
+    assert heavier.time_s is not None and lighter.time_s is not None
+    assert heavier.grams > lighter.grams and heavier.time_s > lighter.time_s
+    assert not c2.skipped and "c2" in _read(loading), "read though it's heavier"
+    assert c2.passes and not thin(c2)
+    queued = next(c.result for c in result.calls if c.result.startswith("queued c2"))
+    assert "it's stronger than defaults, the lightest pass, its worst at 90% of its limit, " \
+        "where it gives first: infill 15 to 20; pattern rectilinear to grid, so it's read " \
+        "though it's heavier than a pass without the margin" in queued
+    assert result.recommended == "c2"
+
+
+def test_with_a_wide_margin_the_same_grid_is_dropped_as_before(part: StudyPart) -> None:
+    """The same study where the defaults' margin isn't thin (`thin_margin` 5%): c1, no lighter
+    than the defaults, a pass, is refused as settled before it's sliced, and c2, grid at 20%,
+    heavier and slower than the defaults, is sliced and dropped without a strength read."""
+    loading = _with(part, skin=0.6, core=13.5)
+    result = run(_thin_core(Strategy(thin_margin=0.05)), part)
+    settled = _refused(result)[0]
+    assert settled.startswith("refused: not read, as it's settled by defaults: it's no lighter")
+    grid = _named(result, "c1")
+    assert grid.candidate.settings.pattern == "grid", "16% refused, the grid is the first queued"
+    assert grid.skipped.startswith("heavier and slower than defaults, which passes")
+    assert _read(loading) == {DEFAULTS}
+    assert result.recommended == DEFAULTS
+
+
+def test_under_a_thin_margin_a_pass_with_the_margin_still_drops_a_heavier_one(
+    part: StudyPart,
+) -> None:
+    """Grid at 20% passes with the margin. After it, stronger at the core than the thin defaults
+    too: grid at 30%, no lighter than it, is settled by it before it's sliced; and grid at 30%
+    at another angle, which it doesn't settle, is heavier and slower than it, so dropped. The
+    rule would recommend the 20% first."""
+    loading = _with(part, skin=0.6, core=13.5)
+    result = run(StudyLoop(least_own=1, chat=Script(
+        ("read", {"why": "grid", "settings": {"pattern": "grid", "infill": 20}}), ("wait", {}),
+        ("read", {"why": "grid, denser", "settings": {"pattern": "grid", "infill": 30}}),
+        ("read", {"why": "grid, denser, turned", "settings": {
+            "pattern": "grid", "infill": 30, "infill_angle": 0}}),
+        ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "the margin"}))), part)
+    (settled,) = _refused(result)
+    assert settled.startswith("refused: not read, as it's settled by c1: it's no lighter than "
+                              "c1 on any setting, and c1 passes")
+    c1, c2 = _named(result, "c1"), _named(result, "c2")
+    assert c1.passes and not thin(c1)
+    assert c2.candidate.settings.infill_angle == 0
+    assert c2.skipped.startswith("heavier and slower than c1, which passes")
+    assert "c2" not in _read(loading)
+
+
+def test_reads_go_by_the_models_rank_then_the_lightest_where_the_budget_cant_take_every_one(
+    part: StudyPart,
+) -> None:
+    """A budget of 3: the defaults' and two more, for three candidates queued at once. Each is
+    sliced. c2, ranked 1, is read though it's the heaviest; of the two unranked, c3, the
+    lighter, is read and c1 isn't. c3 fails and c2's margin is thin, so the rule recommends the
+    defaults."""
+    loading = _with(part, skin=0.6, core=11.0)
+    result = run(StudyLoop(strategy=Strategy(most_reads=3), chat=Script(
+        ("read", {"why": "lighter", "settings": {"infill": 11}}),
+        ("read", {"why": "a little lighter, most likely to keep the margin", "rank": 1,
+                  "settings": {"infill": 13}}),
+        ("read", {"why": "lightest", "settings": {"infill": 10}}),
+        ("wait", {}), ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the rule's"}))), part)
+    c1, c2, c3 = (_named(result, n) for n in ("c1", "c2", "c3"))
+    assert c2.candidate.rank == 1 and c1.candidate.rank is None
+    assert all(r.sliced is not None for r in (c1, c2, c3)), "each is sliced"
+    assert _read(loading) == {DEFAULTS, "c2", "c3"}
+    assert "budget" in c1.skipped and not c1.passes
+    assert c3.fails and c2.passes
+    queued = next(c.result for c in result.calls if c.result.startswith("queued c3"))
+    assert "the 2 strength reads left are fewer than the candidates queued (c1, c2, c3)" in queued
+    assert result.strength_reads == 3 and result.recommended == DEFAULTS
+
+
+def _wall(tmp_path: Path, thick: float) -> StudyPart:
+    """A wall 80 mm long, `thick` across and 20 mm tall, standing on its end: made up."""
+    import trimesh
+
+    body = trimesh.creation.box((80.0, thick, 20.0))
+    body.apply_translation((40.0, thick / 2, 10.0))
+    folder = tmp_path / "wall"
+    folder.mkdir(parents=True, exist_ok=True)
+    stl = folder / "wall.stl"
+    body.export(stl)
+    shaper = Shaper(read_part(stl), folder / "meshes")
+    return StudyPart(name="wall", stl=stl, turn=AXIS_ALIGNED[0], cases=CASES, shaper=shaper,
+                     slicing=slicing([]), loading=lambda *a: {}, defaults=OWN,
+                     material=MATERIALS["petg"], workdir=folder / "study" / "candidates")
+
+
+@pytest.mark.parametrize("thick,asks", [(2.5, ("walls", 3.0)), (6.0, ("infill", 25.0))],
+                         ids=["too-shallow-for-infill", "deep-enough"])
+def test_the_studys_own_infill_region_is_deep_enough_or_asks_walls(
+    tmp_path: Path, thick: float, asks: tuple[str, float],
+) -> None:
+    """The solid pass's core place in a wall `thick` across, deep: the study builds infill +10
+    points there first. A region 2.5 mm across in the part is under the 2.62 mm infill of its
+    own needs past the part's 2 walls (`regions.infill_depth`), as a 2 mm ring round the bar's
+    hole laid 34% where 25% was asked (Orca 2.4.2): so it isn't made, and the region asks the
+    walls it holds, 3, more than the part's 2. In a wall 6 mm across, its infill is made."""
+    from print_shop.slicer.regions import infill_depth
+    from print_shop.study.loop import _proposals, _State, _Target
+    from print_shop.study.solid import SOLID
+    from print_shop.study.strategy import GivesFirst
+
+    assert infill_depth(2, 0.45, 0.2) == 2.62
+    part = _wall(tmp_path, thick)
+    base = _figured(DEFAULTS, 20, [0.5])
+    state = _State(readings=[base], calls=[])
+    state.finished.add(DEFAULTS)
+    place = GivesFirst(SOLID, "core", "along", "standing", 0.8, "one", (40.0, thick / 2, 10.0),
+                       solid=True)
+    made: list[Candidate] = []
+    refused: list[str] = []
+    for said, make in _proposals(StudyLoop(chat=Script()), part, state,
+                                 _Target("modifier at core", "modifier", 0.8, (place,))):
+        try:
+            made.append(make(f"c{len(made) + 1}"))
+        except ValueError as exc:
+            refused.append(f"{said}: {exc}")
+    first = made[0]
+    (region,) = first.regions
+    setting, value = asks
+    assert getattr(region.settings, setting) == value
+    other = "infill" if setting == "walls" else "walls"
+    assert getattr(region.settings, other) is None
+    if setting == "walls":
+        (why,) = refused
+        assert "infill 25" in why and "where infill of its own needs 2.62 mm: the part's 2 " \
+            "walls and 4 lines' width past them" in why
+    else:
+        assert not refused

@@ -108,6 +108,7 @@ __all__ = [
     "band",
     "degrees_said",
     "fit_of",
+    "infill_depth",
     "settings_of",
     "slice_regions",
     "stop_slicing",
@@ -469,6 +470,25 @@ def walls_depth(walls: int, width_mm: float, height_mm: float) -> float:
     while _held(depth, spacing, width_mm) < walls:
         depth = round(depth + 0.01, 2)
     return depth
+
+
+#: The line widths a region asking infill of its own needs past the part's walls, for Orca to
+#: build its infill as asked (mqucifer/print-shop#440).
+INFILL_LINES = 4
+
+
+def infill_depth(walls: int, width_mm: float, height_mm: float) -> float:
+    """The least depth in the part, to a hundredth of a mm, of a region that asks infill of its
+    own and no walls: the part's own `walls`, by bead spacing (`as_printed.wall_thickness`),
+    then `INFILL_LINES` line widths for its infill.
+
+    Read off Orca 2.4.2 on the bar of `tests/test_slice_regions.py`, with the store's 2 walls of
+    0.45 mm lines at 0.2 mm (this rule's 2.62 mm), each region asking 25% and 60%: a strip
+    along a face, a ring round the hole and a mesh of the faces round a corner, each 1.5 mm
+    deep, laid no infill the reader could read; at 2 mm the ring laid 34% where 25% was asked;
+    from 2.5 mm each laid what was asked, within the reader's tolerance."""
+    return round(wall_thickness(walls, width_mm, height_mm) + INFILL_LINES * width_mm + 0.005,
+                 2)
 
 
 def _up_mesh(mesh: trimesh.Trimesh, layers: str) -> trimesh.Trimesh:
