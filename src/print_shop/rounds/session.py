@@ -234,10 +234,11 @@ class Limits:
     # (mqucifer/print-shop#417). On a design run `done` was refused the same way several times
     # running, each refusal's next steps lost to the compaction after it.
     done_stuck: int = 3
-    # This many compactions within this many calls end the run `thrashing`: the context, not
-    # the steps, is what runs out. The issue's stated rate, 3 in 20 calls.
+    # This many compactions in a row with no progress between them end the run `thrashing`: the
+    # context, not the steps, is what runs out. A rate alone would end good runs: on the
+    # operator's count, many past runs, approved ones among them, compacted often while they
+    # built.
     thrash_compactions: int = 3
-    thrash_calls: int = 20
     # New conversations from the record, each after one that wouldn't fit.
     restarts: int = 50
     # A failed call is tried this many times more before the run ends on it.
@@ -357,7 +358,7 @@ class Session:
     # Where this conversation's compaction notes are, so only the latest stays whole.
     notes_at: list[int] = field(default_factory=list)
     # Asked before each call whether the run's own limits end it here: the run's, for an ask
-    # drafted and never sent (mqucifer/print-shop#410), and for compactions past their rate
+    # drafted and never sent (mqucifer/print-shop#410), and for compactions with no progress
     # (mqucifer/print-shop#417). None goes on.
     due: Callable[[], Ending | None] | None = None
     # Given each tool reply before it's kept, for what it leads with when the model is stuck: the

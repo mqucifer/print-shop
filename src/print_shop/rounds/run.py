@@ -100,8 +100,8 @@ WAITING = ("questions", "ask", MET)
 #: A drafted ask past its limit unsent, in calls or compactions (`Limits.ask_unsent_calls`,
 #: mqucifer/print-shop#410).
 ASK_UNSENT = "ask_unsent"
-#: The same `done` refusal `Limits.done_stuck` times running, and compactions faster than
-#: `Limits.thrash_compactions` in `thrash_calls` calls (mqucifer/print-shop#417).
+#: The same `done` refusal `Limits.done_stuck` times running, and `Limits.thrash_compactions`
+#: compactions in a row with no progress between them (mqucifer/print-shop#417).
 DONE_STUCK = "done_stuck"
 THRASHING = "thrashing"
 #: Said under each of `done`'s own refusals, and in the note that keeps the last one: its
@@ -329,8 +329,14 @@ class State:
     # resume starts `times` again. It leads every compaction's note and a conversation started
     # again from the record (mqucifer/print-shop#417).
     done_refused: dict[str, Any] | None = None
-    # The call a resume came before: compactions before it don't count toward `thrashing`.
-    thrash_from: int = 0
+    # The last call that made progress, and what it's read from, for `thrashing`
+    # (mqucifer/print-shop#417): a part file written, a need settled or changed, a stop sent or
+    # answered, or `done` with new arguments. A resume counts. `progress_key` is the needs and
+    # the stops' counts as they stood, and `progress_files` each part file as `descriptions.seen`
+    # keeps it.
+    progress_at: int = 0
+    progress_key: str = ""
+    progress_files: dict[str, list[Any]] = field(default_factory=dict)
 
 
 def repository_version() -> tuple[str, bool]:
@@ -561,7 +567,7 @@ class Run:
         # (mqucifer/print-shop#192).
         self.session.stage_open = self.stage_open
         # A drafted ask that isn't sent ends the run, past its limit (mqucifer/print-shop#410), and
-        # so do compactions past their rate (mqucifer/print-shop#417).
+        # so do compactions with no progress between them (mqucifer/print-shop#417).
         self.session.due = self.due
 
     # Starting and going on
@@ -658,6 +664,7 @@ class Run:
         if glass_lips:
             run.session._record("glass_lips", by="start", at_call=0, **glass_lips)
         run._give_lessons()
+        run._progress_seed()
         run.save()
         run._listen()
         run.session.begin(
@@ -770,6 +777,8 @@ class Run:
             run.session.limits = run.limits
         run.tools.use(run.toolset)
         run.session.restore()
+        if not run.state.progress_files:
+            run._progress_seed()
         run._read_window()
         # What the ledger hasn't got yet: an older run's, or what a killed process didn't reach.
         run._listen()
@@ -801,7 +810,7 @@ class Run:
         self.state.unsent = None
         if self.state.done_refused:
             self.state.done_refused = {**self.state.done_refused, "times": 0, "at_calls": []}
-        self.state.thrash_from = self.session.requests + 1
+        self.state.progress_at = self.session.requests
         picked: dict[str, str] | None = None
         fault_told = ""
         # What a person said here, by kind and who, for the facts to be read against.
@@ -2228,7 +2237,9 @@ class Run:
         try failed, on files unchanged since. The call is never cut: only what comes next
         changes. At intake, once a held part's slide reads `HELD`, each `bench` and `run` reply
         leads with what comes next, until `needs` is settled (mqucifer/print-shop#92). Session
-        calls it through `lead`."""
+        calls it through `lead`. It also marks the call's progress, for `thrashing`
+        (mqucifer/print-shop#417)."""
+        self.progress(name)
         lines: list[str] = []
         said: dict[str, Any] = {}
         more: dict[str, Any] = {}
@@ -2339,42 +2350,73 @@ class Run:
 
     def due(self) -> Ending | None:
         """What ends the run before its next call: a drafted ask past its limit unsent
-        (mqucifer/print-shop#410), or compactions past their rate (mqucifer/print-shop#417).
-        Session asks it before each call."""
+        (mqucifer/print-shop#410), or compactions in a row with no progress
+        (mqucifer/print-shop#417). Session asks it before each call."""
         return self.ask_due() or self.thrash_due()
 
     def thrash_due(self) -> Ending | None:
-        """`thrashing`, where `thrash_compactions` compactions since the last resume came within
-        `thrash_calls` calls: a person sees it at once. On a design run after a resume, many
-        compactions inside an hour each lost what the model had just read again, and it never
-        reached `done` (mqucifer/print-shop#417)."""
+        """`thrashing`, where `thrash_compactions` compactions came in a row with no progress
+        since the first of them (`progress`): a person sees it at once. On a design run after a
+        resume, many compactions inside an hour each lost what the model had just read again,
+        and it never reached `done` (mqucifer/print-shop#417). A rate alone would end good runs,
+        which compact often while they build."""
         if (self.state.ending or {}).get("name") in DECIDED:
             return None
-        limits = self.limits
-        many = limits.thrash_compactions
-        since = [n for n in self.session.compacted_before if n >= self.state.thrash_from]
+        many = self.limits.thrash_compactions
+        since = [n for n in self.session.compacted_before if n > self.state.progress_at]
         if many < 1 or len(since) < many:
             return None
-        first, last = since[-many], since[-1]
-        if last - first >= limits.thrash_calls:
-            return None
         why = (
-            f"{many} compactions came within {last - first + 1} calls, before calls "
-            f"{', '.join(str(n) for n in since[-many:])}: over the limit of {many} in "
-            f"{limits.thrash_calls}. Each one loses what was read since the last, so the run "
-            "goes round re-reading instead of working"
+            f"{len(since)} compactions in a row, before calls "
+            f"{', '.join(str(n) for n in since)}, came with no progress since call "
+            f"{self.state.progress_at}: no part file written, no need settled or changed, no "
+            "stop sent or answered and no `done` with new arguments. Each compaction loses what "
+            "was read since the last, so the run goes round re-reading instead of working"
         )
         return Ending(
             THRASHING,
             {
                 "why": why,
-                "before_calls": since[-many:],
+                "before_calls": since,
+                "progress_at": self.state.progress_at,
                 "compactions": self.session.compactions,
                 "limit_compactions": many,
-                "limit_calls": limits.thrash_calls,
                 "done_refused": self._done_refused_plain(),
             },
         )
+
+    def _progress_seed(self) -> None:
+        """The part files as they stand, so only a later change is progress: at the start, and
+        at a load of a run from before this, which has none kept."""
+        self.state.progress_files = descriptions.seen(
+            {}, descriptions.geometry(self.work), self.session.requests
+        )
+
+    def progress(self, name: Any) -> None:
+        """Whether the call just made made progress, for `thrashing`: a part file written (by
+        what it holds, read after each `write`, `edit`, `run` and `bench`), a need settled or
+        changed, or a stop sent. Re-reading files, listing and restating aren't progress. `done`
+        with new arguments is marked in `done`, and a resume in `resume`. Lead calls it after
+        every tool."""
+        n = self.session.requests
+        moved = False
+        key = json.dumps(
+            [self.state.needs, self.state.asks, self.state.questions, self.state.approvals],
+            sort_keys=True,
+        )
+        if key != self.state.progress_key:
+            self.state.progress_key = key
+            moved = True
+        if name in ("write", "edit", "run", "bench"):
+            before = self.state.progress_files
+            now = descriptions.geometry(self.work, before)
+            seen = descriptions.seen(before, now, n)
+            if seen != before:
+                self.state.progress_files = seen
+                moved = moved or any(one[1] == n for one in seen.values())
+        if moved and self.state.progress_at != n:
+            self.state.progress_at = n
+            self.save()
 
     # `done`'s last refusal, kept across compaction (mqucifer/print-shop#417)
 
@@ -2382,7 +2424,9 @@ class Run:
         """`done`, with its arguments kept for `"again": true`, and its refusal kept: said after
         every compaction and in a conversation from the record, and the same one
         `Limits.done_stuck` times running ends the run `done_stuck`. Nothing `done` checks
-        changes."""
+        changes. New arguments are progress, for `thrashing`; the same again aren't."""
+        if args != self.state.done_args:
+            self.state.progress_at = self.session.requests
         self.state.done_args = dict(args)
         judged = self._done(args)
         if judged.outcome != "failed":

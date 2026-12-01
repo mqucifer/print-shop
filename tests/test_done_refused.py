@@ -1,7 +1,8 @@
 """`done`'s last refusal survives compaction, the same one three times running ends the run
-`done_stuck`, compactions past their rate end it `thrashing`, and a refused `done`'s arguments are
-kept for `"again": true` (mqucifer/print-shop#417). No Docker and no model: a scripted model drives
-each planted run, and a box runs nothing. The parts and figures are made up.
+`done_stuck`, compactions with no progress between them end it `thrashing`, and a refused
+`done`'s arguments are kept for `"again": true` (mqucifer/print-shop#417). No Docker and no model:
+a scripted model drives each planted run, and a box runs nothing. The parts and figures are made
+up.
 """
 
 from __future__ import annotations
@@ -160,32 +161,47 @@ def test_again_sends_the_kept_arguments_and_is_checked_as_any_done(tmp_path: Pat
     assert run.state.done_args is not None and run.state.done_args["fix_shape"] == "first"
 
 
-# 4. Compactions past their rate end the run `thrashing`
+# 4. Compactions with no progress between them end the run `thrashing`
+
+READ = tool("read", path="make.py")
 
 
-def test_compactions_past_their_rate_end_the_run_thrashing(tmp_path: Path) -> None:
-    bench = tool("bench", command="info pane.step")
-    limits = Limits(thrash_compactions=3, thrash_calls=5)
-    run = planted_glass(tmp_path, bench, bench, bench, bench, limits=limits)
+def test_compacting_while_only_reading_ends_the_run_thrashing(tmp_path: Path) -> None:
+    run = planted_glass(tmp_path, READ, READ, tool("bench", command="info pane.step"), READ)
+    run._progress_seed()  # the files planted after the start, as a run's own start sees them
     compacting(run, {2, 3, 4})
     ending = run.drive()
     assert ending.name == run_module.THRASHING
-    assert ending.said["before_calls"] == [2, 3, 4] and ending.said["limit_calls"] == 5
-    assert "3 compactions came within 3 calls" in ending.said["why"]
+    assert ending.said["before_calls"] == [2, 3, 4] and ending.said["progress_at"] == 1
+    assert ending.said["limit_compactions"] == 3
+    assert "3 compactions in a row, before calls 2, 3, 4, came with no progress" in (
+        ending.said["why"]
+    )
     said = run_module.what_next(run, ending)
-    assert said.startswith("ended: thrashing: 3 compactions came within 3 calls")
-    # Restored from the events, as a resumed process has them.
-    run = Run.load(run.folder, Scripted([bench], [tool("blocked", reason="Out.")]))
+    assert said.startswith("ended: thrashing: 3 compactions in a row")
+    # Restored from the events, as a resumed process has them, and a resume is progress.
+    run = Run.load(run.folder, Scripted([READ], [tool("blocked", reason="Out.")]))
     assert run.session.compacted_before == [2, 3, 4]
     run.resume()
-    assert run.state.thrash_from == 5
+    assert run.state.progress_at == 4
     assert run.drive().name == "blocked", "compactions before the resume don't count again"
 
 
-def test_compactions_spread_out_dont_end_the_run(tmp_path: Path) -> None:
-    bench = tool("bench", command="info pane.step")
-    limits = Limits(thrash_compactions=3, thrash_calls=5)
-    run = planted_glass(tmp_path, *[bench] * 8, limits=limits)
-    compacting(run, {2, 4, 7})
+def test_compacting_as_often_while_writing_part_files_goes_on(tmp_path: Path) -> None:
+    writes = [tool("write", path="pane.step", content=f"pane {n}\n") for n in range(6)]
+    run = planted_glass(tmp_path, *writes)
+    compacting(run, {2, 3, 4, 5, 6})
     assert run.drive().name == "blocked"
-    assert run.session.compacted_before == [2, 4, 7]
+    assert run.session.compacted_before == [2, 3, 4, 5, 6]
+    assert run.state.progress_at == 6
+
+
+def test_done_with_the_same_arguments_again_isnt_progress(tmp_path: Path) -> None:
+    run = stale(tmp_path)
+    run.drive()
+    assert run.state.progress_at == 7, "the first done's arguments are new"
+    run.state.progress_at = 0
+    run.done(dict(run.state.done_args or {}))
+    assert run.state.progress_at == 0
+    run.done({**(run.state.done_args or {}), "fix_shape": "other"})
+    assert run.state.progress_at == run.session.requests
