@@ -38,9 +38,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from print_shop.bench import host
 from print_shop.bench.limits import ARITHMETIC
 from print_shop.bench.solids import MARK as SOLIDS_MARK
-from print_shop.rounds.box import Box, Unanswered, answered
+from print_shop.rounds.box import Box, Ran, Unanswered, answered
 from print_shop.rounds.needs import (
     BED,
     GEOMETRY,
@@ -117,6 +118,18 @@ def run_clean(box: Box, work: Path, script: str, into: Path) -> Judgement:
     return Judgement(script, ran.code, ran.seconds, ran.output[-8000:], timed_out=ran.timed_out)
 
 
+def stopped(ran: Ran) -> str:
+    """Where a container was stopped rather than answering, as words: past its time limit,
+    killed, at its memory. Read from how it ran, never from what it printed."""
+    if ran.timed_out:
+        return "it was stopped past its time limit"
+    if ran.code == host.KILLED:
+        return "it was killed" + (", at its memory" if ran.met is not None else "")
+    if ran.met is not None:
+        return "it met its memory"
+    return ""
+
+
 def read_need(box: Box, need: Need, judged: Path, kept: Path) -> Reading:
     """One bench need's check, in a fresh container, its answer kept."""
     missing = [f for f in need.files() if not (judged / f).is_file() or inside(judged, f) is None]
@@ -136,6 +149,7 @@ def read_need(box: Box, need: Need, judged: Path, kept: Path) -> Reading:
         record = recorded(ran.output, where)
         reading = judge(need, ran.code, ran.output, record)
         reading.seconds = ran.seconds
+        reading.stopped = stopped(ran)
         kept.mkdir(parents=True, exist_ok=True)
         (kept / f"{need.id}.txt").write_text(ran.output[-TEXT_KEPT:], encoding="utf-8")
         if record is not None:

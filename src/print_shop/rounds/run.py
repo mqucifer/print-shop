@@ -51,6 +51,7 @@ from print_shop.rounds import (
     figures,
     holding,
     holds,
+    joints,
     judge,
     lessons,
     needs,
@@ -4239,6 +4240,15 @@ class Run:
         faults_standing = [one for one in faults_read if not one.passed]
         only_faults = met and bool(faults_standing)
         met = met and not faults_standing
+        # Each joint of the skeleton's that the run's parts make, read with the hardware the
+        # skeleton gives it by `fit-bed`, as an assembly run reads it (`joints.py`,
+        # mqucifer/print-shop#450). A run given no skeleton reads none; an assembly run's parts
+        # are given, each read in its own run.
+        skeleton: joints.Read | None = None
+        if met and given is None and not self.toolset.legacy:
+            skeleton = self._joints_read(folder)
+        joints_failed = skeleton is not None and skeleton.failed
+        met = met and not joints_failed
         # Once everything else has passed, before the stop for approval is asked: each held
         # part's way on, and what bends on the way (`end_checks.py`, mqucifer/print-shop#150).
         ends: list[end_checks.Checked] = []
@@ -4345,6 +4355,10 @@ class Run:
                 reply += "\n" + "\n".join(said_steps)
         if steps_failed:
             reply = reply.replace(OWN_CHECKS_DIDNT, assembly_steps.DIDNT)
+        if joints_failed and skeleton is not None:
+            reply = reply.replace(OWN_CHECKS_DIDNT, skeleton.didnt)
+        if skeleton is not None:
+            reply += "\n" + "\n".join([f"{joints.HEADING}:", *joints.said(skeleton)])
         if only_faults:
             reply = reply.replace(OWN_CHECKS_DIDNT, "and a fault named to fix first still stands.")
         if faults_read:
@@ -4376,6 +4390,13 @@ class Run:
         detail: dict[str, Any] = {"round": n, "met": met, "code": judgement.code}
         if faults_standing:
             detail["faults_standing"] = [one.id for one in faults_standing]
+        if joints_failed and skeleton is not None:
+            detail["joints"] = {
+                "skeleton": skeleton.skeleton,
+                "failing": [one.id for one in skeleton.joints if one.status == joints.DOESNT],
+                "unnamed": skeleton.unnamed,
+                "refused": skeleton.refused,
+            }
         if held:
             detail["held"] = holding.plain(held)
         if met:
@@ -4394,6 +4415,7 @@ class Run:
                 "assembly": given,
                 "placed": placed_read,
                 "steps": order,
+                "joints": skeleton,
             }
             self.state.end_sent = None
             return self._stop_for_approval(
@@ -4417,6 +4439,30 @@ class Run:
             return []
         heading = f"## {assembly_steps.HEADING}: as the last `done` read it, it doesn't pass"
         return [heading, "", *[str(line) for line in read.get("said") or []], ""]
+
+    def _joints_read(self, folder: Path) -> joints.Read | None:
+        """The skeleton's joints the run's parts make, each read by `fit-bed` on what the clean
+        run left, kept as the round's `joints.json` and each a `standing` row; None where the
+        run was given no skeleton (`joints.py`, mqucifer/print-shop#450)."""
+        judged = folder / "judged"
+        named = placing.named_assemblies(self._bench_rows())
+        request = (self.folder / "request.md").read_text(encoding="utf-8")
+        found = joints.read(
+            self.box,
+            judged,
+            folder / "joints",
+            named,
+            part=list(self.state.part or []),
+            assigned=joints.given_this_run(request, self._breakdown_latest()),
+            expected="fit-bed" in self.toolset.commands,
+            given=self.state.given or {},
+        )
+        if found is None:
+            return None
+        for one in joints.standing(found):
+            self._stood(one, "done", judged)
+        (folder / "joints.json").write_text(json.dumps(found.plain(), indent=1), encoding="utf-8")
+        return found
 
     def _end_accepted(self) -> dict[str, dict[str, Any]]:
         """Each failing pair of files a person accepted at an ask that showed the end checks."""
@@ -5094,6 +5140,7 @@ class Run:
             lines += [f"## {downward.HEADING}", "", *downward.said(delivered["downward"]), ""]
         if delivered.get("unplaced"):
             lines += [f"## {placing.HEADING}", "", placing.AT_STOP, "", *delivered["unplaced"], ""]
+        lines += joints.at_stop(delivered.get("joints"))
         ends, ends_unread = delivered.get("end") or ([], [])
         lines += end_checks.at_stop(ends, ends_unread, self._end_accepted())
         if delivered.get("held"):

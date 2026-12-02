@@ -69,9 +69,10 @@ def prefers(assembly: Assembly) -> dict[str, Callable[[str], bool]]:
     """For each part a declared channel runs through, whether a side it's laid on has every
     such channel facing up."""
     opens: dict[str, list[np.ndarray]] = {}
+    here = {p.name for p in assembly.parts}
     for joint in assembly.joints:
         if joint.kind == "through" and joint.channel is not None:
-            for name in joint.between:
+            for name in (n for n in joint.between if n in here):
                 opens.setdefault(name, []).append(joint.channel.open_way())
 
     def judge(name: str) -> Callable[[str], bool]:
@@ -96,14 +97,17 @@ def read_channels(
 ) -> int:
     """Each declared channel's bolts, read in both parts; how many bolts were read."""
     saved: dict[str, Any] = {}
+    here = {p.name for p in assembly.parts}
     for joint in assembly.joints:
         if joint.kind != "through" or joint.channel is None:
             continue
+        # A part that isn't there is another run's: its side is read there, and this one alone,
+        # up to the plane the two meet at (mqucifer/print-shop#450).
+        faces = [faces_of(n) if n in here else None for n in joint.between]
         saved[joint.name] = [
-            _bolt(assembly, joint, point, [faces_of(n) for n in joint.between], laid, report,
-                  fails, apart)
+            _bolt(assembly, joint, point, faces, laid, report, fails, apart)
             for point in joint.at
-        ]  # fmt: skip
+        ]
     if saved:
         report.numbers["channels"] = saved
     return sum(len(b) for b in saved.values())
@@ -113,7 +117,7 @@ def _bolt(
     assembly: Assembly,
     joint: Joint,
     point: tuple[float, float, float],
-    faces: list[dict[str, Any]],
+    faces: list[dict[str, Any] | None],
     laid: dict[str, str | None],
     report: Report,
     fails: list[str],
@@ -122,13 +126,23 @@ def _bolt(
     assert joint.channel is not None and joint.bolt is not None and joint.washer is not None
     spot = "(" + ", ".join(f"{v:g}" for v in point) + ")"
     what = f"the channel of the through joint {joint.name}'s bolt at {spot}"
-    holes = []
+    holes: list[dict[str, Any] | None] = []
     for name, found in zip(joint.between, faces, strict=True):
+        if found is None:
+            holes.append(None)
+            continue
         hole = through.seat_of(joint, found["cylinders"], point, found["planes"])
         if isinstance(hole, str):
             raise NoAnswer(f"the through joint {joint.name}'s bolt at {spot}: in {name}, {hole}")
         holes.append(hole)
-    way = through.meet(holes[0], holes[1])
+    if holes[0] is not None and holes[1] is not None:
+        way = through.meet(holes[0], holes[1])
+    else:
+        assert joint.meet is not None
+        k = 0 if holes[0] is not None else 1
+        alone = holes[k]
+        assert alone is not None
+        way = through.alone(alone, k, joint.meet)
     if isinstance(way, str):
         raise NoAnswer(f"the through joint {joint.name}'s bolt at {spot}: {way}")
     shank = DIAMETER[joint.bolt.thread]
@@ -141,10 +155,14 @@ def _bolt(
         "washer": joint.washer.name,
         "ends": [],
     }
-    for k, (name, found, hole) in enumerate(zip(joint.between, faces, holes, strict=True)):
+    if joint.meet is not None and None in holes:
+        one["alone"] = f"{joint.meet[0]}={joint.meet[1]:g}"
+    for k, (name, found, seat) in enumerate(zip(joint.between, faces, holes, strict=True)):
+        if found is None or seat is None:
+            continue
         wall = "nut" if k else "head"
         one["ends"].append(
-            _end(assembly, joint, wall, name, found, hole, way, k, shank, misplaced, laid,
+            _end(assembly, joint, wall, name, found, seat, way, k, shank, misplaced, laid,
                  report, wrong, apart, what)
         )  # fmt: skip
     one["drops_in"] = all(e["drops_in"] for e in one["ends"])

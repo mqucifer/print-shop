@@ -392,6 +392,10 @@ class Joint:
     #: toward its seat, as a sign and an axis of the assembly's, and its latch where it has one.
     slides: str | None = None
     latch: Latch | None = None
+    #: A through joint's plane where its two parts meet, as an axis of the assembly's and its
+    #: level (mqucifer/print-shop#450): with it, `fit-bed` reads one part's side of the joint
+    #: alone, where the other part is another run's and isn't made yet.
+    meet: tuple[str, float] | None = None
 
     @property
     def name(self) -> str:
@@ -571,13 +575,18 @@ def _with(given: Any, name: str, folder: Path) -> tuple[str, ...]:
     return tuple(given)
 
 
-def _joint(entry: Any, names: list[str]) -> Joint:
+def _joint(entry: Any, names: list[str], one_sided: bool = False) -> Joint:
     if not isinstance(entry, dict) or len(entry.get("between", ())) != 2:
         raise NoAnswer(f"each joint is `between` two parts, with its `kind`: {entry!r}")
     first, second = (str(n) for n in entry["between"])
-    for name in (first, second):
-        if name not in names:
-            raise NoAnswer(f"a joint names the part {name}, and the parts are {', '.join(names)}")
+    absent = [n for n in (first, second) if n not in names]
+    # One part's side of a through joint is read alone where it gives the plane the two meet
+    # at, and the reader takes it so: `fit-bed`, never `load` (mqucifer/print-shop#450).
+    alone = one_sided and entry.get("kind") == "through" and entry.get("meet") is not None
+    if absent and not (alone and len(absent) == 1):
+        raise NoAnswer(
+            f"a joint names the part {absent[0]}, and the parts are {', '.join(names)}"
+        )
     if first == second:
         raise NoAnswer(f"a joint is between two parts, not {first} and itself")
     kind = _one_of(entry.get("kind"), KINDS, f"the joint {first}+{second}'s `kind`")
@@ -665,6 +674,7 @@ def _through(entry: dict[str, Any], first: str, second: str) -> Joint:
                 f"pocket's wall, in mm, 0 or more, not {entry['pocket']!r}"
             )
     channel = None if entry.get("channel") is None else _channel(entry["channel"], what)
+    meet = None if entry.get("meet") is None else _plane(entry["meet"], f"{what}'s `meet`")
     if channel is not None and play is not None:
         raise NoAnswer(
             f"{what} gives a `pocket` and a `channel`: in a channel the nut bears on its wall "
@@ -680,7 +690,20 @@ def _through(entry: dict[str, Any], first: str, second: str) -> Joint:
         washer=washer,
         pocket=play,
         channel=channel,
+        meet=meet,
     )
+
+
+def _plane(given: Any, what: str) -> tuple[str, float]:
+    """A plane square to an axis, `z=565.8` or `z = 565.8`, as its axis and its level."""
+    on, _, at = str(given).partition("=")
+    try:
+        level = float(at)
+    except ValueError:
+        level = math.nan
+    if on.strip() not in AXES or not math.isfinite(level):
+        raise NoAnswer(f"{what} is a plane square to an axis, such as z=10, not {given!r}")
+    return on.strip(), level
 
 
 def _channel(given: Any, what: str) -> Channel:
@@ -822,8 +845,10 @@ def _held(entry: Any, names: list[str]) -> Held:
     return found
 
 
-def read(path: str) -> Assembly:
-    """The assembly file at `path`, or why it can't be read."""
+def read(path: str, one_sided: bool = False) -> Assembly:
+    """The assembly file at `path`, or why it can't be read. With `one_sided`, a through joint
+    that gives `meet` may name one part that isn't among the parts: `fit-bed` reads the side
+    that is, alone (mqucifer/print-shop#450). Every other reader takes both parts or none."""
     file = Path(path)
     if not file.is_file():
         raise NoAnswer(f"no file {path} in the working directory")
@@ -838,7 +863,9 @@ def read(path: str) -> Assembly:
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
         raise NoAnswer(f"each part has a name of its own: {', '.join(twice)}")
-    joints = tuple(_carried(_joint(entry, names), parts) for entry in data.get("joints", ()))
+    joints = tuple(
+        _carried(_joint(entry, names, one_sided), parts) for entry in data.get("joints", ())
+    )
     pairs = [frozenset(j.between) for j in joints]
     again = next((j.name for j in joints if pairs.count(frozenset(j.between)) > 1), None)
     if again:

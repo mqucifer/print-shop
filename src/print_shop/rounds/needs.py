@@ -773,6 +773,9 @@ class Reading:
     text: str = ""
     record: dict[str, Any] = field(default_factory=dict)
     seconds: float = 0.0
+    #: Where the container itself was stopped, not the bench answering: past its time limit,
+    #: killed, or at its memory, as words; empty where it ran to its end (mqucifer/print-shop#450).
+    stopped: str = ""
 
 
 def judge(need: Need, code: int, text: str, record: dict[str, Any] | None) -> Reading:
