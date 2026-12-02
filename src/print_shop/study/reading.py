@@ -171,6 +171,10 @@ class Figure:
     across: bool | None = None
     cell: str = ""
     name: str = ""
+    #: Read at a sharp inside corner, against its limit times `factor` (`load`'s corner rule,
+    #: mqucifer/print-shop#407): `limit` is that, the material's or the core's times it.
+    corner: bool = False
+    factor: float | None = None
 
     @property
     def breaks(self) -> bool:
@@ -190,8 +194,10 @@ class Figure:
                  else " [infill model]" if self.infill else "")
         if self.joint:
             return f"{self.what}, at {100 * self.share:.0f}% of its limit"
+        rule = (f" [by the corner rule: its limit {self.factor:g} times its own]"
+                if self.corner and self.factor else "")
         return (f"{self.what} {self.value:.3g}{self.unit} of {self.limit:.3g}{self.unit}, "
-                f"{100 * self.share:.0f}% of its limit{at}{way}{rests}")
+                f"{100 * self.share:.0f}% of its limit{at}{way}{rests}{rule}")
 
     def plain(self) -> dict[str, Any]:
         return {"what": self.what, "value": self.value, "limit": self.limit, "unit": self.unit,
@@ -199,7 +205,7 @@ class Figure:
                 "way": self.way, "infill": self.infill, "unchecked": self.unchecked,
                 "held": self.held, "words": self.words, "kind": self.kind,
                 "across": self.across, "cell": self.cell, "name": self.name,
-                "joint": self.joint}
+                "joint": self.joint, "corner": self.corner, "factor": self.factor}
 
 
 @dataclass
@@ -226,6 +232,9 @@ class CaseRead:
     peak_mb: int | None = None
     offered: bool = False
     elements: int | None = None
+    #: The parts whose verdict rests on `load`'s corner rule (mqucifer/print-shop#407): a figure
+    #: at a sharp inside corner over its own limit and within that times the factor.
+    cornered: list[str] = field(default_factory=list)
 
     def where_said(self) -> str:
         """Where it was read, the most its container held of its memory, and how long it took:
@@ -256,7 +265,7 @@ class CaseRead:
                 "figures": [f.plain() for f in self.figures], "notes": self.notes,
                 "seconds": self.seconds, "host": self.host, "reused": self.reused,
                 "memory_mb": self.memory_mb, "peak_mb": self.peak_mb, "offered": self.offered,
-                "elements": self.elements}
+                "elements": self.elements, "cornered": self.cornered}
 
 
 @dataclass
@@ -418,6 +427,21 @@ ACROSS_DEG = 45.0
 def _strains(one: dict[str, Any], who: str, infill_model: bool,
              unchecked: bool = False, kind: str = "", cell: str = "",
              name: str = "") -> list[Figure]:
+    """A skin's, a solid part's or a core's two figures against their limits; and, where it has
+    a `corner` (`load`'s corner rule, mqucifer/print-shop#407), its figures at a sharp inside
+    corner against their limits times the rule's factor, as `load` judged them, marked so."""
+    found = _two(one, who, infill_model, unchecked, kind, cell, name)
+    corner = one.get("corner")
+    if isinstance(corner, dict):
+        factor = corner.get("factor")
+        found += [replace(f, corner=True, factor=float(factor) if factor else None)
+                  for f in _two(corner, f"{who} at an inside corner", infill_model,
+                                unchecked, kind, cell, name)]
+    return found
+
+
+def _two(one: dict[str, Any], who: str, infill_model: bool, unchecked: bool, kind: str,
+         cell: str, name: str) -> list[Figure]:
     found = []
     across, across_limit = one.get("across_layers_pct"), one.get("across_limit_pct")
     if isinstance(across, int | float) and across_limit:
@@ -522,6 +546,7 @@ def figures(record: dict[str, Any], part: str, case: Case,
                     peak_mb=_mib(ran.get("memory_peak")), offered=bool(ran.get("offered")),
                     elements=elements if isinstance(elements, int) else None)
     names = (part, *also)
+    read.cornered = [str(n) for n in numbers.get("corner_rule") or () if n in names]
     for each in names:
         one = (numbers.get("parts") or {}).get(each)
         if not isinstance(one, dict):

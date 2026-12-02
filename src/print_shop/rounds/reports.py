@@ -422,6 +422,9 @@ REPORTS: dict[str, tuple[str, ...]] = {
     # Joined parts under a weight, and each part against the bed (mqucifer/print-shop#156).
     "load": (
         "coarse_mesh_mm",
+        # The parts whose verdict rests on the corner rule, a sharp inside corner's figure
+        # judged against its limit times its factor (mqucifer/print-shop#407).
+        "corner_rule",
         "elements",
         "force_n",
         "held",
@@ -1181,6 +1184,8 @@ SHAPES: dict[str, dict[str, Any]] = {
             )
         ),
         "lift": TEXT,
+        # The parts whose verdict rests on the corner rule (mqucifer/print-shop#407).
+        "corner_rule": Rows(TEXT),
         "loads": Rows(
             Row(
                 {

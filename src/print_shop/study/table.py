@@ -68,6 +68,10 @@ def _cell_case(r: Reading, name: str) -> str:
     if worst is None:
         return case.verdict
     mark = "" if case.passes else " FAILS"
+    # A verdict resting on `load`'s corner rule, a sharp inside corner's figure judged against
+    # its limit times the rule's factor (mqucifer/print-shop#407), is marked so a person sees it.
+    if case.cornered or worst.corner:
+        mark = ", by the corner rule" + mark
     # Only where no published test reaches its density (mqucifer/print-shop#342's `unchecked`):
     # every figure of a printed part rests on the infill model.
     rests = "*" if worst.unchecked else ""
@@ -132,7 +136,10 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
               "margin left. Every figure of a printed part rests on the infill model's "
               "published tests, which no print has checked yet (mqucifer/print-shop#340); * is "
               "a figure whose core, or the core its skin rests on, is below the density any "
-              "published test of its pattern reaches, so no test checks it."] if cases else []),
+              "published test of its pattern reaches, so no test checks it. A cell marked "
+              "\"by the corner rule\" rests on a sharp inside corner's figure judged against "
+              "its limit times `load`'s corner factor (mqucifer/print-shop#407): round that "
+              "corner and read it again."] if cases else []),
            "",
            "Each candidate's Orca project, its regions as Orca's own modifiers, is linked in its "
            "row: open it in Orca to see them and its settings by eye."

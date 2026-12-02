@@ -205,6 +205,26 @@ def test_a_recommendation_resting_on_a_joints_figure_says_it_was_read_solid(
     assert "- Its joints were read solid" in (folder / "README.md").read_text()
 
 
+def test_a_case_resting_on_the_corner_rule_is_marked_whatever_its_worst_figure(
+    tmp_path: Path,
+) -> None:
+    """mqucifer/print-shop#449's cold review: the README named only the worst figure, so a case
+    whose verdict rests on `load`'s corner rule, its worst figure elsewhere, wasn't marked; it
+    is, as the table's cell is."""
+    study = planted(tmp_path)
+    plain = json.loads((study / "study.json").read_text())
+    plain["readings"][1]["cases"][0]["cornered"] = ["bracket"]
+    (study / "study.json").write_text(json.dumps(plain))
+    folder = review.put_out(study, STUDY, lambda _line: None, tmp_path / "review")
+    readme = (folder / "README.md").read_text()
+    assert "- **standing**: OK, by the corner rule, its worst figure skin across" in readme
+    # And where none rests on it, nothing's said of it.
+    plain["readings"][1]["cases"][0].pop("cornered")
+    (study / "study.json").write_text(json.dumps(plain))
+    folder = review.put_out(study, "study-plain", lambda _line: None, tmp_path / "review")
+    assert "corner rule" not in (folder / "README.md").read_text()
+
+
 def test_the_model_recommending_none_is_said_plainly(tmp_path: Path) -> None:
     """mqucifer/print-shop#420's review: `recommend none` ends it "recommended", with no
     candidate, and the README read "The study ended recommended"."""

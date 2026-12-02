@@ -1274,22 +1274,32 @@ def bowed() -> None:
 
 
 #: The slotted bar (mqucifer/print-shop#363): 120 by 20 by 20, held at x 0, a slot 4 wide and 12
-#: deep across its top at its middle, printed at 60% grid, its core's cell 1.36 mm.
-SLOT_AT, SLOT_WIDE, SLOT_DEEP = 58.0, 4.0, 12.0
+#: deep across its top at its middle, printed at 60% grid, its core's cell 1.36 mm; and its
+#: twin with the slot's two inside corners rounded, 1 mm (mqucifer/print-shop#407).
+SLOT_AT, SLOT_WIDE, SLOT_DEEP, SLOT_ROUND = 58.0, 4.0, 12.0, 1.0
 
 
 def slotted() -> None:
     """The slotted bar (mqucifer/print-shop#363): loaded at its end, its core's worst cells lie
     at the slot's inside corners, far from its held face, in elements of a coarse mesh many
     times its cell, so read at the mesh's scale: where that's near its limit, it's meshed
-    again finer round them (`load.refined`)."""
+    again finer round them (`load.refined`). Its slot's floor meets its walls at two sharp
+    inside corners along y, at z 8, which the corner rule reads (mqucifer/print-shop#407); its
+    twin `slotted-round` has them rounded `SLOT_ROUND`, so none."""
     out = Path("load")
     bar = box((0, 0, 0), (120, 20, 20)).cut(
         box((SLOT_AT, -1, 20 - SLOT_DEEP), (SLOT_AT + SLOT_WIDE, 21, 21)))
-    save(bar, out / "slotted.step")
-    row = {"name": "bar", "file": "slotted.step", "layers": "z",
-           "print": {**PRINT, "walls": 2, "infill": 60}}
-    assembly(out / "printed-slotted.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
+    floor = 20 - SLOT_DEEP
+    inside = [e for e in bar.Edges
+              if abs(e.BoundBox.ZMin - floor) < 1e-6 and abs(e.BoundBox.ZMax - floor) < 1e-6
+              and e.BoundBox.XLength < 1e-6
+              and min(abs(e.BoundBox.XMin - x) for x in (SLOT_AT, SLOT_AT + SLOT_WIDE)) < 1e-6]
+    assert len(inside) == 2, inside
+    for name, shape in (("slotted", bar), ("slotted-round", bar.makeFillet(SLOT_ROUND, inside))):
+        save(shape, out / f"{name}.step")
+        row = {"name": "bar", "file": f"{name}.step", "layers": "z",
+               "print": {**PRINT, "walls": 2, "infill": 60}}
+        assembly(out / f"printed-{name}.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
 
 
 #: The stepped and notched bars (mqucifer/print-shop#363, the Sponsor's safe-side choice): the
@@ -1297,17 +1307,27 @@ def slotted() -> None:
 #: across its top there, each a sharp edge across its bending, held at x 0 and printed as the
 #: 2-20 beam: the wedges' shares read their skin soft there, never stiff.
 STEP_AT, STEP_TALL, NOTCH_WIDE, NOTCH_INTO = 60.0, 6.0, 4.0, 3.0
+#: The stepped bar's inside corner rounded (mqucifer/print-shop#449): under the corner rule's
+#: 3 mm, just under it, and at it.
+STEP_ROUNDS = (1.0, 2.9, 3.0)
 
 
 def edged() -> None:
-    """The stepped and notched bars, printed, each held on its face at x 0."""
+    """The stepped and notched bars, printed, each held on its face at x 0; and the stepped bar
+    with its one inside corner, along y at x 60 and z 6, rounded each of `STEP_ROUNDS`."""
     out = Path("load")
+    stepped = box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
+        box((STEP_AT, -1, STEP_TALL), (BEAM_L + 1, BEAM_W + 1, BEAM_T + 1)))
+    inside = [e for e in stepped.Edges
+              if abs(e.BoundBox.ZMin - STEP_TALL) < 1e-6 and abs(e.BoundBox.ZMax - STEP_TALL) < 1e-6
+              and abs(e.BoundBox.XMin - STEP_AT) < 1e-6 and e.BoundBox.XLength < 1e-6]
+    assert len(inside) == 1, inside
     shapes = {
-        "stepped": box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
-            box((STEP_AT, -1, STEP_TALL), (BEAM_L + 1, BEAM_W + 1, BEAM_T + 1))),
+        "stepped": stepped,
         "notched": box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
             box((STEP_AT, -1, BEAM_T - NOTCH_INTO), (STEP_AT + NOTCH_WIDE, BEAM_W + 1,
                                                       BEAM_T + 1))),
+        **{f"stepped-round-{r:g}": stepped.makeFillet(r, inside) for r in STEP_ROUNDS},
     }
     for name, shape in shapes.items():
         save(shape, out / f"{name}.step")
