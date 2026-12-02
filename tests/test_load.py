@@ -1536,7 +1536,8 @@ def test_a_load_need_takes_its_weight_from_the_request() -> None:
 def test_a_lift_need_has_no_weight_to_quote() -> None:
     """Lifted by its top, what hangs is the parts' own weight, which the bench works out
     (mqucifer/print-shop#170): a `lift` need gives `--lift` and no figure. A `load` need
-    still gives the request's weight."""
+    still gives the request's weight, and one given `--lift` is told it's a `lift`
+    (mqucifer/print-shop#462)."""
 
     def read(entry: dict[str, Any]) -> list[str]:
         return needs.read([entry], REQUEST, "", FURNITURE)[1]
@@ -1546,6 +1547,9 @@ def test_a_lift_need_has_no_weight_to_quote() -> None:
         need("load table.json --weight 5 --at 200,200,520", "lift")
     )[0]
     assert "a `load` need gives its limit, `--weight`" in read(
+        need("load table.json --at 200,200,520", "load")
+    )[0]
+    assert 'which takes no limit. Declare it `"measures": "lift"`' in read(
         need("load table.json --lift top", "load")
     )[0]
     lift = FURNITURE.measure("lift")

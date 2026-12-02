@@ -489,10 +489,52 @@ def wrong_with(need: Need, toolset: Toolset, said: str = "") -> list[str]:
         ]
     given = nudge.options(words)
     if measure.flag and measure.flag not in given:
-        return [f"{shown}: `{measure.name}` is read by `{command}` with `{measure.flag}`"]
+        fits = _fitting(toolset, measure, command, given, need)
+        instead = (
+            f". As it is, `{command}` reads `{fits.name}`, {fits.about}: declare it "
+            f'`"measures": "{fits.name}"` if that\'s what it\'s about'
+            if fits is not None
+            else ""
+        )
+        return [f"{shown}: `{measure.name}` is read by `{command}` with `{measure.flag}`{instead}"]
     if measure.limited:
+        fits = _fitting(toolset, measure, command, given, need)
+        if fits is not None and fits.flag:
+            # The command carries another measure's own option, so the need is about that
+            # measure: a `load` need given `--lift` is a `lift` (mqucifer/print-shop#462), and
+            # asking for a limit sends the run looking for one where there's none to find.
+            return [_measured_by(shown, measure, command, fits)]
         return _limit_wrong(need, measure, given, shown, said)
     return []
+
+
+def _fitting(
+    toolset: Toolset, measure: Measure, command: str, given: nudge.Options, need: Need
+) -> Measure | None:
+    """Another of the toolset's measures its command reads as given: one whose own option it
+    carries before one with none, and a limited one only with its limit given."""
+    fits = [
+        m
+        for m in toolset.measures
+        if m is not measure
+        and command in m.commands
+        and (not m.flag or m.flag in given)
+        and (not m.limited or need.number or any(o in given for o in m.limits))
+    ]
+    return max(fits, key=lambda m: bool(m.flag), default=None)
+
+
+def _measured_by(shown: str, measure: Measure, command: str, other: Measure) -> str:
+    """The refusal of a need whose command carries another measure's own option."""
+    if other.limited:
+        takes = f"with its limit, {' or '.join(f'`{o}`' for o in other.limits)}"
+    else:
+        takes = "which takes no limit"
+    return (
+        f"{shown} is about `{measure.name}`, and its `{command}` is given `{other.flag}`: that "
+        f"reads `{other.name}`, {other.about}, {takes}. Declare it "
+        f'`"measures": "{other.name}"`, as `{other.usage}`'
+    )
 
 
 #: A sentence, or a line of a list, as a quote is taken from what a person said.
