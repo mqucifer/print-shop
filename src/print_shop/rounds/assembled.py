@@ -39,6 +39,7 @@ import json
 import os
 import posixpath
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -336,6 +337,85 @@ def _sha_of(where: Path, name: str) -> str | None:
 
 def is_assembly(name: str) -> bool:
     return name.strip().lower().endswith(".json")
+
+
+#: Each file's reading by `in_work`, by its name: its size, its time, when it was read and what
+#: it held, None if it isn't an assembly file. A file at the same size and time isn't read again,
+#: unless it was changed within `RACY_NS` of that reading: a file system's times are coarse, and
+#: a second write as long as the first, that soon after, can keep its time (git's racy entries).
+Seen = dict[str, tuple[int, int, int, str | None]]
+RACY_NS = 2_000_000_000
+
+
+def in_work(work: Path, only: str | None = None, cache: Seen | None = None) -> dict[str, str]:
+    """Each assembly file in the run's working directory, by what it places
+    (mqucifer/print-shop#444): a JSON file outside what runs make, `scratch/` and `references/`,
+    whose `parts` each give a `name`, a `file` and `layers`, as the bench reads a part, and place
+    `FEWEST` or more given files, each a plain path to a file there under `references/`, and
+    nothing else. `only`, the file `done` last named, is the one looked at where it's known.
+    What it places is its parts and joints each as a set, with its keys sorted, so a file written
+    again the same, spaced otherwise or its parts reordered, is the same; its `steps` keep their
+    order, which is a deliverable. A file of readings, a note or a scratch placing isn't one."""
+    found: dict[str, str] = {}
+    names = [only] if only else [p.as_posix() for p in paths.walk_plain(work, skip_made=True)]
+    for name in names:
+        if not is_assembly(name) or name.startswith(REFERENCES) or paths.in_scratch(name):
+            continue
+        where = paths.inside(work, name)
+        if where is None or where.is_symlink() or not where.is_file():
+            continue
+        stat = os.lstat(where)
+        was = (cache or {}).get(name)
+        if (
+            was is not None
+            and was[:2] == (stat.st_size, stat.st_mtime_ns)
+            and stat.st_mtime_ns + RACY_NS < was[2]
+        ):
+            held = was[3]
+        else:
+            read_at = time.time_ns()
+            held = _places(work, name)
+            if cache is not None:
+                cache[name] = (stat.st_size, stat.st_mtime_ns, read_at, held)
+        if held is not None:
+            found[name] = held
+    return found
+
+
+def _places(work: Path, name: str) -> str | None:
+    """What the assembly file `name` places, as `in_work` compares it, or None if it isn't one."""
+    try:
+        data = json.loads(paths.read_bytes_inside(work, name).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    entries = data.get("parts") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict) or not all(entry.get(k) for k in ("name", "file", "layers")):
+            return None
+    placed = _named(entries, name)
+    if len(placed) < FEWEST:
+        return None
+    for file in placed:
+        found = paths.inside(work, file)
+        if (
+            not file.startswith(REFERENCES)
+            or _crooked(work, file)
+            or found is None
+            or found.is_symlink()
+            or not found.is_file()
+        ):
+            return None
+    joints = data.get("joints")
+    kept = {
+        **data,
+        "parts": sorted(json.dumps(e, sort_keys=True) for e in entries),
+        "joints": sorted(json.dumps(j, sort_keys=True) for j in joints)
+        if isinstance(joints, list)
+        else joints,
+    }
+    return sha(json.dumps(kept, sort_keys=True).encode("utf-8"))
 
 
 # What's said
