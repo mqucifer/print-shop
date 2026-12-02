@@ -104,8 +104,9 @@ skin is read against the material's limits and each core against its own. A prin
 figure within `corners.CORNER_REACH_MM` of a sharp concave edge, a slot's, a step's or a
 notch's inside corner with no fillet, is judged by the corner rule (mqucifer/print-shop#407):
 against its limit times `limits.CORNER_FACTOR`, on both meshes, never `DISAGREE` for its two
-meshes straddling its own limit there; and the reply advises rounding it. Every other figure
-keeps its limit.
+meshes straddling its own limit there; and the reply advises rounding it. A core's figure, under
+its skin, is the corner's within the skin's local thickness there and the reach past it
+(mqucifer/print-shop#468). Every other figure keeps its limit.
 
 **What it can't read:** a part's walls and infill where it has no `print` (it's solid, so a
 sparse part is less stiff and less strong than this), a part read solid's stiffness the other
@@ -148,7 +149,7 @@ from . import (
 )
 from .assembly import AXES, DIAMETER, Assembly, Held, Joint, PartAt, read
 from .cae import ccx_one_thread, freecad, give_back, gmsh, tidy_mesh, tidy_solve
-from .corners import CORNER_REACH_MM, ROUND_MM, Corner, JointRegion, inside_corners
+from .corners import CORNER_REACH_MM, ROUND_MM, Corner, JointRegion, inside_corners, skin_depths
 from .corners import nearest as nearest_corner
 from .corners import within as within_corners
 from .limits import CORNER_FACTOR, CORNER_RADIUS_MM, over, said, under
@@ -3255,10 +3256,12 @@ class _Model:
             strains, places_at = strains[~inside], places_at[~inside]
             whose_point = whose_point[~inside]
         # Its points within reach of a sharp concave edge, judged by the corner rule, apart
-        # (mqucifer/print-shop#407); each place it reads near its limit listed as before, the
-        # corner's too, for refinement and a study's strategy.
+        # (mqucifer/print-shop#407): under its skin, within the skin's local thickness there and
+        # the reach past it, as the core lies at least that deep (mqucifer/print-shop#468). Each
+        # place it reads near its limit listed as before, the corner's too, for refinement and
+        # a study's strategy.
         judged = (strains, places_at, whose_point)
-        at_corner = self._at_corner(part, places_at)
+        at_corner = self._at_corner(part, places_at, under_skin=True)
         corner_read = None
         if at_corner.any() and not at_corner.all():
             corner_read = dict(figures.read(strains[at_corner], way, first, second))
@@ -3268,7 +3271,7 @@ class _Model:
             whose_point = whose_point[~at_corner]
         read: dict[str, Any] = dict(figures.read(strains, way, first, second))
         if corner_read is not None:
-            read["corner"] = _corner_read(corner_read, self.corners_of(part))
+            read["corner"] = _corner_read(corner_read, self.corners_of(part), under_skin=True)
         if zone_read is not None:
             read["held_zone"] = {"depth_mm": round(self.held_zone_mm(), 3),
                                  "corner_mm": round(self.held_corner_mm(), 3),
@@ -3485,7 +3488,8 @@ class _Model:
         mqucifer/print-shop#449), each with its own reach; none for a part read solid, which
         keeps every limit as it was. One in a through-bolt's region (`_joint_regions`), a
         counterbore's or a nut's pocket's, is left to the joint's own check, and counted
-        (`joint_corners`)."""
+        (`joint_corners`). Each with its skin's local thickness, the deepest its wedges lay
+        on the faces meeting there (`corners.skin_depths`, mqucifer/print-shop#468)."""
         found: dict[str, list[Corner]] = self.__dict__.setdefault("_corners", {})
         left: dict[str, int] = self.__dict__.setdefault("_joint_corners", {})
         if part.name not in found:
@@ -3493,16 +3497,24 @@ class _Model:
             every = inside_corners(self.solids[k]) if part.name in self.cores else []
             kept = [c for c in every if not any(
                 region.holds(c.line[len(c.line) // 2]) for region in _joint_regions)]
+            layer = getattr(self, "skin_layers", {}).get(part.name)
+            if layer is not None and len(layer.places):
+                for corner, deep in zip(kept, skin_depths(kept, layer.places[:, :3],
+                                                          layer.depth), strict=True):
+                    corner.skin_mm = deep
             found[part.name], left[part.name] = kept, len(every) - len(kept)
         return found[part.name]
 
-    def _at_corner(self, part: PartAt, places: np.ndarray) -> np.ndarray:
+    def _at_corner(self, part: PartAt, places: np.ndarray, under_skin: bool = False
+                   ) -> np.ndarray:
         """Which of `places` lie within reach of one of the part's inside corners, each its own
-        (`corners.reach_of`), where the corner rule judges them (mqucifer/print-shop#407)."""
+        (`corners.reach_of`), where the corner rule judges them (mqucifer/print-shop#407); a
+        core's, `under_skin`, within its skin's local thickness there and its reach past it
+        (mqucifer/print-shop#468)."""
         found = self.corners_of(part)
         if not found or not len(places):
             return np.zeros(len(places), dtype=bool)
-        return within_corners(places, found)
+        return within_corners(places, found, under_skin)
 
     def _cornered(self, part: PartAt, strain: np.ndarray, places: np.ndarray) -> dict[str, Any]:
         """Strains at `places` read as `_judged` reads them, away from the part's sharp concave
@@ -4702,12 +4714,14 @@ CORNER_KEYS = ("across_layers_pct", "across_at", "stretch_pct", "stretch_is", "s
                "stretch_from_layers_deg", "stretch_from_lines_deg")
 
 
-def _corner_read(read: dict[str, Any], edges: list[Corner]) -> dict[str, Any]:
+def _corner_read(read: dict[str, Any], edges: list[Corner],
+                 under_skin: bool = False) -> dict[str, Any]:
     """A skin's or a core's figures within reach of its sharp concave `edges`, as the corner
     rule judges them (mqucifer/print-shop#407): its limits times `CORNER_FACTOR`, its own beside
     them (`own_across_limit_pct`, `own_stretch_limit_pct`), the factor, how far the rule reaches,
     the radius the reply advises, and the most the faces turn at the edges its worst places are
-    nearest."""
+    nearest. A core's, `under_skin`, marked with the skin's local thickness it reaches past
+    there (`skin_mm`, mqucifer/print-shop#468)."""
     found = {key: read[key] for key in CORNER_KEYS if key in read}
     for key in ("across_limit_pct", "stretch_limit_pct"):
         found[f"own_{key}"] = float(read[key])
@@ -4718,6 +4732,9 @@ def _corner_read(read: dict[str, Any], edges: list[Corner]) -> dict[str, Any]:
     found["radius_mm"] = round(max((edges[w].radius_mm for w in which if w >= 0), default=0.0), 3)
     found["reach_mm"] = round(max((edges[w].reach_mm for w in which if w >= 0),
                                   default=CORNER_REACH_MM), 3)
+    if under_skin:
+        found["skin_mm"] = round(max((edges[w].skin_mm for w in which if w >= 0), default=0.0),
+                                 3)
     found.update(factor=CORNER_FACTOR, round_mm=ROUND_MM,
                  under_mm=CORNER_RADIUS_MM)
     return found
@@ -6059,9 +6076,13 @@ def _corner_judged(report: Report, where: str, name: str, one: dict[str, Any],
         for c, mesh in ((mine, ""), (theirs, " on the coarser mesh")) if c
         for way, what in ((True, f"pulled across its layers{mesh}"),
                           (False, f"stretched{mesh}")))
+    skin = first.get("skin_mm")
+    reached = (f"within its skin's {skin:g} mm there and {first['reach_mm']:g} mm past it, as a "
+               "core lies under its skin (mqucifer/print-shop#468)" if skin
+               else f"within {first['reach_mm']:g} mm of it")
     report.line(
         f"{where} at {_corner_said(first)}, its faces turning {first['turn_deg']:.0f}° there, "
-        f"within {first['reach_mm']:g} mm of it, read by the corner rule: {figures}, "
+        f"{reached}, read by the corner rule: {figures}, "
         f"each its limit times the rule's {first['factor']:g} (the Sponsor's decision on "
         "mqucifer/print-shop#407), as a read has no one figure at a sharp inside corner, it "
         "grows as the mesh is refined there, and the beam test bed's stepped and notched beams "

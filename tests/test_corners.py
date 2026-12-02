@@ -5,12 +5,13 @@ made-up normals and solids: no image. The B-rep's own edges are read in `test_lo
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 
-from print_shop.bench import corners, limits, load
+from print_shop.bench import as_printed, corners, limits, load, wedges
 from print_shop.bench.report import Report
 
 
@@ -341,3 +342,156 @@ def test_a_corner_in_a_through_bolt_s_region_is_the_joint_s() -> None:
     assert not region.holds(np.array([9.5, 0, 10])), "past its radius"
     assert not region.holds(np.array([0.0, 0, 19.5])), "past the seat"
     assert not region.holds(np.array([0.0, 0, -9.5])), "past the far end"
+
+
+# --------------------------------------------------------------------------
+# A core under its skin at a corner (mqucifer/print-shop#468)
+# --------------------------------------------------------------------------
+
+#: The planted stepped bar (`cae_cases/make_fixtures.py`, `edged`): 120 x 20 x 10, its top
+#: stepped down to 6 mm from x 60, its one inside corner along y at x 60 and z 6. Its riser is
+#: 4 mm tall, so the corner reaches 1 mm; printed with 2 walls of 0.45 mm lines and 5 top
+#: layers of 0.2 mm, as `make_fixtures.PRINT` has it.
+STEP_AT, STEP_TALL = 60.0, 6.0
+WALLS = as_printed.wall_thickness(2, 0.45, 0.2)
+TOP = 5 * 0.2
+
+
+def _step() -> corners.Corner:
+    line = np.array([[STEP_AT, y, STEP_TALL] for y in np.arange(0.0, 20.5, 0.5)])
+    return corners.Corner(line, 90.0, 0.0, corners.reach_of([10.0 - STEP_TALL, 120 - STEP_AT]))
+
+
+def _skin_triangles() -> tuple[np.ndarray, np.ndarray]:
+    """Its skin's outer triangles as the read lays them, a strip on each face by the corner
+    and on its top and bottom far off, with each one's depth: the riser's its walls, the
+    tread's and the top's its top shells, the bottom's its 3 bottom layers; and a triangle off
+    the far end's top 5 mm from the corner, made deeper than any, that meets nothing."""
+    riser = [[STEP_AT, 2, 6], [STEP_AT, 4, 6], [STEP_AT, 3, 7]]
+    tread = [[STEP_AT, 2, 6], [61, 3, 6], [STEP_AT, 4, 6]]
+    top = [[20, 2, 10], [21, 3, 10], [20, 4, 10]]
+    bottom = [[60, 2, 0], [61, 3, 0], [60, 4, 0]]
+    away = [[65, 2, 6], [66, 3, 6], [65, 4, 6]]
+    outer = np.array([riser, tread, top, bottom, away], dtype=float)
+    return outer, np.array([WALLS, TOP, TOP, 0.6, 3.0])
+
+
+#: A core's point just under the skin at the step's inside corner, past the skin's mitred inner
+#: node (`wedges.inner_nodes`) by 0.05 mm each way; and the core 5 mm along the bar from it,
+#: under the tread's skin.
+UNDER = np.array([STEP_AT - WALLS - 0.05, 10.0, STEP_TALL - TOP - 0.05])
+AWAY = np.array([STEP_AT - 5.0, 10.0, STEP_TALL - TOP - 0.05])
+
+
+def test_a_corner_s_skin_is_the_deepest_its_wedges_lay_on_the_faces_meeting_it() -> None:
+    """mqucifer/print-shop#468: the stepped bar's corner's skin's local thickness is the deepest
+    of the triangles with a node on it, its tread's top shells, deeper than its riser's walls;
+    the bar's top and bottom, far off, and a deeper triangle 5 mm off, don't meet it. No skin
+    laid there, none."""
+    outer, depth = _skin_triangles()
+    assert corners.skin_depths([_step()], outer, depth) == [pytest.approx(TOP)]
+    assert corners.skin_depths([_step()], outer[[0, 2, 3, 4]], depth[[0, 2, 3, 4]]) == [
+        pytest.approx(WALLS)]
+    assert corners.skin_depths([_step()], outer[2:], depth[2:]) == [0.0]
+    assert corners.skin_depths([_step()], np.zeros((0, 3, 3)), np.zeros(0)) == [0.0]
+
+
+def test_a_core_just_under_the_skin_at_a_step_s_corner_is_the_corner_s() -> None:
+    """mqucifer/print-shop#468: the core under the stepped bar's skin at its inside corner lies
+    past the skin's depth, so past the 1 mm the corner reaches a skin's figure; it's the
+    corner's within the skin's thickness there and the reach past it. The core 5 mm along the
+    bar, and a skin's figure just as far from the corner, aren't."""
+    step = _step()
+    outer, depth = _skin_triangles()
+    step.skin_mm = corners.skin_depths([step], outer, depth)[0]
+    assert step.reach_mm == pytest.approx(1.0)
+    off = corners.polyline_distance(UNDER[None], step.line)[0]
+    assert step.reach_mm < off < step.reach_mm + step.skin_mm, "beyond the reach, within skin"
+    assert corners.within(UNDER[None], [step], under_skin=True).tolist() == [True]
+    assert corners.within(AWAY[None], [step], under_skin=True).tolist() == [False]
+    assert corners.within(UNDER[None], [step]).tolist() == [False], "a skin's reach as before"
+    # A corner with no reach reaches nothing, a core under its skin or not.
+    step.reach_mm = 0.0
+    assert corners.within(UNDER[None], [step], under_skin=True).tolist() == [False]
+
+
+def _stepped_model(monkeypatch: pytest.MonkeyPatch, laid: bool = True) -> Any:
+    """`load._Model`'s corner reading on the planted stepped bar, with its skin's wedges as the
+    read lays them (`wedges.Layer`), its B-rep's one corner planted in place of FreeCAD's."""
+    outer, depth = _skin_triangles()
+    places = np.zeros((len(outer), 15, 3))
+    places[:, :3] = outer
+    layer = wedges.Layer(np.zeros((len(outer), 15), dtype=int), np.zeros((0, 3)), places,
+                         np.zeros(len(outer), dtype=int), depth, outer.mean(axis=1),
+                         np.tile([0.0, 0, 1], (len(outer), 1)), np.zeros(len(outer)))
+    model: Any = object.__new__(load._Model)
+    model.assembly = SimpleNamespace(parts=[SimpleNamespace(name="bar")])
+    model.solids = [None]
+    model.cores = {"bar": None}
+    model.skin_layers = {"bar": layer} if laid else {}
+    monkeypatch.setattr(load, "inside_corners", lambda solid: [_step()])
+    return model
+
+
+def test_the_read_judges_a_core_under_its_skin_at_a_corner_by_the_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mqucifer/print-shop#468: the read takes each corner's skin from its own wedges, records
+    it with the corner, and reaches a core's figure under the stepped bar's skin at its corner,
+    not the core's 5 mm off nor a skin's beyond the reach. With no wedge laid at the corner, a
+    core's figure is reached as a skin's is."""
+    model = _stepped_model(monkeypatch)
+    part = model.assembly.parts[0]
+    found = model.corners_of(part)
+    assert [c.skin_mm for c in found] == [pytest.approx(TOP)]
+    assert found[0].plain()["skin_mm"] == pytest.approx(TOP)
+    both = np.array([UNDER, AWAY])
+    assert model._at_corner(part, both, under_skin=True).tolist() == [True, False]
+    assert model._at_corner(part, both).tolist() == [False, False]
+    bare = _stepped_model(monkeypatch, laid=False)
+    assert bare._at_corner(part, both, under_skin=True).tolist() == [False, False]
+
+
+def _stepped_core(stretch: float, at_corner: float) -> dict[str, Any]:
+    """A 20% grid core in the stepped bar read `stretch` along it away from its corner, and
+    `at_corner` just under its skin there, marked with the skin it reaches past."""
+    step = _step()
+    step.skin_mm = TOP
+    read = {"cell": "the part", "said": "grid at 20%", "cell_mm": 4.07,
+            "across_layers_pct": 0.1, "across_at": [30.0, 10, 3], "across_limit_pct": 0.481,
+            "stretch_pct": stretch, "stretch_is": "pull", "stretch_at": [30.0, 10, 3],
+            "stretch_from_layers_deg": 0.0, "stretch_from_lines_deg": 0.0,
+            "stretch_limit_pct": 1.51}
+    read["corner"] = load._corner_read({**read, "stretch_pct": at_corner,
+                                        "stretch_at": UNDER.tolist()}, [step], under_skin=True)
+    return read
+
+
+def test_a_core_s_corner_is_marked_with_the_skin_it_reaches_past_and_said() -> None:
+    """mqucifer/print-shop#468: the stepped bar's core at its corner, over its own 1.51% and
+    within 3 times it on both meshes: OK by the corner rule, its `corner` keeping the skin's
+    thickness, and the reply saying it reaches past the skin. A skin's corner has no such mark.
+    Past 3 times its limit there, it fails as any corner does."""
+    fine, coarse = _skin(0.5), _skin(0.5)
+    fine["cores"], coarse["cores"] = [_stepped_core(1.2, 1.91)], [_stepped_core(1.1, 1.7)]
+    report, fails, apart, cornered = _judged(fine, coarse)
+    assert not fails and not apart and cornered == ["bar"]
+    corner = fine["cores"][0]["corner"]
+    assert corner["skin_mm"] == pytest.approx(TOP) and corner["reach_mm"] == pytest.approx(1.0)
+    said = " ".join(report.facts)
+    assert "within its skin's 1 mm there and 1 mm past it, as a core lies under its skin" in said
+    assert "skin_mm" not in _skin(0.5, 1.8)["corner"]
+    fine["cores"] = [_stepped_core(1.2, 4.6)]
+    _, fails, _, _ = _judged(fine, coarse)
+    assert len(fails) == 1 and "over 3 times its 1.51% limit there" in fails[0]
+
+
+def test_a_core_s_figure_away_from_its_corner_keeps_its_own_limit() -> None:
+    """mqucifer/print-shop#468 leaves a core away from corners as it was: the stepped bar's
+    core over its own limit 5 mm from its corner fails against that limit, not 3 times it,
+    whatever its corner reads."""
+    fine, coarse = _skin(0.5), _skin(0.5)
+    fine["cores"], coarse["cores"] = [_stepped_core(1.6, 1.0)], [_stepped_core(1.55, 1.0)]
+    _, fails, apart, cornered = _judged(fine, coarse)
+    assert not apart and cornered == []
+    assert len(fails) == 1 and "over its infill's 1.51% that way" in fails[0], fails

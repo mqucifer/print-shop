@@ -25,6 +25,15 @@ the mesh's: concave, the part outside the cylinder and the space on its axis's s
 half a turn round, so a hole isn't one; and tangent, within `SHARP_DEG`, to the faces it meets
 along its straight sides (`small_fillets`). It's kept as its straight lines across its turn, no
 more than `STEP_MM` apart round it, so a place's distance from it is its distance from the face.
+
+A printed part's core lies under its skin, at least the skin's depth from any edge, so a reach
+under that depth never reaches it, though the test bed's stepped beam broke by its core at its
+corner (mqucifer/print-shop#468). So a core's figure is the corner's within the skin's local
+thickness there and the corner's reach past it (`within`, `under_skin`): the deepest the read's
+wedges lay the skin, its walls or its shells, on the faces meeting at the corner
+(`skin_depths`). At a square corner the read mitres the skin round it, so the core's nearest
+point lies √2 times the depth from the edge, within reach wherever the reach is √2 − 1 times
+the depth or more. A skin's figure is the corner's within the reach alone, as before.
 """
 
 from __future__ import annotations
@@ -52,6 +61,7 @@ __all__ = [
     "polyline_distance",
     "reach_of",
     "sharp_concave",
+    "skin_depths",
     "small_fillets",
     "turn_deg",
     "width_along",
@@ -91,25 +101,33 @@ OFF_MM = 0.02
 #: the same axis taken with it: a hole's faces, or a slot's end's, turn 180 or more however
 #: they're split (the cold review of mqucifer/print-shop#449).
 FILLET_MOST_DEG = 179.0
+#: How near a corner a skin's triangle must have a node to meet it, in mm (`skin_depths`): a
+#: mesh's node on a sharp edge lies on its polyline, and one on a fillet within half the
+#: `STEP_MM` its lines lie apart round it.
+SKIN_ON_MM = STEP_MM / 2
 
 
 @dataclass
 class Corner:
     """A stretch of an inside corner: its points along it, in the assembly's axes; the most its
     faces' normals turn across it there, in degrees (90 at a slot's square corner, or round a
-    quarter-round fillet); its radius, 0 where it's sharp; and how far from it a figure is the
-    corner's (`reach_of`)."""
+    quarter-round fillet); its radius, 0 where it's sharp; how far from it a figure is the
+    corner's (`reach_of`); and the skin's local thickness where it meets it, in mm
+    (`skin_depths`), that a core's figure is the corner's within and its reach past
+    (mqucifer/print-shop#468), 0 where the read lays no skin there."""
 
     line: np.ndarray
     turn_deg: float
     radius_mm: float = 0.0
     reach_mm: float = CORNER_REACH_MM
+    skin_mm: float = 0.0
 
     def plain(self) -> dict[str, Any]:
         ends = self.line[[0, -1]]
         return {"from": [round(float(v), 3) for v in ends[0]],
                 "to": [round(float(v), 3) for v in ends[1]], "turn_deg": round(self.turn_deg, 1),
-                "radius_mm": round(self.radius_mm, 3), "reach_mm": round(self.reach_mm, 3)}
+                "radius_mm": round(self.radius_mm, 3), "reach_mm": round(self.reach_mm, 3),
+                "skin_mm": round(self.skin_mm, 3)}
 
 
 @dataclass
@@ -430,11 +448,33 @@ def nearest(places: np.ndarray, corners: list[Corner]) -> tuple[np.ndarray, np.n
     return least, which
 
 
-def within(places: np.ndarray, corners: list[Corner]) -> np.ndarray:
-    """Which of `places` lie within some corner's own reach of it (`Corner.reach_mm`)."""
+def skin_depths(corners: list[Corner], outer: np.ndarray, depth: np.ndarray,
+                near: float = SKIN_ON_MM) -> list[float]:
+    """Each corner's skin's local thickness, in mm: the deepest of the skin's triangles with a
+    node within `near` of it, `outer` each one's three nodes and `depth` its skin's depth, its
+    walls' or its shells' as the read lays them (`wedges.depths`, `wedges.Layer`); 0 where
+    none meets it, so a core there is reached as a skin is (mqucifer/print-shop#468)."""
+    outer = np.asarray(outer, dtype=float).reshape(-1, 3, 3)
+    depth = np.asarray(depth, dtype=float).reshape(-1)
+    found = []
+    for corner in corners:
+        if not len(outer):
+            found.append(0.0)
+            continue
+        off = polyline_distance(outer.reshape(-1, 3), corner.line).reshape(-1, 3).min(axis=1)
+        meets = off <= near
+        found.append(float(depth[meets].max()) if meets.any() else 0.0)
+    return found
+
+
+def within(places: np.ndarray, corners: list[Corner], under_skin: bool = False) -> np.ndarray:
+    """Which of `places` lie within some corner's own reach of it (`Corner.reach_mm`); a
+    core's, `under_skin`, within its skin's local thickness there and its reach past it
+    (`Corner.skin_mm`, mqucifer/print-shop#468). A corner with no reach reaches nothing."""
     places = np.asarray(places, dtype=float).reshape(-1, 3)
     found = np.zeros(len(places), dtype=bool)
     for corner in corners:
         if corner.reach_mm > 0:
-            found |= polyline_distance(places, corner.line) <= corner.reach_mm
+            far = corner.reach_mm + (corner.skin_mm if under_skin else 0.0)
+            found |= polyline_distance(places, corner.line) <= far
     return found
