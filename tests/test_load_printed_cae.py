@@ -367,6 +367,32 @@ def test_a_bar_with_a_box_whose_mesh_is_shifted_is_refused(cae: Any) -> None:
     assert "core rings" in shifted.text and "OCCT's on its B-rep" in shifted.text, shifted.text
 
 
+def test_a_box_s_rings_alone_wrong_are_refused_naming_the_box(cae: Any) -> None:
+    """The cold review of mqucifer/print-shop#441: an error only the box's settings show is
+    refused, by the box's rings, held where they're read. The lofted bar with its box of 4
+    walls, the box's cell's rings alone moved `load_forced.SHIFT_MM` across its layers, the
+    part's own right: refused, naming the box's settings."""
+    shifted = forced(cae, "shifted-region-rings", "load", "load/printed-bowed-up-walls.json",
+                     "--weight", "1", "--at", bowed_up_at(cae))  # fmt: skip
+    assert shifted.verdict == "NO ANSWER", shifted.text
+    assert "core rings for latch's settings, within it and" in shifted.text, shifted.text
+
+
+def test_a_short_box_between_the_part_s_sampled_layers_has_its_rings_held(cae: Any) -> None:
+    """The cold review of mqucifer/print-shop#441: a box of 4 walls 0.5 mm tall across the
+    beam, its layers 10 to 12, between the 12 of its 50 the part's own rings are held at, the
+    8th and 13th: its rings are held at its own layers, not passed at none, and it reads."""
+    answer = forced(cae, "unrefined", "load", "load/printed-short-box.json", *TIP)
+    read_or_cornered(answer)
+    whole = {int(k) for k in np.linspace(0, 49, classify.RINGS_SAMPLES)}
+    assert not whole & {10, 11, 12}
+    cells = {c["cell"]: c for c in answer.numbers["printed"]["beam"]}
+    latch = cells["latch"]
+    assert latch["rings_layers"] >= 1 and latch["rings_reach_mm"] is not None, latch
+    assert latch["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, latch
+    assert latch["walls_mm"] == pytest.approx(as_printed.wall_thickness(4, 0.45, 0.2), abs=1e-3)
+
+
 #: How near the iterative solver, balanced to `load.RESIDUAL`, reads a planted part to the
 #: direct one: a part in a hundred thousand, as at 1e-6 the 2-20 beam and the joined halves
 #: read every figure the same as direct to all six it prints (the Sponsor's choice on

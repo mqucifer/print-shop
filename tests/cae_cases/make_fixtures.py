@@ -1102,6 +1102,8 @@ PRINT = {"line_width": 0.45, "top": 5, "bottom": 3, "pattern": "grid", "infill_a
          "layer_height": 0.2, "up": "+z"}
 #: The printed bar's walls and densities, and its box round the root.
 PRINT_WALLS, PRINT_INFILL = (2, 4), (20, 40, 60)
+#: A short box across the beam's middle, its layers 10 to 12 of 0.2 mm (mqucifer/print-shop#441).
+SHORT_BOX = [[40.0, -1.0, 2.05], [60.0, BEAM_W + 1, 2.55]]
 
 
 def printed() -> None:
@@ -1135,6 +1137,12 @@ def printed() -> None:
     settings = {**PRINT, "walls": 2, "infill": 20, "regions": [tip]}
     row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}
     assembly(out / "printed-tip-dense.json", [row], held=wall)
+    # A box of 4 walls 0.5 mm tall, its layers 10 to 12, between the beam's 12 spread over its
+    # 50, the 8th and the 13th (the cold review of mqucifer/print-shop#441).
+    short = {"name": "latch", "box": SHORT_BOX, "walls": 4, "why": "a short latch"}
+    settings = {**PRINT, "walls": 2, "infill": 20, "regions": [short]}
+    row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}
+    assembly(out / "printed-short-box.json", [row], held=wall)
     # The beam printed turned over, own -z up: its 5 top layers on its z 0 face.
     settings = {**PRINT, "walls": 2, "infill": 20, "up": "-z"}
     row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}

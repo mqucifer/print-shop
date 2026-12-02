@@ -354,7 +354,9 @@ class Layered:
         unchecked (the cold review).
 
         Each cell's rings are held where they're read (`place`): the part's own over the whole
-        layer, and a region's within its region there, grown by `reach`, how far past its
+        layer, at `samples` layers over the part's height; and a region's at as many over its
+        own span of layers (`span`), and one held at none is refused, within its region there,
+        grown by `reach`, how far past its
         middle an element read by its middle's cell reaches (`exact`, `reach_of`). Its
         region's settings over the whole layer are rings nothing is read by: a box of 4 walls
         round a latch, so held, refused the part for a 4-wall offset GEOS and OCCT read apart
@@ -376,10 +378,26 @@ class Layered:
         # so its layers run along z, its layer's two axes along x and y in order, a rotation.
         part, solids, sign = self._turned_to_z()
         found = {key: _Held() for key in alike}
+        # The part's own at `samples` layers over its height; a region's at as many over its
+        # own span of layers, as one between the part's would be held at none (the cold
+        # review of mqucifer/print-shop#441).
+        whole_layers = {int(k) for k in np.linspace(0, self.count - 1, samples)}
+        layers_of: dict[tuple[float, ...], set[int]] = {}
+        for key, group in alike.items():
+            if any(not cell.regions for cell in group):
+                layers_of[key] = whole_layers
+                continue
+            layers_of[key] = set()
+            for cell in group:
+                span = self.span(cell)
+                if span is not None:
+                    layers_of[key] |= {int(k) for k in np.linspace(*span, samples)}
         read = 0
-        for k in sorted({int(k) for k in np.linspace(0, self.count - 1, samples)}):
+        for k in sorted(set().union(*layers_of.values())):
             at = self.low + (k + 0.5) * self.height
             for key, group in alike.items():
+                if k not in layers_of[key]:
+                    continue
                 places = [self.place(k, cell, reach) for cell in group]
                 place = (None if any(p is None for p in places)
                          else shapely.union_all(places))  # fmt: skip
@@ -409,6 +427,17 @@ class Layered:
                           max([c.area_pct for c in worst], default=0.0), None,
                           max([c.apart_mm for c in worst], default=0.0),
                           max([c.area_of_bound for c in worst], default=0.0), cells)
+
+    def span(self, cell: Cell) -> tuple[int, int] | None:
+        """A region's cell's first and last layer, where all its regions meet along the
+        part's layers, by their solids' extent; None where they don't (`against_brep`)."""
+        first, last = 0, self.count - 1
+        solids = dict((region.name, solid) for region, solid in self.regions)
+        for label in cell.regions:
+            low, high = as_printed._span(solids[label], self.layers)
+            first = max(first, int(self.layer_of(np.array([low]))[0]))
+            last = min(last, int(self.layer_of(np.array([high]))[0]))
+        return (first, last) if first <= last else None
 
     def place(self, layer: int, cell: Cell, reach: float) -> Any | None:
         """Where a cell's rings are read in a layer, in its two axes, as a Shapely geometry:
@@ -1434,6 +1463,10 @@ class RingsCheck:
         for cell in self.cells.values():
             if cell is not self and cell.fails() is not None:
                 return cell.fails()
+        if self.within is not None and self.layers == 0:
+            return (f"its layers' core rings for {self.within}'s settings were held to OCCT's "
+                    "on its B-rep at no layer, as no layer read for them holds it, and a cell's "
+                    "rings are held where they're read")
         if self.farthest_mm > RINGS_FARTHEST_MM or self.area_of_bound > 1:
             where = (f" for {self.within}'s settings, within it and {self.reach_mm:g} mm round "
                      "it," if self.within is not None and self.reach_mm is not None else "")

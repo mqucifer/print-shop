@@ -389,6 +389,10 @@ def test_a_region_s_rings_are_held_where_they_re_read_as_tight_as_the_whole_laye
     said = classify.RingsCheck(12, 0.0, 0.0, None, cells={"the part": classify._Held().check(
         None, None), "latch": found}).fails()  # fmt: skip
     assert said is not None and "for latch's settings, within it and 5 mm round it" in said
+    # A region's cell held at no layer is refused, never passed as agreeing (the cold review).
+    none = classify._Held().check("latch", 5.0).fails()
+    assert none is not None and "at no layer" in none
+    assert classify._Held().check(None, None).fails() is None
 
 
 def test_an_element_reaches_its_corners_farthest_apart_across_its_layers() -> None:

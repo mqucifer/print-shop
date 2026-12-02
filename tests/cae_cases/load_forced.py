@@ -37,6 +37,9 @@ Nothing here changes how the bench reads anything else.
 - `shifted-mesh`: the part's mesh each layer's core rings are read from, as Orca slices it,
   moved `SHIFT_MM` across its layers, its regions' left where they are: its core the same in
   area, so the band check can't see it (mqucifer/print-shop#441);
+- `shifted-region-rings`: only a region's cells' core rings moved `SHIFT_MM` across the
+  layers, the part's own left right, so only holding a region's rings sees it (the cold
+  review of mqucifer/print-shop#441);
 - `mitred`: every square edge's wedges mitred, unrefined, the reference at an edge across the
   stress where the mitre stands, as at `load`'s own mesh;
 - `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
@@ -243,6 +246,21 @@ elif mode == "shifted-mesh":
         return right(moved[id(mesh)][1], *args, **kwargs)
 
     slices.layer_rings = shifted
+elif mode == "shifted-region-rings":
+    classify: Any = importlib.import_module("bench.classify")
+    import numpy as np
+
+    sparse = classify.Layered.sparse
+
+    def region_shifted(self: Any, layer: int, cell: Any) -> Any:
+        rings = sparse(self, layer, cell)
+        if rings is None or not cell.regions:
+            return rings
+        by = np.zeros(2)
+        by[0] = SHIFT_MM
+        return [ring + by for ring in rings]
+
+    classify.Layered.sparse = region_shifted
 elif mode == "straight":
     solve = load._Model.solve
 
