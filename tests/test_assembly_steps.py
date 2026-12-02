@@ -178,7 +178,7 @@ REQUEST = """\
 Put the given parts together as one assembly. They're approved: don't change them.
 
 ## Kind
-assembly
+furniture-assembly
 
 ## Requirements
 - Nothing passes into anything.

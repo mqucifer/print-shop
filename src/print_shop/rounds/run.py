@@ -141,8 +141,9 @@ SAID_KINDS = {
 }
 #: A round's opening where every need passed and a check of the harness's own didn't.
 OWN_CHECKS_DIDNT = "and the harness's own checks on the files to be printed didn't."
-#: A request's `## Kind` word that makes its run an assembly run, `assembly` or
-#: `furniture-assembly` (mqucifer/print-shop#365).
+#: A request's `## Kind` word that makes its run an assembly run, as `furniture-assembly`
+#: (mqucifer/print-shop#365). `assembly` alone names no toolset, so `start` refuses it since
+#: mqucifer/print-shop#445; a run started with it before still reads as one.
 ASSEMBLY_KIND = "assembly"
 #: How much of a person's message the compaction note quotes, where it asks nothing.
 SAID_CHARS = 300
@@ -219,6 +220,9 @@ class State:
     # is false for a run from before them, which keeps every command it had.
     kind: str | None = None
     toolsets: bool = False
+    # The toolset line `start` printed: the kind, the toolset it took and its bench commands
+    # (mqucifer/print-shop#445). None for a run started before it.
+    toolset_line: str | None = None
     # The files the latest `done` named as the part, and the call it was at: a file it left out
     # has left the part, and a failing `thin` on it isn't said any more.
     part: list[str] | None = None
@@ -677,6 +681,10 @@ class Run:
             form = forms.read(request)
         except forms.NotAForm as exc:
             raise Refused(str(exc)) from exc
+        # Said before anything is made, never found mid-run (mqucifer/print-shop#445).
+        wrong_kind = toolsets.refusal(form.kind)
+        if wrong_kind:
+            raise Refused(wrong_kind)
         for reference in references:
             if not reference.is_file():
                 raise Refused(f"there's no reference file {reference}")
@@ -709,6 +717,7 @@ class Run:
                 "at": run.limits.trim_reasoning_at,
                 "keep": run.limits.trim_keep,
             }
+        run.state.toolset_line = run.toolset.line(form.kind)
         run.tools.use(run.toolset)
         read = getattr(send, "effort", None)
         effort, effort_from = (
@@ -730,6 +739,7 @@ class Run:
                 "kind": run.toolset.kind,
                 "commands": list(run.toolset.commands),
                 "skills": list(run.toolset.skills),
+                "line": run.state.toolset_line,
             },
             reasoning_effort=effort,
             reasoning_effort_from=effort_from,

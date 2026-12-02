@@ -667,6 +667,8 @@ def main() -> int:
                     assembly_run=args.assembly_run,
                     glass_lips=args.glass_lips,
                 )
+                # Seen at the start, before the model's first call (mqucifer/print-shop#445).
+                print(run.state.toolset_line, flush=True)
                 if args.right:
                     scores.keep_right(run.folder, args.right, run.ledger)
             else:

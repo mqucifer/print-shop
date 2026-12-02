@@ -23,9 +23,10 @@ differs from its start, with no hash stated for it since, is refused as changed.
 before the start's hashes, with no hash stated, holds none, and is refused.
 
 **Which run is one** (mqucifer/print-shop#365): marked by whoever started it or a person at a
-resume, or a request whose `## Kind` names an assembly, or a run whose latest breakdown names only
-given parts (`Run._assembly_run_by`). A given file is never read for printing: the reply names the
-placed parts' approving runs, and each other given file, a stand-in say, as not read either.
+resume, or a request whose `## Kind` names an assembly as a qualifier, `furniture-assembly`, or a
+run whose latest breakdown names only given parts (`Run._assembly_run_by`). A given file is never
+read for printing: the reply names the placed parts' approving runs, and each other given file, a
+stand-in say, as not read either.
 
 **The run that approved each.** The line that states a file's hash may say `approved in <run>`,
 and a fact named for the file may too. Where neither names a run, it's said: "approved run not

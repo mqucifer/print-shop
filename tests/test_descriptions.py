@@ -28,7 +28,7 @@ A shelf bracket, made up for this test.
 - It holds the shelf.
 
 ## Kind
-bracket
+furniture-bracket
 """
 ARM = {
     "id": "arm",
