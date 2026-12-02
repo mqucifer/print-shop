@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -546,6 +547,63 @@ def test_a_waiting_job_moved_to_another_material_comes_back_to_the_review_with_i
     assert "PETG" in asked.review.profiles.used.filament.name
     shop.review(queue, job_id)
     wait_until(lambda: shop.waits(job_id) is Waits.READY)
+
+
+def test_a_queue_put_by_as_a_moved_job_is_prepared_again_joins_only_what_started(
+    shop: Shop, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A move prepares its job again on a thread of its own, which can come as the queue is put
+    by: put by joins a preparing that has started, never one about to (mqucifer/print-shop#455).
+
+    Held by events, never by how fast the host is: put by takes its jobs and waits, the move's
+    preparing is made and waits to start, and only then does put by come to the job's thread."""
+    starting, may_start = threading.Event(), threading.Event()
+    joining, may_join = threading.Event(), threading.Event()
+
+    class HeldStart(threading.Thread):
+        def start(self) -> None:
+            if self.name.startswith("prepare-"):
+                starting.set()
+                assert may_start.wait(WAIT_S), "the preparing was never let start"
+            super().start()
+
+    class HeldJoin:
+        """The queue's offerer, joined only once let."""
+
+        def __init__(self, offerer: threading.Thread) -> None:
+            self.offerer = offerer
+
+        def join(self, timeout: float | None = None) -> None:
+            joining.set()
+            assert may_join.wait(WAIT_S), "put by was never let go on"
+            self.offerer.join(timeout)
+
+    put_by: list[BaseException] = []
+    with shop.daemon() as daemon:
+        queue = shop.queue(daemon).__enter__()
+        job_id = queue.add([Adding(shop.part("moved"))])[0][0]
+        shop.ready(queue, job_id)
+        assert queue._offerer is not None
+        queue._offerer = HeldJoin(queue._offerer)  # type: ignore[assignment]
+
+        def put() -> None:
+            try:
+                queue.__exit__(None, None, None)
+            except BaseException as exc:  # noqa: BLE001 - what put by raised is the finding
+                put_by.append(exc)
+
+        closing = threading.Thread(target=put, name="put-by", daemon=True)
+        closing.start()
+        assert joining.wait(WAIT_S), "put by never came to the offerer"
+        monkeypatch.setattr(print_queue, "threading",
+                            SimpleNamespace(**{**vars(threading), "Thread": HeldStart}))
+        assert isinstance(queue.move(job_id, GREY), list)
+        assert starting.wait(WAIT_S), "the move never prepared the job again"
+        may_join.set()
+        closing.join(WAIT_S)
+        may_start.set()
+    assert not closing.is_alive(), "put by never ended"
+    assert put_by == []
 
 
 def test_moved_to_another_variety_a_temperature_or_fan_comes_back_unticked(
