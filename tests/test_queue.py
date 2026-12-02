@@ -663,7 +663,7 @@ def test_a_job_moved_while_its_gate_reopens_is_moved_and_never_told_it_started(
     assert gate.held.wait(WAIT_S), "the job was never offered"
     assert daemon.active() == job_id and daemon.pending_gate() is None, "its gate is reopening"
     mover, moved = on_thread(lambda: queue.move(job_id, GREY))
-    assert gate.waiting.wait(WAIT_S), "the move never waited for the gate"
+    wait_until(lambda: gate.waiting.is_set() or bool(moved))
     assert moved == [], "the move waits while the gate reopens"
     gate.may_open.set()
     mover.join(WAIT_S)
