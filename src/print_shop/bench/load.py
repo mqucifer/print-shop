@@ -6048,9 +6048,9 @@ def _corner_judged(report: Report, where: str, name: str, one: dict[str, Any],
 
 def _round_it(corner: dict[str, Any]) -> str:
     """The reply's advice at an inside corner (mqucifer/print-shop#407): round it, or more."""
-    return (f"round it, a radius of {corner['round_mm']:g} mm at least, and the read "
-            f"converges there, by the corner rule under {corner['under_mm']:g} mm and against "
-            "its own limit from it on" if corner.get("radius_mm", 0) < corner["round_mm"] else
+    return (f"round it, a radius of {corner['round_mm']:g} mm at least, read by the corner "
+            f"rule under {corner['under_mm']:g} mm and against its own limit from it on"
+            if corner.get("radius_mm", 0) < corner["round_mm"] else
             f"a radius of {corner['under_mm']:g} mm or more is judged against its own limit")
 
 

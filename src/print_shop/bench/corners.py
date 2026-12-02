@@ -60,8 +60,10 @@ __all__ = [
 #: the corner, over it out to 1 mm from the edge, and under it from 1.5 mm on, on both meshes.
 CORNER_REACH_MM = 2.0
 #: The least radius the reply advises rounding an inside corner by, in mm: the finest a read
-#: meshes a printed part (`load.HELD_FINEST`), and the radius the planted slotted bar's two
-#: meshes read alike at.
+#: meshes a printed part (`load.HELD_FINEST`), so a fillet smaller is never resolved. The
+#: planted slot rounded so read its skin there alike on its two meshes, refined, on this Mac
+#: (within 3%), and 26% apart on CI's mesh: the least radius a read converges at on every
+#: platform is still open.
 ROUND_MM = 1.0
 #: The least turn between two faces' normals across an edge for it to be sharp, in degrees:
 #: a fillet meets its faces tangent, at none.
