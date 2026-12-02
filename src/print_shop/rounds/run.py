@@ -662,6 +662,9 @@ class Run:
         # replies have had the line after a call that circled.
         self.session.lead = self.lead
         self._circled_at = 0
+        # Each JSON file's reading as an assembly file, by its size and time, so `progress`
+        # doesn't parse one unchanged again (mqucifer/print-shop#444).
+        self._assemblies_seen: assembled.Seen = {}
         # Under the ask-only lock, the stage's own way to a stop stays open
         # (mqucifer/print-shop#192).
         self.session.stage_open = self.stage_open
@@ -2515,7 +2518,12 @@ class Run:
         self.state.progress_files = descriptions.seen(
             {}, descriptions.geometry(self.work), self.session.requests
         )
-        self.state.progress_assemblies = assembled.in_work(self.work)
+        self.state.progress_assemblies = self._assemblies()
+
+    def _assemblies(self) -> dict[str, str]:
+        """The run's assembly files, by what they place: the one `done` last named, where it
+        named one, or each JSON file shaped as one (`assembled.in_work`)."""
+        return assembled.in_work(self.work, self.state.assembly, self._assemblies_seen)
 
     def progress(self, name: Any) -> None:
         """Whether the call just made made progress, for `thrashing`: a part file written (by
@@ -2545,7 +2553,7 @@ class Run:
             # Tracked on every run, so a run that becomes an assembly run by its breakdown
             # doesn't count its assembly file as new; progress only on an assembly run's.
             was = self.state.progress_assemblies or {}
-            now_assemblies = assembled.in_work(self.work)
+            now_assemblies = self._assemblies()
             if now_assemblies != self.state.progress_assemblies:
                 self.state.progress_assemblies = now_assemblies
                 self.save()

@@ -7,8 +7,11 @@ box runs nothing. The parts and figures are made up.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from print_shop.rounds import assembled, transcript
 from print_shop.rounds import run as run_module
@@ -88,6 +91,91 @@ def test_an_assembly_in_scratch_isnt_progress(tmp_path: Path) -> None:
     run._progress_seed()
     compacting(run, {2, 3, 4})
     assert run.drive().name == run_module.THRASHING
+
+
+def _nowhere(n: int) -> dict[str, Any]:
+    """A note placing a file that isn't there, beside a given one."""
+    return {
+        "parts": [
+            {"name": "x", "file": "nowhere.step", "layers": "z", "at": [n, 0, 0]},
+            {"name": "left", "file": "references/left.step", "layers": "z"},
+        ]
+    }
+
+
+def _measured(n: int) -> dict[str, Any]:
+    """A file of readings keyed by the given files, one figure's last digit changed."""
+    return {
+        "parts": [
+            {"file": "references/left.step", "hole": [20.0, 10.0, 5.0 + n / 100]},
+            {"file": "references/right.step", "hole": [0.0, 10.0, 5.0]},
+        ]
+    }
+
+
+def _reordered(n: int) -> dict[str, Any]:
+    """The assembly with its parts in one order, then the other."""
+    parts = ASSEMBLY["parts"]
+    return {**ASSEMBLY, "parts": parts if n % 2 else list(reversed(parts))}
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [("notes/x.json", _nowhere), ("measured.json", _measured), ("table.json", _reordered)],
+    ids=["placing-a-missing-file", "readings-keyed-by-file", "parts-reordered"],
+)
+def test_a_json_that_isnt_the_assembly_changing_isnt_progress(
+    tmp_path: Path, path: str, content: Any
+) -> None:
+    run = limited(
+        _run(tmp_path, *[writing(json.dumps(content(n)), path) for n in range(6)]),
+        thrash_compactions=5,
+    )
+    run._progress_seed()
+    compacting(run, {2, 3, 4, 5, 6})
+    ending = run.drive()
+    assert ending.name == run_module.THRASHING
+    assert ending.said["before_calls"] == [2, 3, 4, 5, 6] and ending.said["progress_at"] == 1
+
+
+def test_once_done_names_the_assembly_only_it_counts(tmp_path: Path) -> None:
+    run = _run(tmp_path, *[writing(placed(20 + n), "other.json") for n in range(4)])
+    run.state.assembly = "table.json"
+    run._progress_seed()
+    assert list(run.state.progress_assemblies or {}) == ["table.json"]
+    compacting(run, {2, 3, 4})
+    assert run.drive().name == run_module.THRASHING
+
+
+def test_an_unchanged_file_isnt_read_again(tmp_path: Path, monkeypatch: Any) -> None:
+    run = _run(tmp_path)
+    read: list[str] = []
+    real = assembled._places
+
+    def counting(work: Path, name: str) -> str | None:
+        read.append(name)
+        return real(work, name)
+
+    monkeypatch.setattr(assembled, "_places", counting)
+    table = run.work / "table.json"
+    os.utime(table, (1_000_000_000, 1_000_000_000))  # written long before it's read
+    seen: assembled.Seen = {}
+    first = assembled.in_work(run.work, cache=seen)
+    assert assembled.in_work(run.work, cache=seen) == first and list(first) == ["table.json"]
+    assert read == ["table.json"], "read once"
+    # Written again as long as before, at the same time: changed since its reading, so read.
+    table.write_text(placed(21))
+    os.utime(table, (1_000_000_000, 1_000_000_000))
+    assert assembled.in_work(run.work, cache=seen) == first, "the same time and size: not read"
+    # Had it been read just after that time, its reading wouldn't be trusted.
+    seen["table.json"] = (*seen["table.json"][:2], 10**18 + 1, seen["table.json"][3])
+    assert assembled.in_work(run.work, cache=seen) != first, "read within RACY_NS: read again"
+    assert read == ["table.json", "table.json"]
+    # Just written, its reading isn't trusted until it's older than RACY_NS.
+    table.write_text(placed(22))
+    now = assembled.in_work(run.work, cache=seen)
+    assert assembled.in_work(run.work, cache=seen) == now
+    assert read == ["table.json"] * 4
 
 
 def test_a_part_runs_json_isnt_progress(tmp_path: Path) -> None:
