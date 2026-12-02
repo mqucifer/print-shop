@@ -55,12 +55,14 @@ bound (`bounds`), so every figure has its test and its lines' reading, with how 
 **Below the published tests, provisional values** (`BELOW`, mqucifer/print-shop#473): the
 Sponsor, 2026-12-02, "I think we make the code changes with predictions to the lower values so
 they can be used in code. and I also run the tests to validate and tune the numbers in the near
-future". So rectilinear, grid and gyroid have rows from `LEAST` up to where their tests begin
-(`checked_from`), each extrapolated by the model's own scaling: its lines' s·ρ·E and ρ²·E at the
-density, held to the same least share any test reached, with the same strain share. Each is
-marked `PROVISIONAL` until the home test bed measures it, and a measured row takes its place with
-its own figures and its source, "home test bed, <date>" (`docs/bench.md` says how). A core in a
-row is `provisional`, or measured; one below its tests with no row is `unchecked`
+future". So rectilinear and grid have rows at 10 and 15%, and gyroid from 20% to under its
+tests' 40% (the operator's call on the issue: under 20% gyroid stays unchecked). Each takes the
+lesser (`lesser`) of the model's own scaling, its lines' s·ρ·E and ρ²·E at the density held to
+the same least share any test reached with the same strain share, and each way's own published
+slope from its lowest test, where that's at most ρ³ (`STEEPEST`). Each row's `standing` is
+`provisional` until the home test bed measures it, and a measured row takes its place with its
+own figures and its source, "home test bed, YYYY-MM-DD" (`docs/bench.md` says how). A core in a
+row is `provisional` or `measured`; one below its tests with no row is `unchecked`
 (`standing`).
 
 Plain Python and NumPy: the cae image reads it in `load`, and the tests in the first.
@@ -69,7 +71,9 @@ Plain Python and NumPy: the cae image reads it in `load`, and the tests in the f
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 import numpy as np
@@ -352,9 +356,74 @@ def checked_from(pattern: str) -> float:
 
 
 #: What a row below the published tests rests on until the home test bed measures it: its
-#: figures extrapolated from the tests by the model's own scaling (mqucifer/print-shop#473).
+#: figures extrapolated from the tests (mqucifer/print-shop#473).
 PROVISIONAL = ("provisional: extrapolated below the published tests, to be tuned by the home "
                "test bed")
+#: The steepest slope a published way's modulus or strength may take with the density, as a
+#: power of it, to be taken below its tests: past ρ³ it's steeper than any cellular solid's law
+#: (Gibson and Ashby's ρ² bending, ρ¹ stretching), an outlier at its lowest test, not a trend.
+#: Grid at 45°, 78 to 403 MPa from 40% to 60%, is ρ^4.05 (the operator's call on
+#: mqucifer/print-shop#473, 2026-12-02).
+STEEPEST = 3.0
+#: A measured row's source: the home test bed and the day it was measured.
+MEASURED = re.compile(r"home test bed, (\d{4}-\d{2}-\d{2})")
+
+
+def slopes(tested: str) -> list[dict[str, Any]]:
+    """Each way a pattern was tested, by its source and its angle to the lines (None where it
+    isn't said): its lowest test's density, modulus and strength as shares of its own solid's,
+    and the slopes its modulus and strength take with the density from its lowest test to its
+    highest, as powers of it (log-log)."""
+    ways: dict[tuple[str, float | None], list[tuple[float, float, float]]] = {}
+    for key, pattern, density, angle, strength, modulus in TESTS:
+        if pattern == tested:
+            ways.setdefault((key, angle), []).append((density, strength, modulus))
+    found = []
+    for (key, angle), rows in ways.items():
+        low, high = min(rows), max(rows)
+        source, span = SOURCES[key], math.log(high[0] / low[0])
+        found.append({
+            "source": key, "angle_deg": angle, "density_pct": low[0],
+            "modulus_share": low[2] / source.solid_mpa,
+            "strength_share": low[1] / source.strength_mpa,
+            "modulus_power": math.log(high[2] / low[2]) / span,
+            "strength_power": math.log(high[1] / low[1]) / span,
+        })
+    return found
+
+
+def lesser(pattern: str, density_pct: float) -> dict[str, Any]:
+    """A provisional row's figures (mqucifer/print-shop#473): at each way its tested pattern was
+    tested, the lines model's modulus and strength (`scale`, `strain_share`) beside the tests'
+    own slope extrapolated from their lowest test (`slopes`), each as a share of the solid's;
+    and the row's `scale` and `strain_share`, the lesser in every way whose slope is at most
+    `STEEPEST` (a steeper one is said, and not taken). One `scale` holds the whole core, so
+    it's the least the slopes leave any way, and never over the model's; its strain share is
+    then the most that keeps its strength under both in every way, and never over the
+    model's."""
+    tested = TESTED_AS[pattern]
+    model_scale, model_strain = scale(tested), strain_share(tested)
+    ways = []
+    for way in slopes(tested):
+        lines = _lines(pattern, density_pct, way["angle_deg"])
+        times = density_pct / way["density_pct"]
+        ways.append({
+            "source": way["source"], "angle_deg": way["angle_deg"], "lines_share": lines,
+            "model_modulus": model_scale * lines,
+            "slope_modulus": way["modulus_share"] * times ** way["modulus_power"],
+            "model_strength": model_scale * lines * model_strain,
+            "slope_strength": way["strength_share"] * times ** way["strength_power"],
+            "modulus_power": way["modulus_power"], "strength_power": way["strength_power"],
+            "modulus_taken": way["modulus_power"] <= STEEPEST,
+            "strength_taken": way["strength_power"] <= STEEPEST,
+        })
+    taken = min([model_scale] + [w["slope_modulus"] / w["lines_share"] for w in ways
+                                 if w["modulus_taken"]])
+    strain = min([model_strain] + [w["slope_strength"] / (taken * w["lines_share"])
+                                   for w in ways if w["strength_taken"]]
+                 + [w["model_strength"] / (taken * w["lines_share"]) for w in ways])
+    return {"pattern": pattern, "density_pct": density_pct, "ways": ways,
+            "scale": taken, "strain_share": strain}
 
 
 @dataclass(frozen=True)
@@ -365,38 +434,68 @@ class Below:
     - `scale`: its stiffness as a share of its lines' own at that density (`lines_stiffness`),
       as `scale` is for a published test;
     - `strain_share`: the strain it takes as a share of its solid's, as `strain_share` is;
-    - `source`: `PROVISIONAL`, or where it was measured, "home test bed, <date>".
+    - `standing`: `provisional`, extrapolated (`lesser`), or `measured`;
+    - `source`: `PROVISIONAL` for a provisional row, and "home test bed, YYYY-MM-DD" for a
+      measured one.
+
+    Raises:
+        ValueError: For a row that isn't one of those, or that lies under `LEAST` or at or past
+            where its pattern's published tests begin: a measurement there doesn't go here.
     """
 
     pattern: str
     density_pct: float
     scale: float
     strain_share: float
+    standing: str
     source: str
+
+    def __post_init__(self) -> None:
+        said = f"the infill model's row {self.pattern} at {self.density_pct:g}%"
+        if self.pattern not in LINES:
+            raise ValueError(f"{said}: no pattern {self.pattern} is read")
+        start = checked_from(self.pattern)
+        if not LEAST <= self.density_pct < start:
+            raise ValueError(f"{said}: a row lies from {LEAST:g}% to under {start:g}%, where "
+                             f"{self.pattern}'s published tests begin")
+        if not (0 < self.scale <= 1 and 0 < self.strain_share <= 1):
+            raise ValueError(f"{said}: its scale and strain share are shares, over 0 and at "
+                             "most 1")
+        if self.standing == "provisional":
+            if self.source != PROVISIONAL:
+                raise ValueError(f"{said}: a provisional row's source is {PROVISIONAL!r}")
+        elif self.standing == "measured":
+            found = MEASURED.fullmatch(self.source)
+            try:
+                date.fromisoformat(found.group(1) if found else "")
+            except ValueError:
+                raise ValueError(f"{said}: a measured row's source is \"home test bed, "
+                                 f"YYYY-MM-DD\", not {self.source!r}") from None
+        else:
+            raise ValueError(f"{said}: its standing is provisional or measured, not "
+                             f"{self.standing!r}")
 
     @property
     def provisional(self) -> bool:
-        return self.source == PROVISIONAL
+        return self.standing == "provisional"
 
 
-#: The rows below the published tests, by pattern and density (mqucifer/print-shop#473). Each
-#: provisional row is its pattern's tests' least share of its lines' stiffness, and the least
-#: strain share, held below them as the model's own scaling holds them, to four places: grid's,
-#: set by Ben hadj Hassine's grid at 40% and 45°, for rectilinear and grid; gyroid's, by its
-#: gyroid at 40% and 45° and at 50%, for gyroid (`set_by`). `tests/test_infill.py` holds each
-#: provisional row to that. To put a measured row in, replace its figures and its source with
-#: the home test bed's, "home test bed, <date>", as `docs/bench.md` says: one row, one change.
+#: The rows below the published tests, by pattern and density (mqucifer/print-shop#473):
+#: rectilinear and grid at 10 and 15%, gyroid at 20, 25, 30 and 35% (the operator's call on
+#: that issue, 2026-12-02: under 20% gyroid stays unchecked, too far below its tests at 40%).
+#: Each provisional row is `lesser`'s, rounded down at four figures; `tests/test_infill.py`
+#: holds each to it, and `docs/bench.md` gives each way's figures. To put a measured row in,
+#: replace its figures, its standing with "measured" and its source with "home test bed,
+#: YYYY-MM-DD": one row, one change.
 BELOW: tuple[Below, ...] = (
-    Below("rectilinear", 10, 0.2183, 0.4810, PROVISIONAL),
-    Below("rectilinear", 15, 0.2183, 0.4810, PROVISIONAL),
-    Below("grid", 10, 0.2183, 0.4810, PROVISIONAL),
-    Below("grid", 15, 0.2183, 0.4810, PROVISIONAL),
-    Below("gyroid", 10, 0.3703, 0.5533, PROVISIONAL),
-    Below("gyroid", 15, 0.3703, 0.5533, PROVISIONAL),
-    Below("gyroid", 20, 0.3703, 0.5533, PROVISIONAL),
-    Below("gyroid", 25, 0.3703, 0.5533, PROVISIONAL),
-    Below("gyroid", 30, 0.3703, 0.5533, PROVISIONAL),
-    Below("gyroid", 35, 0.3703, 0.5533, PROVISIONAL),
+    Below("rectilinear", 10, 0.1877, 0.3618, "provisional", PROVISIONAL),
+    Below("rectilinear", 15, 0.2183, 0.4645, "provisional", PROVISIONAL),
+    Below("grid", 10, 0.1678, 0.3618, "provisional", PROVISIONAL),
+    Below("grid", 15, 0.2183, 0.4128, "provisional", PROVISIONAL),
+    Below("gyroid", 20, 0.1997, 0.5533, "provisional", PROVISIONAL),
+    Below("gyroid", 25, 0.2436, 0.5533, "provisional", PROVISIONAL),
+    Below("gyroid", 30, 0.2865, 0.5533, "provisional", PROVISIONAL),
+    Below("gyroid", 35, 0.3287, 0.5533, "provisional", PROVISIONAL),
 )
 
 
@@ -510,6 +609,9 @@ class Core:
         if unchecked:
             rests = f"; below the {start:g}% the published tests reach, unchecked"
         elif row is not None and row.provisional:
+            by = ("the lesser of the least any test of its pattern reached and its tests' own "
+                  f"slopes below them, strain {100 * self.strain_share:.0f}% of its solid's "
+                  "(`infill.lesser`)")
             rests = (f"; below the {start:g}% the published tests reach, {PROVISIONAL} "
                      f"(its row from {row.density_pct:g}%)")
         elif row is not None:
