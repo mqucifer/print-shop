@@ -328,3 +328,90 @@ def test_a_local_place_lets_a_region_there_through_and_nothing_else(part: StudyP
                     Candidate("c1", Settings(), turn=AXIS_ALIGNED[2])):
         with pytest.raises(ValueError, match="would strengthen what doesn't give first"):
             strategy.check(refused, OWN, part.turn, [place], holds, True)
+
+
+# --------------------------------------------------------------------------
+# The budget, planned: a read kept for the whole part (the review of mqucifer/print-shop#470)
+# --------------------------------------------------------------------------
+
+
+#: Three cases, each whose worst is the core at a place of its own along the bar.
+THREE = (Case("left", ("--weight", "10", "--at", "10,10,10")),
+         Case("middle", ("--weight", "10", "--at", "40,10,10")),
+         Case("right", ("--weight", "10", "--at", "70,10,10")))
+THREE_AT = {"left": (10.0, 10.0, 5.0), "middle": (40.0, 10.0, 5.0), "right": (70.0, 10.0, 5.0)}
+
+
+class Cores(Loading):
+    """`load`, made up, under `THREE`: each case's core at its own place, at `core` over the
+    part's infill, a region there read as the part round it; its skin far under its limit."""
+
+    def __call__(self, candidate: Candidate, sliced: Sliced, case: Case,
+                 out: Path) -> dict[str, Any]:
+        self.seen.append((candidate.name, case.name))
+        s = sliced.settings
+        share = self.core / float(s.infill or 1)
+        return {"verdict": "FAIL" if share > 1.0 else "OK", "why": "made up", "numbers": {
+            "parts": {"bar": {
+                "printed": True, "across_layers_pct": 0.3, "across_limit_pct": 1.0,
+                "across_at": self.placed(SKIN_AT[0]),
+                "cores": [{"cell": "the part", "across_layers_pct": share,
+                           "across_limit_pct": 1.0,
+                           "across_at": self.placed(THREE_AT[case.name])}]}}}}
+
+
+def _three(part: StudyPart) -> Cores:
+    part.cases = THREE
+    loading = Cores(part, skin=0.6, core=13.5)
+    part.slicing, part.loading = slicing([]), loading
+    return loading
+
+
+def test_regions_at_three_places_leave_a_read_for_the_whole_part(part: StudyPart) -> None:
+    """Three core places, none of which a region gives the margin. The budget keeps a read for
+    the regions together and one for the whole part, so the study reads a region at each place,
+    then, as none gives the margin, the whole part's infill, which does and is recommended; the
+    read left once the whole part is tried goes to a stronger pattern at the most loaded place.
+    Before the plan, the regions took every read and the thin defaults were recommended."""
+    loading = _three(part)
+    script = Script(
+        ("wait", {}), ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c4", "reason": "the margin"}))
+    result = run(StudyLoop(least_own=1, chat=script), part)
+    (own,) = _refused(result)
+    regions = [_named(result, n).candidate.regions for n in ("c1", "c2", "c3")]
+    assert [r.contains(THREE_AT[case]) for (r,), case in zip(regions, THREE_AT, strict=True)] \
+        == [True, True, True], "a first region at every place, before any stronger pattern"
+    assert "c4, a candidate stronger than defaults, the lightest pass" in own
+    c4 = _named(result, "c4")
+    assert not on_defaults(c4.candidate, OWN, part.turn) and c4.passes and has_margin(c4)
+    assert "c5, the defaults plus a region at (10, 10, 5), a stronger pattern" in own
+    (gyroid,) = _named(result, "c5").candidate.regions
+    assert gyroid.settings.pattern == "gyroid"
+    assert result.strength_reads == 6 and _read(loading) >= {"c1", "c2", "c3", "c4", "c5"}
+    assert result.recommended == "c4"
+
+
+def test_a_place_the_budget_holds_no_read_for_is_said(part: StudyPart) -> None:
+    """A budget of 4: the defaults', one region, and the two kept. The other places' regions
+    aren't read before the whole part is; once it is, the read it kept goes to the next place,
+    and the last place is said, not tried."""
+    _three(part)
+    script = Script(
+        ("wait", {}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c2", "reason": "the margin"}))
+    result = run(StudyLoop(strategy=Strategy(most_reads=4), least_own=1, chat=script), part)
+    assert result.strength_reads == 4 and result.recommended == "c2"
+    assert len(_named(result, "c1").candidate.regions) == 1
+    assert not on_defaults(_named(result, "c2").candidate, OWN, part.turn)
+    (middle,) = _named(result, "c3").candidate.regions
+    assert middle.contains(THREE_AT["middle"])
+    (held,) = [line for line in result.untried if line.startswith("the defaults plus a region")
+               and "denser" in line]
+    assert "(70, 10, 5)" in held and held.endswith("its budget was spent first")
+    assert "Not tried, as the budget was spent first: the defaults plus a region at" in \
+        result.choice["tried"]

@@ -1279,7 +1279,9 @@ def _all_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Targe
         whole = True
     if whole and (target := _thin_target(loop, part, state, done, aims)) is not None:
         found.append(target)
-    return sorted(found, key=lambda t: -t.share)
+    # The most loaded first; a stronger pattern at a place only once every place has had its
+    # first region (mqucifer/print-shop#469).
+    return sorted(found, key=lambda t: (t.step, -t.share))
 
 
 def _where(aim: GivesFirst) -> str:
@@ -1348,14 +1350,16 @@ def _whole_opens(loop: StudyLoop, part: StudyPart, state: _State, done: list[Rea
                  targets: list[_Target]) -> bool:
     """Whether the whole part's settings are tried, where passing defaults are given regions
     first (mqucifer/print-shop#469): only where none on the defaults has the margin, none is
-    still reading, and no region is left open to try."""
+    still reading, and no region is left open to try that the budget spares a read for."""
     thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
     if any(has_margin(r, thin_margin) for r in _local_reads(part, done)):
         return False
     by_name = {r.candidate.name: r for r in state.readings}
     if any(n in by_name and _on_defaults(part, by_name[n]) for n in state.pending):
         return False
-    return not _open(part, state, [t for t in targets if t.kind != "thin"])
+    regions = _spare(loop, part, state) > 0
+    return not [t for t in _open(part, state, [t for t in targets if t.kind != "thin"])
+                if regions or t.kind not in REGIONS]
 
 
 def _thin_target(loop: StudyLoop, part: StudyPart, state: _State, done: list[Reading],
@@ -1414,7 +1418,62 @@ def _thin_explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: C
 def _targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
     """The targets still open: none taken by a candidate read or reading, nor built by the
     study before."""
-    return _open(part, state, _all_targets(loop, part, state))
+    found = _open(part, state, _all_targets(loop, part, state))
+    if state.local and _spare(loop, part, state) <= 0:
+        return [t for t in found if t.kind not in REGIONS]
+    return found
+
+
+#: The targets of a region on passing defaults, one place at a time (mqucifer/print-shop#469):
+#: read only while the budget spares a read past those it keeps (`_spare`).
+REGIONS = ("local", "modifier")
+
+
+def _whole_tried(part: StudyPart, state: _State) -> bool:
+    """Whether the whole part changed was tried: the study's own built, or any candidate off
+    the defaults' own settings read or reading."""
+    if any(key.startswith("thin ") for key in state.built):
+        return True
+    return any(r.candidate.name != DEFAULTS and not _on_defaults(part, r)
+               and (r.candidate.name in state.pending or _read_through(r))
+               for r in state.readings)
+
+
+def _kept(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
+    """The reads the budget keeps from regions one place at a time, where passing defaults are
+    given regions first (mqucifer/print-shop#469), each in words: one for the regions together,
+    where there's more than one place, until they're read or the whole part is tried; and one
+    for the whole part, until it's tried. None once a pass on the defaults has the margin."""
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    if any(has_margin(r, thin_margin) for r in _local_reads(part, state.done())):
+        return []
+    whole = _whole_tried(part, state)
+    kept = []
+    if len(state.limiting) > 1 and "combine" not in state.built and not whole:
+        kept.append("the regions together")
+    if not whole:
+        kept.append("the whole part changed")
+    return kept
+
+
+def _spare(loop: StudyLoop, part: StudyPart, state: _State) -> int:
+    """The strength reads the budget spares for a region one place at a time
+    (mqucifer/print-shop#469): its reads left, less those queued and not yet given one, less
+    those it keeps (`_kept`)."""
+    strategy = loop.strategy
+    if strategy is None:
+        return 0
+    with state.lock:
+        held = len([n for n in state.pending if n not in state.gated])
+        left = strategy.most_reads - state.reads_made - held
+    return left - len(_kept(loop, part, state))
+
+
+def _held_back(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
+    """The regions one place at a time the budget held no read for, past those it keeps."""
+    if not state.local or _spare(loop, part, state) > 0:
+        return []
+    return [t for t in _open(part, state, _all_targets(loop, part, state)) if t.kind in REGIONS]
 
 
 def _open(part: StudyPart, state: _State, targets: list[_Target]) -> list[_Target]:
@@ -1703,8 +1762,8 @@ def _start_local(loop: StudyLoop, part: StudyPart, state: _State, base: Reading)
     the places that keep them from it, their worst under each case (`strategy.limiting`), and
     the study's own candidates of the defaults plus a region at each, with the solid pass's
     places, the most loaded first, queued before the model's first turn, as many as the budget
-    holds while it keeps a read for their regions together where there's more than one place:
-    each in words. [] where the defaults fail, or have the margin."""
+    spares past the reads it keeps for their regions together and for the whole part
+    (`_spare`): each in words. [] where the defaults fail, or have the margin."""
     strategy = loop.strategy
     if strategy is None or not part.cases or not base.passes \
             or has_margin(base, strategy.thin_margin):
@@ -1712,14 +1771,9 @@ def _start_local(loop: StudyLoop, part: StudyPart, state: _State, base: Reading)
     own, joints, others = _placing(part, state)
     state.limiting = limiting(base, own, joints, part.name, others, strategy.thin_margin)
     state.local = True
-    keep = 1 if len(state.limiting) > 1 else 0
     queued: list[str] = []
     while state.own < loop.max_candidates:
-        with state.lock:
-            held = len([n for n in state.pending if n not in state.gated])
-            left = strategy.most_reads - state.reads_made - held - keep
-        if left <= 0:
-            break
+        # Only what the budget spares: `_targets` holds back a region past it.
         target = next((t for t in _targets(loop, part, state)
                        if t.kind in ("local", "modifier")), None)
         if target is None:
@@ -1745,6 +1799,9 @@ def _untried_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[st
            else f"its limit of {loop.max_candidates} candidates was reached first"
            if state.own >= loop.max_candidates else "the study ended first")
     said = [f"{t.said()}: {why}" for t in _targets(loop, part, state)]
+    kept = " and ".join(_kept(loop, part, state))
+    held = f"not read, as the budget kept its last reads for {kept}" if kept else why
+    said += [f"{t.said()}: {held}" for t in _held_back(loop, part, state)]
     by_name = {r.candidate.name: r for r in state.readings}
     for target, outcome in state.built.values():
         reading = by_name.get(outcome)
@@ -1868,6 +1925,11 @@ def _tried_said(loop: StudyLoop, part: StudyPart, state: _State) -> str:
             "tried first" + (f", at {places}" if places else ", but none of them has a place a "
                              "region can take")
             + f"; read on the defaults: {', '.join(reads) or 'none'}.")
+    held = [t.said() for t in _held_back(loop, part, state)]
+    if held:
+        kept = " and ".join(_kept(loop, part, state))
+        said += (f" Not tried, as the budget kept its last reads for {kept}: " if kept
+                 else " Not tried, as the budget was spent first: ") + "; ".join(held) + "."
     whole = [r.candidate.name for r in done if r.candidate.name != DEFAULTS
              and not _on_defaults(part, r) and _read_through(r)]
     also = f" Read with the whole part changed: {', '.join(whole)}." if whole else ""
