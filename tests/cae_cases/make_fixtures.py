@@ -1320,6 +1320,9 @@ def edged() -> None:
 #: layers stacked along its own y, with and without a hole 4 mm across along y at x 110, and
 #: each turned so its layers stack along z (y to z, z to -y), its twin.
 SIDE_HOLE_AT, SIDE_HOLE_R = 110.0, 2.0
+#: A box round the side bar's last 40 mm, 5 mm past it each way along its layers and 1 past
+#: its tip and its faces (mqucifer/print-shop#443).
+SIDE_LATCH_BOX = [[80.0, -5.0, -1.0], [BEAM_L + 1, BEAM_W + 5, BEAM_T + 1]]
 
 
 def sideways() -> None:
@@ -1342,6 +1345,13 @@ def sideways() -> None:
             row = {"name": "bar", "file": f"{file}.step", "layers": extra["layers"],
                    "print": settings}
             assembly(out / f"printed-{file}.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
+    # The bar on its side printed turned over, own -y up, with a box of 4 walls at its tip
+    # past both its ends along its layers and past its tip (mqucifer/print-shop#443's real
+    # part, a turned leg whose latch box overhung it).
+    latch = {"name": "latch", "box": SIDE_LATCH_BOX, "walls": 4, "why": "round its latch"}
+    settings = {**PRINT, "walls": 2, "infill": 20, "up": "-y", "regions": [latch]}
+    row = {"name": "bar", "file": "side.step", "layers": "y", "print": settings}
+    assembly(out / "printed-side-latch.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
 
 
 #: The webbed bosses (mqucifer/print-shop#363): two round bosses 12 across and 20 tall, their

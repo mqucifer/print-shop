@@ -124,6 +124,7 @@ class Layered:
     _held_sections: dict[int, Any] = field(default_factory=dict)
     _islands: tuple[tuple[slices.Mesh, float], ...] | None = None
     _region_meshes: dict[str, slices.Mesh] = field(default_factory=dict)
+    _shared: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         settings = self.printed.settings
@@ -149,13 +150,16 @@ class Layered:
         ordered += [r for r in self.printed.regions if not isinstance(r.shape, Layers)]
         for region in ordered:
             solid = as_printed.region_solid(region, self.part, self.layers, self.folder)
-            if (not self.part.BoundBox.intersect(solid.BoundBox)
-                    or self.part.common(solid).Volume <= as_printed.NOTHING):  # fmt: skip
+            shared = (self.part.common(solid) if self.part.BoundBox.intersect(solid.BoundBox)
+                      else None)  # fmt: skip
+            if shared is None or shared.Volume <= as_printed.NOTHING:
                 raise NoAnswer(
                     f"the part {self.name}'s region {region.said()} holds none of the part, in "
                     "the part's own axes as its file has them"
                 )
             self.regions.append((region, solid))
+            #: Where it holds the part along its layers (`span`).
+            self._shared[region.name] = as_printed._span(shared, self.layers)
         self.line = float(settings.line_width or 0)
         #: One ring of an island's walls, a bead's spacing (`as_printed.wall_thickness`).
         self.ring = as_printed.wall_thickness(1, self.line, self.height)
@@ -413,7 +417,7 @@ class Layered:
                 theirs = shapely.Polygon()
                 for face in faces:
                     theirs = theirs.symmetric_difference(_brep_shape(face, 2))
-                found[key].add(ours, theirs, place)
+                found[key].add(ours, theirs, place, round(at, 4))
             read += 1
         cells: dict[str, RingsCheck] = {}
         for key, group in alike.items():
@@ -430,11 +434,11 @@ class Layered:
 
     def span(self, cell: Cell) -> tuple[int, int] | None:
         """A region's cell's first and last layer, where all its regions meet along the
-        part's layers, by their solids' extent; None where they don't (`against_brep`)."""
+        part's layers, each by where it holds the part, its common with it, so a layer the
+        region and the part don't share isn't held; None where they don't (`against_brep`)."""
         first, last = 0, self.count - 1
-        solids = dict((region.name, solid) for region, solid in self.regions)
         for label in cell.regions:
-            low, high = as_printed._span(solids[label], self.layers)
+            low, high = self._shared[label]
             first = max(first, int(self.layer_of(np.array([low]))[0]))
             last = min(last, int(self.layer_of(np.array([high]))[0]))
         return (first, last) if first <= last else None
@@ -1454,6 +1458,10 @@ class RingsCheck:
     #: and how far past them, in mm (`Layered.place`).
     within: str | None = None
     reach_mm: float | None = None
+    #: Where along the part's layers, in its own axes, its farthest was, in mm, and which
+    #: side read no core there where the other did, if one did (`_Held`).
+    at_mm: float | None = None
+    one_sided: str | None = None
 
     def fails(self) -> str | None:
         """Why its rings aren't the B-rep's, or None where they are or it isn't checked: a
@@ -1475,7 +1483,10 @@ class RingsCheck:
                     f"their areas {self.area_of_bound:.2f} of what a gap of "
                     f"{RINGS_FARTHEST_MM:g} mm all round would make apart "
                     f"({self.apart_mm:.4f} mm on the mean, {self.area_pct:.2f}% apart in area), "
-                    f"over {self.layers} layers, past {RINGS_FARTHEST_MM:g} mm and 1")
+                    f"over {self.layers} layers, past {RINGS_FARTHEST_MM:g} mm and 1"
+                    + (f"; the farthest at {self.at_mm:g} mm along its layers"
+                       if self.at_mm is not None else "")
+                    + (f", where {self.one_sided}" if self.one_sided else ""))
         return None
 
 
@@ -1488,37 +1499,85 @@ class _Held:
     area: float = 0.0
     apart: float = 0.0
     bound: float = 0.0
+    #: Where along the part's layers its farthest was, in mm, and which side read no core
+    #: there where the other did, if one did.
+    at: float | None = None
+    one_sided: str | None = None
 
-    def add(self, ours: Any, theirs: Any, place: Any | None) -> None:
-        """A layer's: its rings as GEOS reads them, `ours`, and OCCT's, `theirs`, within
-        `place`, or the whole layer where it's None. Within a place, each outline is its own
-        within it, never the place's edge, where both are cut alike, so the bound on their
-        areas is held as tight as over the whole layer."""
-        import shapely
-
+    def add(self, ours: Any, theirs: Any, place: Any | None, at: float | None = None) -> None:
+        """A layer's, `at` along the part's layers: its rings as GEOS reads them, `ours`, and
+        OCCT's, `theirs`, within `place`, or the whole layer where it's None. Within a place
+        each side's own outline there is held to the other's whole outline, as over the whole
+        layer, its farthest point from it (`_farthest`): never the place's edge, where both are
+        cut alike, nor a core's edge the place's edge falls between, one side's just in it and
+        the other's just out, which read one side as having core there and the other none, so
+        infinitely apart (the real part on mqucifer/print-shop#443). Their areas within it are
+        held to what the gap all round OCCT's outline there would make, or the mesh's where
+        OCCT's has none there; and where neither has an outline there, to the same area."""
         self.layers += 1
         if place is None:
             mine, other = ours.boundary, theirs.boundary
+            inside, theirs_in = ours, theirs
         else:
-            mine, other = ours.boundary.intersection(place), theirs.boundary.intersection(place)
-            ours, theirs = ours.intersection(place), theirs.intersection(place)
-        if ours.is_empty and theirs.is_empty:
+            mine = ours.boundary.intersection(place)
+            other = theirs.boundary.intersection(place)
+            inside, theirs_in = ours.intersection(place), theirs.intersection(place)
+        if inside.is_empty and theirs_in.is_empty:
             return
-        if ours.is_empty or theirs.is_empty:
-            self.farthest = self.apart = self.bound = float("inf")
-            self.area = max(self.area, 100.0)
-            return
-        self.farthest = max(self.farthest, float(shapely.hausdorff_distance(ours.boundary,
-                                                                            theirs.boundary)))
-        self.area = max(self.area, abs(ours.area - theirs.area) / max(theirs.area, 1e-12) * 100)
-        length = max(mine.length, other.length, 1e-9)
-        self.apart = max(self.apart, float(ours.symmetric_difference(theirs).area) / length)
-        self.bound = max(self.bound, abs(ours.area - theirs.area)
-                         / (max(float(other.length), 1e-9) * RINGS_FARTHEST_MM))
+        # Each side's farthest from the other's whole outline: none at all is infinitely far.
+        farthest = max(_farthest(mine, theirs.boundary), _farthest(other, ours.boundary))
+        if ours.is_empty != theirs.is_empty:
+            farthest = float("inf")
+        if farthest > self.farthest:
+            self.farthest, self.at = farthest, at
+            self.one_sided = ("OCCT reads no core there and the mesh does" if theirs.is_empty
+                              and not ours.is_empty else "the mesh reads no core there and "
+                              "OCCT does" if ours.is_empty and not theirs.is_empty else None)
+        apart = abs(float(inside.area) - float(theirs_in.area))
+        self.area = max(self.area, apart / max(inside.area, theirs_in.area, 1e-12) * 100)
+        length = max(mine.length, other.length)
+        self.apart = max(self.apart, float(inside.symmetric_difference(theirs_in).area)
+                         / max(length, 1e-9))
+        outline = float(other.length) if other.length > 0 else float(mine.length)
+        if outline > 0:
+            self.bound = max(self.bound, apart / (outline * RINGS_FARTHEST_MM))
+        elif apart > slices.SLIVER_MM2:
+            # Neither outline there, their areas apart: one fills the place, the other's empty.
+            self.bound = float("inf")
 
     def check(self, within: str | None, reach: float | None) -> RingsCheck:
         return RingsCheck(self.layers, self.farthest, self.area, None, self.apart, self.bound,
-                          within=within, reach_mm=reach)
+                          within=within, reach_mm=reach, at_mm=self.at,
+                          one_sided=self.one_sided)
+
+
+#: How finely an outline is walked for its farthest point from another (`_farthest`), in mm:
+#: a quarter of `RINGS_FARTHEST_MM`, each point of it read within half that.
+FARTHEST_STEP_MM = 0.01
+
+
+def _farthest(lines: Any, other: Any) -> float:
+    """How far `lines`' farthest point is from `other`, in mm, `lines` walked every
+    `FARTHEST_STEP_MM`, each point to its nearest of `other`'s segments: 0 where `lines` is
+    nothing, and infinite where `other` is. Both ways round, two outlines' Hausdorff distance."""
+    import shapely
+
+    if lines.is_empty:
+        return 0.0
+    if other.is_empty:
+        return float("inf")
+    points = shapely.points(shapely.get_coordinates(shapely.segmentize(lines,
+                                                                       FARTHEST_STEP_MM)))
+    segments = []
+    for line in shapely.get_parts(other):
+        coords = shapely.get_coordinates(line)
+        if len(coords) >= 2:
+            segments.append(shapely.linestrings(np.stack([coords[:-1], coords[1:]], axis=1)))
+    if not segments:
+        return float("inf")
+    tree = shapely.STRtree(np.concatenate(segments))
+    _, apart = tree.query_nearest(points, return_distance=True, all_matches=False)
+    return float(apart.max())
 
 
 def reach_of(corners: np.ndarray, layers: int) -> float:

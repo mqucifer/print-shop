@@ -395,6 +395,52 @@ def test_a_region_s_rings_are_held_where_they_re_read_as_tight_as_the_whole_laye
     assert classify._Held().check(None, None).fails() is None
 
 
+def test_a_core_s_edge_the_place_s_edge_falls_between_is_held_by_its_gap_not_infinitely(
+) -> None:
+    """The real part on mqucifer/print-shop#443: a region's place whose edge falls between
+    the two cores' edges, 0.002 mm apart, holds a hair of the mesh's core and none of OCCT's.
+    Cut to the place, that read one side with core and the other none, infinitely apart, and
+    refused the part. Each side's outline in the place is held to the other's whole outline,
+    as over the whole layer: 0.002 mm, and held. A core one side lacks a millimetre deep, or a
+    place one side fills and the other's empty, is still refused."""
+    import shapely
+
+    ours = shapely.box(0, 0, 10, 10)
+    place = shapely.box(9.999, -5, 30, 15)
+    hair = classify._Held()
+    hair.add(ours, shapely.box(0, 0, 9.998, 10), place, 1.1)
+    found = hair.check("latch", 5.0)
+    assert found.farthest_mm == pytest.approx(0.002, abs=1e-6) and found.fails() is None
+    assert found.area_of_bound < 1
+    short = classify._Held()
+    short.add(ours, shapely.box(0, 0, 9, 10), place, 1.1)
+    assert short.check("latch", 5.0).fails() is not None
+    # The place inside the mesh's core, which OCCT's doesn't reach: no outline in it either side.
+    filled = classify._Held()
+    filled.add(ours, shapely.box(0, 0, 2, 10), shapely.box(4, 4, 6, 6), 1.1)
+    assert filled.check("latch", 5.0).fails() is not None
+    # A layer one side reads no core at all where the other does: infinitely apart, saying so.
+    none = classify._Held()
+    none.add(ours, shapely.Polygon(), place, 2.3)
+    said = none.check("latch", 5.0).fails()
+    assert said is not None and "the farthest at 2.3 mm along its layers" in said
+    assert "where OCCT reads no core there and the mesh does" in said
+
+
+def test_an_outline_s_farthest_from_another_is_its_hausdorff_one_way() -> None:
+    """mqucifer/print-shop#443: the farthest a walked outline is from another's segments, one
+    way, both ways their Hausdorff distance, read where a segment's middle is farthest too."""
+    import shapely
+
+    square = shapely.box(0, 0, 10, 10).boundary
+    bump = shapely.Polygon([(0, 0), (10, 0), (10, 10), (5, 10.3), (0, 10)]).boundary
+    assert classify._farthest(bump, square) == pytest.approx(0.3, abs=1e-6)
+    assert classify._farthest(square, bump) == pytest.approx(0.3 * 5 / math.hypot(5, 0.3),
+                                                             abs=0.006)  # fmt: skip
+    assert classify._farthest(shapely.LineString(), square) == 0.0
+    assert math.isinf(classify._farthest(square, shapely.LineString()))
+
+
 def test_an_element_reaches_its_corners_farthest_apart_across_its_layers() -> None:
     """mqucifer/print-shop#441: how far past its section's middle an element read by its cell
     may reach, by its corners across its layers, along z here: 3 and 4 apart, 5."""

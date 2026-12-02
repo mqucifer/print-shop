@@ -378,6 +378,28 @@ def test_a_box_s_rings_alone_wrong_are_refused_naming_the_box(cae: Any) -> None:
     assert "core rings for latch's settings, within it and" in shifted.text, shifted.text
 
 
+def test_a_turned_part_s_box_past_its_ends_has_its_rings_held_where_it_holds_the_part(
+    cae: Any,
+) -> None:
+    """mqucifer/print-shop#443's real part, a leg printed turned over whose latch box
+    overhung it, read NO ANSWER, its box's rings infinitely far from OCCT's. The bar on its
+    side, its layers along y, printed own -y up, with a box of 4 walls round its last 40 mm,
+    past both its ends along its layers and past its tip: it reads, the box's rings held at
+    layers it shares with the bar, each within the bound, none infinitely apart."""
+    answer = forced(cae, "unrefined", "load", "load/printed-side-latch.json", "--weight", "1",
+                    "--at", "100,10,10")  # fmt: skip
+    read_or_cornered(answer)
+    cells = {c["cell"]: c for c in answer.numbers["printed"]["bar"]}
+    assert set(cells) == {"latch", "the part"}
+    for cell in cells.values():
+        held_to_its_layers(cell)
+        assert cell["rings_farthest_mm"] <= classify.RINGS_FARTHEST_MM, cell
+        assert cell["rings_area_of_bound"] <= 1, cell
+    latch = cells["latch"]
+    assert latch["rings_layers"] >= classify.RINGS_SAMPLES - 1, latch
+    assert latch["rings_reach_mm"] is not None, latch
+
+
 def test_a_short_box_between_the_part_s_sampled_layers_has_its_rings_held(cae: Any) -> None:
     """The cold review of mqucifer/print-shop#441: a box of 4 walls 0.5 mm tall across the
     beam, its layers 10 to 12, between the 12 of its 50 the part's own rings are held at, the
