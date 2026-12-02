@@ -498,9 +498,9 @@ class Layered:
                 continue
             for face in section.Faces:
                 # As polygons, as the faces it's cut from are (`as_printed.layer_core`).
-                out = [as_printed._polygonal(f)
+                out = [as_printed._polygonal(f, layers, at)
                        for f in as_printed._offset_2d(face, self.ring, layers)]  # fmt: skip
-                inner = [as_printed._polygonal(f)
+                inner = [as_printed._polygonal(f, layers, at)
                          for f in as_printed._offset_2d(face, -self.ring, layers)]  # fmt: skip
                 band = Part.makeCompound(out)
                 if inner:
