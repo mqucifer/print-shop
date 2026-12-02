@@ -182,7 +182,7 @@ class GivesFirst:
     #: A place that keeps passing defaults from the margin, their worst under one case
     #: (`limiting`, mqucifer/print-shop#469): a region there targets it, and nothing else does,
     #: so it never lets the whole part's settings or a turn through.
-    local: bool = False
+    regional: bool = False
 
     @property
     def settings(self) -> tuple[str, ...]:
@@ -210,7 +210,7 @@ class GivesFirst:
         A place read from figures' worst points alone (each figure gives one) is targeted by the
         whole part's settings as well as a region there, as they don't say how far it reaches;
         mqucifer/print-shop#379's places near the limit will. A local place's isn't."""
-        return bool(self.settings) and not self.local
+        return bool(self.settings) and not self.regional
 
     @property
     def region(self) -> bool:
@@ -221,7 +221,7 @@ class GivesFirst:
     def turned(self) -> bool:
         """Whether a turn of the part targets it: across the layers at a joint or hole. A local
         place's region is all that targets it."""
-        return self.way == "across" and bool(self.joint) and not self.local
+        return self.way == "across" and bool(self.joint) and not self.regional
 
     def at_place(self, region: Region, holds: Holds) -> bool:
         """Whether `region` is at its place: round its joint, by the joint's name, or holding its
@@ -264,7 +264,7 @@ class GivesFirst:
         return said
 
     def place_said(self) -> str:
-        if self.local:
+        if self.regional:
             where = (f"({_point(self.at)}) in its own axes" if self.at is not None
                      else f"the joint {self.joint}")
             if self.joint and self.at is not None:
@@ -307,7 +307,7 @@ class GivesFirst:
         if self.solid:
             where = (f"({_point(self.at)})" if self.at is not None else f"the joint {self.joint}")
             return f" at {where}, where the solid pass found it gives first under {self.case}"
-        if self.local:
+        if self.regional:
             where = (f"({_point(self.at)})" if self.at is not None else f"the joint {self.joint}")
             return f" at {where}, where it gives first in {self.of} under {self.case}"
         return f", which gives first in {self.of}"
@@ -327,7 +327,7 @@ class GivesFirst:
                 "place": self.place, "at": list(self.at) if self.at else None,
                 "joint": self.joint, "cell": self.cell, "part": self.part,
                 "solid": self.solid, "depth_mm": self.depth_mm, "face": self.face,
-                "skin_mm": self.skin_mm, "printed_as": self.printed_as, "local": self.local,
+                "skin_mm": self.skin_mm, "printed_as": self.printed_as, "regional": self.regional,
                 "said": self.said()}
 
 
@@ -426,7 +426,8 @@ def _local_place(of: str, case: str, figure: Figure, own: Callable[[Point], Poin
     what = figure.kind or "need"
     way = "" if figure.across is None else ("across" if figure.across else "along")
     if what == "joint":
-        return GivesFirst(of, what, way, case, figure.share, "one", joint=figure.name, local=True)
+        return GivesFirst(of, what, way, case, figure.share, "one", joint=figure.name,
+                          regional=True)
     if figure.where is None or len(figure.where) != 3:
         return None
     at = to_own((float(figure.where[0]), float(figure.where[1]), float(figure.where[2])))
@@ -434,7 +435,7 @@ def _local_place(of: str, case: str, figure: Figure, own: Callable[[Point], Poin
     joint = next((r.name for r in joints if reaches(r, point)), "")
     part = figure.name if figure.name and figure.name != main else ""
     return GivesFirst(of, what, way, case, figure.share, "one" if joint else "unsure", point,
-                      joint, figure.cell if what == "core" else "", part, local=True)
+                      joint, figure.cell if what == "core" else "", part, regional=True)
 
 
 def same_place(a: GivesFirst, b: GivesFirst) -> bool:
@@ -454,7 +455,7 @@ def limiting(reading: Reading, own: Callable[[Point], Point] | None = None,
     under each case, its worst figure where that's over `1 - thin_margin` of its limit or below
     its tests' densities, at its worst point taken to its part's own axes (or its joint), as
     `gives_first` places it. A place under two cases is one place, the more loaded; a case's
-    worst with no point, as its own figure, has none. The most loaded first. Each is `local`:
+    worst with no point, as its own figure, has none. The most loaded first. Each is `regional`:
     a region there targets it, and nothing else does."""
     found = []
     for case in reading.cases:

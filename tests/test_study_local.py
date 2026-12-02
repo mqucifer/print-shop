@@ -293,7 +293,7 @@ def test_the_places_are_each_cases_worst_without_the_margin_once_each() -> None:
         ("lifted", [_figure(0.85, (41.0, 10.0, 5.0))]),
         ("hung", [_figure(0.5, (5.0, 10.0, 10.0), unchecked=True)]),
         ("rested", [_figure(0.5, (70.0, 10.0, 5.0))])), main="bar")
-    assert [(p.case, p.at, p.local) for p in found] == [
+    assert [(p.case, p.at, p.regional) for p in found] == [
         ("standing", (40.0, 10.0, 5.0), True), ("hung", (5.0, 10.0, 10.0), True)]
     first = found[0]
     assert fixes(_reading(("standing", [_figure(0.5, (40.0, 10.0, 5.0)),
@@ -309,7 +309,7 @@ def test_a_local_place_lets_a_region_there_through_and_nothing_else(part: StudyP
     whole part's walls, a turn, or a region elsewhere are refused as before, so the targeting
     rule is no wider."""
     place = GivesFirst(DEFAULTS, "skin", "across", "lifted", 0.9, "unsure", SKIN_AT[1],
-                       local=True)
+                       regional=True)
     assert place.region and not place.whole and not place.turned
 
     def holds(region: Region, point: tuple[float, float, float]) -> bool:

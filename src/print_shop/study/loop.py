@@ -823,9 +823,9 @@ class _State:
     #: each place that keeps them from it, their worst under each case (`strategy.limiting`),
     #: which the defaults plus a region there target first; and the study's own candidates so
     #: queued as it began.
-    local: bool = False
+    regions_first: bool = False
     limiting: list[GivesFirst] = field(default_factory=list)
-    local_first: list[str] = field(default_factory=list)
+    queued_first: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.ready = threading.Condition(self.lock)
@@ -1122,14 +1122,14 @@ def _strategy_said(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]
               "targets it" for a in aims] or ["- what gives first isn't known yet"]
     lines += [f"- {d.said()}" for d in state.disagree.values()]
     lines += [f"- {s.said()}" for s in strategy.steps(state.done(), part.defaults)]
-    if state.local:
+    if state.regions_first:
         lines.append("The defaults pass, but without the margin the rule counts: the study "
                      "reads the defaults plus a region at each place that keeps them from it "
                      "first, combining them where each gives its own place the margin, and "
                      "tries the whole part's settings only where no region gives it "
                      "(mqucifer/print-shop#469).")
-        if state.local_first:
-            lines.append("Queued by the study as it began: " + "; ".join(state.local_first)
+        if state.queued_first:
+            lines.append("Queued by the study as it began: " + "; ".join(state.queued_first)
                          + ".")
     targets = _targets(loop, part, state) if state.reads_made < strategy.most_reads else []
     if targets:
@@ -1270,7 +1270,7 @@ def _all_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Targe
                      a.share, (a,))
              for a in aims if a.solid and a.share >= strategy.modifier_at - NOISE
              and (a.at is not None or bool(a.joint))]
-    if state.local:
+    if state.regions_first:
         # Passing defaults are given regions first, and the whole part's settings only where no
         # region gives the margin (mqucifer/print-shop#469).
         found += _local_targets(loop, part, state, done)
@@ -1419,7 +1419,7 @@ def _targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
     """The targets still open: none taken by a candidate read or reading, nor built by the
     study before."""
     found = _open(part, state, _all_targets(loop, part, state))
-    if state.local and _spare(loop, part, state) <= 0:
+    if state.regions_first and _spare(loop, part, state) <= 0:
         return [t for t in found if t.kind not in REGIONS]
     return found
 
@@ -1471,7 +1471,7 @@ def _spare(loop: StudyLoop, part: StudyPart, state: _State) -> int:
 
 def _held_back(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
     """The regions one place at a time the budget held no read for, past those it keeps."""
-    if not state.local or _spare(loop, part, state) > 0:
+    if not state.regions_first or _spare(loop, part, state) > 0:
         return []
     return [t for t in _open(part, state, _all_targets(loop, part, state)) if t.kind in REGIONS]
 
@@ -1486,7 +1486,7 @@ def _open(part: StudyPart, state: _State, targets: list[_Target]) -> list[_Targe
     return [t for t in targets
             if t.key not in state.built and not any(
                 t.takes(part, r.candidate) for r in tried
-                if not (t.kind == "thin" and state.local and _on_defaults(part, r)))]
+                if not (t.kind == "thin" and state.regions_first and _on_defaults(part, r)))]
 
 
 def _explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate) -> str:
@@ -1514,7 +1514,7 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
     if target.kind == "combine":
         return [_combined(part, state, target)]
     thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
-    local = state.local and target.kind in ("local", "modifier")
+    local = state.regions_first and target.kind in ("local", "modifier")
     base = (state.readings[0] if local
             else target.base or choose(state.done(), thin_margin).lightest or state.readings[0])
     own = base.candidate.settings.over(part.defaults)
@@ -1770,7 +1770,7 @@ def _start_local(loop: StudyLoop, part: StudyPart, state: _State, base: Reading)
         return []
     own, joints, others = _placing(part, state)
     state.limiting = limiting(base, own, joints, part.name, others, strategy.thin_margin)
-    state.local = True
+    state.regions_first = True
     queued: list[str] = []
     while state.own < loop.max_candidates:
         # Only what the budget spares: `_targets` holds back a region past it.
@@ -1785,7 +1785,7 @@ def _start_local(loop: StudyLoop, part: StudyPart, state: _State, base: Reading)
             break
         if name:
             queued.append(f"{name}, {state.built[target.key][0]}")
-    state.local_first = queued
+    state.queued_first = queued
     return queued
 
 
@@ -1886,7 +1886,7 @@ def _choice_plain(loop: StudyLoop, part: StudyPart, state: _State,
         "thin_margin": strategy.thin_margin, "modifier_at": strategy.modifier_at,
         "rule": strategy.rule(), "chosen": choice.chosen.candidate.name
         if choice.chosen is not None else None, "why": choice.why, "options": options}
-    if state.local:
+    if state.regions_first:
         local = _best_of([r for r in choice.passes if _on_defaults(part, r)],
                          strategy.thin_margin)
         whole = _best_of([r for r in choice.passes if r.candidate.name != DEFAULTS
