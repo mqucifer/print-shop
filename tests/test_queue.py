@@ -583,6 +583,7 @@ def test_a_queue_put_by_as_a_moved_job_is_prepared_again_joins_only_what_started
         queue = shop.queue(daemon).__enter__()
         job_id = queue.add([Adding(shop.part("moved"))])[0][0]
         shop.ready(queue, job_id)
+        wait_until(lambda: shop.offered() == job_id)  # its gate open, as a move finds it
         assert queue._offerer is not None
         queue._offerer = HeldJoin(queue._offerer)  # type: ignore[assignment]
 
@@ -597,13 +598,20 @@ def test_a_queue_put_by_as_a_moved_job_is_prepared_again_joins_only_what_started
         assert joining.wait(WAIT_S), "put by never came to the offerer"
         monkeypatch.setattr(print_queue, "threading",
                             SimpleNamespace(**{**vars(threading), "Thread": HeldStart}))
-        assert isinstance(queue.move(job_id, GREY), list)
+        # On a thread of its own: its preparing is held in its start under the queue's lock,
+        # which the move takes again as it ends.
+        moved: list[list[str] | str] = []
+        mover = threading.Thread(target=lambda: moved.append(queue.move(job_id, GREY)),
+                                 name="mover", daemon=True)
+        mover.start()
         assert starting.wait(WAIT_S), "the move never prepared the job again"
         may_join.set()
         closing.join(WAIT_S)
         may_start.set()
+        mover.join(WAIT_S)
     assert not closing.is_alive(), "put by never ended"
     assert put_by == []
+    assert len(moved) == 1 and isinstance(moved[0], list), moved
 
 
 def test_moved_to_another_variety_a_temperature_or_fan_comes_back_unticked(
