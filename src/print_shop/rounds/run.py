@@ -32,7 +32,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from print_shop.bench import colours as colours_module
@@ -43,6 +43,7 @@ from print_shop.rounds import (
     after_action,
     assembled,
     breakdown,
+    by_approval,
     descriptions,
     downward,
     end_checks,
@@ -387,6 +388,14 @@ class State:
     tweak: dict[str, Any] | None = None
     tweaks: list[dict[str, Any]] = field(default_factory=list)
     superseded: list[dict[str, Any]] = field(default_factory=list)
+    # Each given file taken by its approval, `approved: <run>` or `<run>#<n>`, as it stands: the
+    # approval, its decision and round, the file as approved and its sha256, and where it was
+    # named (`by_approval.py`, mqucifer/print-shop#452). Each re-approval taken since, with the
+    # notes kept before it, so its hash holds after them; and while the next `done` keeps what
+    # it doesn't touch, the round read before it.
+    by_approval: dict[str, dict[str, Any]] = field(default_factory=dict)
+    reapprovals: list[dict[str, Any]] = field(default_factory=list)
+    reread: dict[str, Any] | None = None
 
 
 def repository_version() -> tuple[str, bool]:
@@ -745,12 +754,18 @@ class Run:
         folder = resolved / name
         if folder.exists():
             raise Refused(f"{folder} exists: `resume` goes on with it")
+        # A part named by its approval, read before anything is made (mqucifer/print-shop#452).
+        taken, placings = _by_approval_at_start(resolved, request, references)
         folder.mkdir(parents=True)
         (folder / "work" / "references").mkdir(parents=True)
         (folder / "work" / "record").mkdir()
         (folder / "request.md").write_text(request, encoding="utf-8")
         for reference in references:
             shutil.copyfile(reference, folder / "work" / "references" / reference.name)
+        for file, (one, _, _) in taken.items():
+            shutil.copyfile(one.source_path, folder / "work" / file)
+        for file, data in placings.items():
+            (folder / "work" / file).write_text(json.dumps(data, indent=1), encoding="utf-8")
         run = cls(folder, send, limits, alias, sleep)
         commit, dirty = repository_version()
         run.state = State(
@@ -763,6 +778,10 @@ class Run:
             given=assembled.at_start(folder / "work"),
             assembly_run=assembly_run,
             glass_lips={**glass_lips, "by": "start"} if glass_lips else None,
+            by_approval={
+                file: by_approval.held(named, approval, one, 0)
+                for file, (one, named, approval) in taken.items()
+            },
         )
         if run.limits.trim_reasoning_at:
             run.state.trim_reasoning = {
@@ -799,6 +818,10 @@ class Run:
         )
         run.ledger.request_read(name, form)
         run.ledger.given_at_start(name, run.state.given or {})
+        for file, held in run.state.by_approval.items():
+            run.ledger.approved_part(name, file, held)
+        if run.state.by_approval:
+            run.session._record("by_approval", at_call=0, given=run.state.by_approval)
         if assembly_run:
             run.session._record("assembly_run", by="start", at_call=0)
         if glass_lips:
@@ -950,6 +973,8 @@ class Run:
                 f"this run is waiting for approval: {self.folder / 'approvals' / str(stop['n'])}. "
                 "It takes `--approve` or `--send-back`, with `--by`"
             )
+        # Read before anything changes, so one that can't be taken refuses the resume whole.
+        reapproved = self._reapprovals_found()
         # A drafted ask's count starts again from here: whoever resumed has seen it. So do the
         # same `done` refusal's and, in `_go_on`, the compactions' (mqucifer/print-shop#417); the
         # refusal itself stands, and is said after the next compaction, until a `done` runs.
@@ -969,6 +994,7 @@ class Run:
             arrived.append(("pick", picked["by"]))
         self._go_on()
         told: list[str] = [self._toolset_changed()]
+        told.append(self._reapprovals_taken(reapproved, note_from))
         if reopen_needs:
             # A note from someone who decides opens the fixed needs, and so does a pick's
             # fix-first, which only someone who decides writes (mqucifer/print-shop#66).
@@ -1230,6 +1256,71 @@ class Run:
         message = _answer_with_facts(f"A note from {from_words(who)}:\n\n{note}", note)
         self._relay("note", who, note, message)
 
+    def _reapprovals_found(self) -> list[by_approval.Change]:
+        """Each given part named by its latest approval that's been approved again since it was
+        taken (`by_approval.py`, mqucifer/print-shop#452). One that can't be taken refuses."""
+        if not self.state.by_approval:
+            return []
+        try:
+            return by_approval.reapproved(
+                self.folder.parent, self.ledger, self.state.by_approval, self.session.requests
+            )
+        except by_approval.Unresolved as exc:
+            raise Refused(str(exc)) from exc
+
+    def _reapprovals_taken(self, changes: list[by_approval.Change], who: str) -> str:
+        """Each part approved again, taken: its new file under `references/`, its new hash held
+        from here on, the model told which part, both approvals and hashes and what changed, and
+        the round read before kept for the next `done` to keep what doesn't touch it. What comes
+        back is said to whoever resumed."""
+        if not changes:
+            return ""
+        base = self._reread_base()
+        for one in changes:
+            target = self.work / one.file
+            shutil.copyfile(one.source_path, target)
+            self.state.reapprovals.append(
+                {
+                    **one.plain(),
+                    "after_notes": len(self.state.notes),
+                    "at_call": self.session.requests,
+                    "by": who,
+                }
+            )
+            self.state.by_approval[one.file] = one.now
+            self.ledger.approved_part(self.state.name, one.file, one.now, one.was, one.what)
+        if base is not None and self.state.reread is None:
+            first = len(self.state.reapprovals) - len(changes)
+            self.state.reread = {"base": base, "at_call": self.session.requests, "first": first}
+        kept_from = (self.state.reread or {}).get("base")
+        self.session._record(
+            "reapproved", at_call=self.session.requests, base=kept_from,
+            changes=[one.plain() for one in changes],
+        )  # fmt: skip
+        self._relay("reapproved", who, by_approval.told(changes, kept_from))
+        said = "; ".join(
+            f"`{one.file}` is {by_approval.said_approval(one.now)} now, where it was "
+            f"{by_approval.said_approval(one.was)} ({one.what}): sha256 {one.was['sha'][:12]} "
+            f"to {one.now['sha'][:12]}"
+            for one in changes
+        )
+        then = (
+            f" The next `done` keeps round {kept_from}'s readings that don't touch it."
+            if kept_from is not None
+            else ""
+        )
+        return f"Approved again, and taken without a new request: {said}.{then}"
+
+    def _reread_base(self) -> int | None:
+        """The latest round an assembly was read at, whose readings the next `done` keeps where
+        they don't touch a part approved again since."""
+        found = self.ledger.rows(
+            "SELECT round FROM assemblies WHERE run=? AND assembly_sha IS NOT NULL "
+            "ORDER BY round DESC LIMIT 1",
+            self.state.name,
+        )
+        return int(found[0]["round"]) if found else None
+
     def mark_assembly_run(self, who: str) -> None:
         """A person's word that this run puts given parts together and makes none, for a run
         started before it was said (mqucifer/print-shop#310): from here on its `done` takes its
@@ -1481,6 +1572,7 @@ class Run:
         _who_decides(by, "--by")
         if not note.strip():
             raise Refused("a send-back needs its note: it's what the model goes on from")
+        reapproved = self._reapprovals_found()
         n = int(stop["n"]) if stop else self.state.approvals
         sent = self.ledger.decided(self.state.name, n, "sent_back", by, note.strip())
         if ending == APPROVED:
@@ -1491,6 +1583,7 @@ class Run:
             # after its start.
             self._from_the_record(why=FRESH_SEND_BACK)
         changed = self._toolset_changed()
+        taken = self._reapprovals_taken(reapproved, by)
         self.state.notes.append(note.strip())
         self.state.notes_from.append(by)
         message = _answer_with_facts(
@@ -1499,7 +1592,7 @@ class Run:
             note.strip(),
         )
         self._relay("send_back", by, note.strip(), message)
-        told = [changed, *([self._reopen(by, True)] if reopen_needs else [])]
+        told = [changed, taken, *([self._reopen(by, True)] if reopen_needs else [])]
         told.append(self._set_beside())
         told.append(self._facts_beside([("send_back", by)]))
         self._start_round()
@@ -4397,6 +4490,9 @@ class Run:
         # A tweak's part is held to the approved one outside its regions first, and a bench
         # need whose files didn't change keeps its reading (mqucifer/print-shop#451).
         tweak_check = self._tweak_check(folder)
+        # After a given part's re-approval, what doesn't touch it keeps its reading from the
+        # round read before (mqucifer/print-shop#452).
+        reread = self._reread(assembly) if tweak_check is None else None
         judgement = judge.check(
             self.box,
             self.work,
@@ -4408,6 +4504,7 @@ class Run:
             on_bed,
             asks=self.folder / "asks",
             tweak=tweak_check,
+            keep=reread,
         )
         # The assembly as the clean run left it: placing the given parts, unchanged.
         if assembly is not None:
@@ -4420,7 +4517,9 @@ class Run:
         assembly_wrong = given.refused() if given is not None and given.wrong else ""
         placed_read: list[judge.Standing] = []
         if judgement.met and given is not None and not given.wrong:
-            placed_read = self._placed_read(given, folder / "judged", folder / "standing")
+            placed_read = self._placed_read(
+                given, folder / "judged", folder / "standing", reread
+            )
             for one in placed_read:
                 self._stood(one, "done", folder / "judged")
         standing: list[judge.Standing] = []
@@ -4556,8 +4655,15 @@ class Run:
             approved = [(one.file, one.approved_in) for one in given.given]
             poses = assembly_steps.print_poses(approved, judged, self.ledger)
             order = assembly_steps.find(
-                self.box, judged, folder / "steps", given.assembly, poses
+                self.box,
+                judged,
+                folder / "steps",
+                given.assembly,
+                poses,
+                self._steps_kept(reread, judged),
             )
+            if reread is not None:
+                reread.kept_steps = order.kept
             (folder / "steps.json").write_text(
                 json.dumps(order.plain(), indent=1), encoding="utf-8"
             )
@@ -4616,6 +4722,9 @@ class Run:
         reply = self._said_of(judgement, wanted, met, standing, clashes)
         if tweak_check is not None:
             reply += "\n\n" + "\n".join(tweaks.said(tweak_check, wanted, judgement.readings))
+        reread_said = self._reread_said(reread, folder)
+        if reread_said:
+            reply += "\n\n" + "\n".join(reread_said)
         if assembly_wrong:
             reply += "\n" + assembly_wrong
         elif given is not None and judgement.met:
@@ -4697,8 +4806,11 @@ class Run:
                 "steps": order,
                 "joints": skeleton,
                 "tweak": tweak_check,
+                "reread": reread_said,
             }
             self.state.end_sent = None
+            # Read whole again from here on: the re-approval's readings went to the stop.
+            self.state.reread = None
             return self._stop_for_approval(
                 rows, folder, judgement, wanted, closing, reply, detail, delivered
             )
@@ -5209,19 +5321,46 @@ class Run:
         """The assembly file in `where`, read against each given file's hash: the start's, or
         the latest a person stated in the request or a note."""
         request = (self.folder / "request.md").read_text(encoding="utf-8")
-        said = assembled.stated(request, list(self.state.notes))
-        return assembled.check(where, assembly, self.state.given, said, self.state.facts)
+        # Each re-approval taken, its hash held after the notes kept before it
+        # (mqucifer/print-shop#452).
+        taken = [
+            (
+                int(one["after_notes"]),
+                assembled.Stated(
+                    one["file"],
+                    one["now"]["sha"],
+                    f"{assembled.REAPPROVAL} at call {one['at_call']}",
+                    f"approval {one['now']['approval']} of `{one['now']['run']}`, where it was "
+                    f"approval {one['was']['approval']}: {one['what']}",
+                    one["now"]["run"],
+                ),
+            )
+            for one in self.state.reapprovals
+        ]
+        said = assembled.stated(request, list(self.state.notes), taken)
+        return assembled.check(
+            where, assembly, self.state.given, said, self.state.facts, self.state.by_approval
+        )
 
     def _placed_read(
-        self, given: assembled.Checked, judged: Path, kept: Path
+        self,
+        given: assembled.Checked,
+        judged: Path,
+        kept: Path,
+        reread: by_approval.Reread | None = None,
     ) -> list[judge.Standing]:
         """The harness's own reading of the given parts as placed: `clearance` on every pair,
         with `--placed`, so nothing passes into anything, and which pairs touch
-        (mqucifer/print-shop#310). One file placed alone has no pair to read."""
+        (mqucifer/print-shop#310). One file placed alone has no pair to read. After a part's
+        re-approval, only the pairs with a changed part are read, and the others kept from the
+        round read before (mqucifer/print-shop#452)."""
         files = given.files()
         if len(files) < 2:
             return []
         argv = ["clearance", *files, placing.FLAG, given.assembly]
+        before = self._placed_before(reread, judged, argv)
+        if before is not None and reread is not None:
+            argv = by_approval.pairs_argv(argv, reread.changed)
         need = Need(
             "placed-" + NOT_IN_A_NAME.sub("_", given.assembly)[:60],
             "nothing placed passes into anything",
@@ -5230,8 +5369,15 @@ class Run:
             command=shlex.join(argv),
             verdicts=["CLEAR", "TOUCHING"],
         )
-        reading = judge.read_need(self.box, need, judged, kept)
-        numbers = dict((reading.record or {}).get("numbers") or {})
+        if before is not None and reread is not None and not reread.changed:
+            # No given part's bytes changed: nothing to read again.
+            reading = Reading(need.id, "bench", True, "kept", 0, str(before[0]), None, "", {})
+            numbers = reread.pairs({}, before[1])
+        else:
+            reading = judge.read_need(self.box, need, judged, kept)
+            numbers = dict((reading.record or {}).get("numbers") or {})
+            if before is not None and reread is not None:
+                numbers = reread.pairs(numbers, before[1])
         into, unsure, contacts = assembled.placed_reading(numbers)
         if into:
             why = "; ".join(into)
@@ -5255,6 +5401,71 @@ class Run:
                 {"contacts": contacts, "into": into, "unsure": unsure},
             )
         ]
+
+    def _placed_before(
+        self, reread: by_approval.Reread | None, judged: Path, argv: list[str]
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The round read before's placed reading, its verdict and numbers, where this `done`
+        keeps what doesn't touch a part approved again: the same command, read passing."""
+        if reread is None or not reread.read(judged):
+            return None
+        name = "placed-" + NOT_IN_A_NAME.sub("_", argv[-1])[:60]
+        kept = reread.folder / "standing" / f"{name}.json"
+        stood = reread.folder / "standing.json"
+        if not kept.is_file() or not stood.is_file():
+            return None
+        record = json.loads(kept.read_text(encoding="utf-8"))
+        placed = json.loads(stood.read_text(encoding="utf-8")).get("placed") or []
+        if not any(one.get("command") == shlex.join(argv) and one.get("passed") for one in placed):
+            return None
+        return str(record.get("verdict") or ""), dict(record.get("numbers") or {})
+
+    def _reread(self, assembly: str | None) -> by_approval.Reread | None:
+        """While a re-approval is open, the round read before it, to keep what this `done`
+        doesn't touch (mqucifer/print-shop#452)."""
+        open_one = self.state.reread
+        if open_one is None or assembly is None:
+            return None
+        base = int(open_one["base"])
+        found = self.ledger.rows(
+            "SELECT assembly, assembly_sha, given FROM assemblies WHERE run=? AND round=?",
+            self.state.name,
+            base,
+        )
+        if not found:
+            return None
+        reread = by_approval.Reread.of(self.folder / "rounds", base, dict(found[0]))
+        reread.named = assembly
+        return reread
+
+    def _steps_kept(
+        self, reread: by_approval.Reread | None, judged: Path
+    ) -> list[dict[str, Any]] | None:
+        """The round read before's step readings, for those that touch no changed part."""
+        if reread is None or not reread.read(judged):
+            return None
+        kept = reread.folder / "steps.json"
+        if not kept.is_file():
+            return None
+        read = json.loads(kept.read_text(encoding="utf-8"))
+        # Every reading the round took, and each it kept itself, as each step's.
+        steps = read.get("steps") or []
+        reads = [*(read.get("reads") or []), *[r for one in steps for r in one["reads"]]]
+        return [
+            {**one, "kept_from": one.get("kept_from") or reread.base, "changed": reread.changed}
+            for one in reads
+        ]
+
+    def _reread_said(self, reread: by_approval.Reread | None, folder: Path) -> list[str]:
+        """What `done` says of a re-approval it read for, kept with the round."""
+        if reread is None or self.state.reread is None:
+            return []
+        first = int(self.state.reread.get("first") or 0)
+        changes = self.state.reapprovals[first:]
+        (folder / "reread.json").write_text(
+            json.dumps({**reread.plain(), "reapprovals": changes}, indent=1), encoding="utf-8"
+        )
+        return by_approval.said(reread, changes)
 
     def _part(self, given: list[Any]) -> list[dict[str, Any]] | Judged:
         """The files that are the part, as `done` names them, each entry a row of the sheet. It's
@@ -5376,6 +5587,9 @@ class Run:
             # A tweak's stop shows the change first: each region before and after, and what
             # moved there (mqucifer/print-shop#451).
             *self._tweak_at_stop(delivered.get("tweak"), folder, stop, wanted, judgement),
+            # A part approved again since, and what was read again for it
+            # (mqucifer/print-shop#452).
+            *([*delivered["reread"], ""] if delivered.get("reread") else []),
             "## What the model said",
             "",
             closing,
@@ -6909,6 +7123,73 @@ def _description_key(of: str) -> str:
     if of in (descriptions.BREAKDOWN, descriptions.PLAN):
         return of
     return descriptions.need_key(of.removeprefix(descriptions.NEED).strip())
+
+
+def _by_approval_at_start(
+    root: Path, request: str, references: list[Path]
+) -> tuple[
+    dict[str, tuple[by_approval.Taken, by_approval.Named, by_approval.Approval]],
+    dict[str, Any],
+]:
+    """Each part the request or a given assembly file names by its approval, resolved in the
+    ledger beside the runs to its file and hash (`by_approval.py`, mqucifer/print-shop#452):
+    each by its given name, and each given assembly file with its parts' `file` written in."""
+    named: list[by_approval.Named] = []
+    placings: dict[str, Any] = {}
+    places: dict[str, list[tuple[int, by_approval.Named]]] = {}
+    try:
+        named += by_approval.in_request(request)
+        for reference in references:
+            if reference.suffix.lower() != ".json":
+                continue
+            try:
+                data = json.loads(reference.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            file = f"{by_approval.REFERENCES}{reference.name}"
+            found = by_approval.in_assembly(data, file)
+            if found:
+                placings[file], places[file] = data, found
+                named += [one for _, one in found]
+    except by_approval.Unresolved as exc:
+        raise Refused(str(exc)) from exc
+    if not named:
+        return {}, {}
+    ledger = DesignLedger(root / "ledger.sqlite")
+    taken: dict[str, tuple[by_approval.Taken, by_approval.Named, by_approval.Approval]] = {}
+    given = {f"{by_approval.REFERENCES}{r.name}" for r in references}
+    by_named: dict[by_approval.Named, list[by_approval.Taken]] = {}
+    try:
+        for one in named:
+            approval = by_approval.approval_of(ledger, one.run, one.n)
+            files = by_approval.files_of(root, approval, one.file)
+            by_named[one] = files
+            for this in files:
+                if this.file in given:
+                    raise by_approval.Unresolved(
+                        f"`{this.file}` is given as a file and named by `approved: {one.label}`: "
+                        "give it one way"
+                    )
+                held = taken.get(this.file)
+                if held is not None and (held[0].sha, held[2].n) != (this.sha, approval.n):
+                    raise by_approval.Unresolved(
+                        f"`{this.file}` is named by `approved: {held[1].label}` and by "
+                        f"`approved: {one.label}`, which aren't the same file"
+                    )
+                taken[this.file] = (this, one, approval)
+    except by_approval.Unresolved as exc:
+        raise Refused(str(exc)) from exc
+    # A given assembly file's part named by its approval is given its `file`, beside it under
+    # `references/`, so the bench reads it as it is.
+    for file, found in places.items():
+        for k, one in found:
+            if len(by_named[one]) != 1:
+                raise Refused(
+                    f"`{file}`'s part {k + 1} names `approved: {one.label}`, which holds "
+                    f"{len(by_named[one])} files: give the one it places as its `file`"
+                )
+            placings[file]["parts"][k]["file"] = PurePosixPath(by_named[one][0].file).name
+    return taken, placings
 
 
 def _assembly_why(checked: assembled.Checked) -> str:
