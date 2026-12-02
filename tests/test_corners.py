@@ -282,3 +282,62 @@ def test_a_corner_rounded_small_is_said_so_and_read_by_the_rule() -> None:
     said = " ".join(report.facts)
     assert "at an inside corner rounded 1 mm, under 3 mm" in said
     assert "a radius of 3 mm or more is judged against its own limit" in said
+
+
+def test_a_round_split_in_pieces_covers_its_whole_turn_and_a_long_fillet_once() -> None:
+    """mqucifer/print-shop#449's cold review: a hole split in three faces of 120°, or a slot's
+    end in two quarters, covers 360° and 180° together, never a fillet; a fillet split along its
+    length covers its 90° once."""
+    assert corners.covered_deg([(0, 120), (120, 120), (240, 120)]) == pytest.approx(360)
+    assert corners.covered_deg([(90, 90), (180, 90)]) == pytest.approx(180)
+    assert corners.covered_deg([(0, 90), (0, 90)]) == pytest.approx(90)
+    assert corners.covered_deg([(300, 120)]) == pytest.approx(120), "across 0°"
+    assert corners.covered_deg([(350, 20), (5, 10)]) == pytest.approx(25)
+    for split in ([(0, 120), (120, 120), (240, 120)], [(90, 90), (180, 90)]):
+        assert corners.covered_deg(split) >= corners.FILLET_MOST_DEG
+
+
+def test_a_corner_reaches_a_quarter_of_its_narrower_face_and_2_mm_at_most() -> None:
+    """mqucifer/print-shop#449's cold review: a 4 mm slot's floor corner reaches 1 mm, so the
+    floor's middle, 2 mm off, keeps its own limit; a 2 mm bearing ring's 0.5 mm; wide faces
+    2 mm; a face with no width, nothing."""
+    assert corners.reach_of([4.0, 12.0]) == pytest.approx(1.0)
+    assert corners.reach_of([2.0, 5.0]) == pytest.approx(0.5)
+    assert corners.reach_of([20.0, 8.0]) == pytest.approx(corners.CORNER_REACH_MM)
+    assert corners.reach_of([0.0, 8.0]) == 0.0 and corners.reach_of([]) == 0.0
+    floor = corners.Corner(np.array([[58.0, 0, 8], [58.0, 20, 8]]), 90.0, 0.0,
+                           corners.reach_of([4.0, 12.0]))
+    middle, near = np.array([[60.0, 10, 8]]), np.array([[58.9, 10, 8]])
+    assert not corners.within(middle, [floor])[0] and corners.within(near, [floor])[0]
+
+
+def test_a_face_s_width_across_its_edge_is_where_it_ends() -> None:
+    """How far a face runs from its edge, square to it, to `WIDTH_MOST_MM` at the most: a 4 mm
+    floor 4, and a ring 2 mm wide 2, whichever way across."""
+    def floor(point: np.ndarray) -> bool:
+        return bool(58.0 <= point[0] <= 62.0 and abs(point[2] - 8.0) < 1e-9)
+
+    start = np.array([58.0, 10, 8])
+    assert corners.width_along(start, np.array([1.0, 0, 0]), floor) == pytest.approx(4.0)
+    assert corners.width_along(start, np.array([-1.0, 0, 0]), floor) == 0.0
+
+    def ring(point: np.ndarray) -> bool:
+        return bool(3.0 <= np.hypot(point[0], point[1]) <= 5.0 and abs(point[2]) < 1e-9)
+
+    edge = np.array([5.0, 0, 0])
+    assert corners.width_along(edge, np.array([-1.0, 0, 0]), ring) == pytest.approx(2.0)
+    wide = corners.width_along(np.zeros(3), np.array([1.0, 0, 0]), lambda p: True)
+    assert wide == pytest.approx(corners.WIDTH_MOST_MM)
+
+
+def test_a_corner_in_a_through_bolt_s_region_is_the_joint_s() -> None:
+    """mqucifer/print-shop#449's cold review: within the cut `load_through` reads round a
+    bolt's end, a counterbore's floor or a nut's pocket, the corner is left to the joint's own
+    check: within its radius of the axis, from its radius past the seat to its radius past the
+    hole's far end."""
+    region = corners.JointRegion(np.array([0.0, 0, 10]), np.array([0.0, 0, 1]), 9.0, 10.0)
+    assert region.holds(np.array([4.0, 0, 10])), "the counterbore's floor edge"
+    assert region.holds(np.array([0.0, 8.9, 0.5])), "by the hole's far end"
+    assert not region.holds(np.array([9.5, 0, 10])), "past its radius"
+    assert not region.holds(np.array([0.0, 0, 19.5])), "past the seat"
+    assert not region.holds(np.array([0.0, 0, -9.5])), "past the far end"

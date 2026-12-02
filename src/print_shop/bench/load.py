@@ -148,8 +148,9 @@ from . import (
 )
 from .assembly import AXES, DIAMETER, Assembly, Held, Joint, PartAt, read
 from .cae import ccx_one_thread, freecad, give_back, gmsh, tidy_mesh, tidy_solve
-from .corners import CORNER_REACH_MM, ROUND_MM, Corner, inside_corners
+from .corners import CORNER_REACH_MM, ROUND_MM, Corner, JointRegion, inside_corners
 from .corners import nearest as nearest_corner
+from .corners import within as within_corners
 from .limits import CORNER_FACTOR, CORNER_RADIUS_MM, over, said, under
 from .report import NoAnswer, Report
 from .through import channel_said, channel_saved, lean_off, lean_share, peak_said, peak_saved
@@ -3130,6 +3131,7 @@ class _Model:
         # Its inside corners, sharp or rounded under `CORNER_RADIUS_MM`, which the corner rule
         # reads (mqucifer/print-shop#407, mqucifer/print-shop#449).
         found["inside_corners"] = [c.plain() for c in self.corners_of(part)]
+        found["joint_corners"] = self.__dict__.get("_joint_corners", {}).get(part.name, 0)
         found["skin_nodes"] = found.pop("nodes")
         found["nodes"] = len(self.part_rows[part.name])
         way, first, second = _frame(part)
@@ -3472,25 +3474,29 @@ class _Model:
         return found
 
     def corners_of(self, part: PartAt) -> list[Corner]:
-        """A printed part's sharp concave edges in the assembly's axes, found once
-        and its fillets under `CORNER_RADIUS_MM` (`corners.inside_corners`,
-        mqucifer/print-shop#407 and mqucifer/print-shop#449); none for a part read solid, which
-        keeps every limit as it was."""
+        """A printed part's sharp concave edges in the assembly's axes, found once, and its
+        fillets under `CORNER_RADIUS_MM` (`corners.inside_corners`, mqucifer/print-shop#407 and
+        mqucifer/print-shop#449), each with its own reach; none for a part read solid, which
+        keeps every limit as it was. One in a through-bolt's region (`_joint_regions`), a
+        counterbore's or a nut's pocket's, is left to the joint's own check, and counted
+        (`joint_corners`)."""
         found: dict[str, list[Corner]] = self.__dict__.setdefault("_corners", {})
+        left: dict[str, int] = self.__dict__.setdefault("_joint_corners", {})
         if part.name not in found:
             k = [p.name for p in self.assembly.parts].index(part.name)
-            found[part.name] = (inside_corners(self.solids[k])
-                                if part.name in self.cores else [])
+            every = inside_corners(self.solids[k]) if part.name in self.cores else []
+            kept = [c for c in every if not any(
+                region.holds(c.line[len(c.line) // 2]) for region in _joint_regions)]
+            found[part.name], left[part.name] = kept, len(every) - len(kept)
         return found[part.name]
 
     def _at_corner(self, part: PartAt, places: np.ndarray) -> np.ndarray:
-        """Which of `places` lie within `corners.CORNER_REACH_MM` of one of the part's sharp
-        concave edges, where the corner rule judges them (mqucifer/print-shop#407)."""
+        """Which of `places` lie within reach of one of the part's inside corners, each its own
+        (`corners.reach_of`), where the corner rule judges them (mqucifer/print-shop#407)."""
         found = self.corners_of(part)
         if not found or not len(places):
             return np.zeros(len(places), dtype=bool)
-        off, _ = nearest_corner(places, found)
-        return np.asarray(off <= CORNER_REACH_MM)
+        return within_corners(places, found)
 
     def _cornered(self, part: PartAt, strain: np.ndarray, places: np.ndarray) -> dict[str, Any]:
         """Strains at `places` read as `_judged` reads them, away from the part's sharp concave
@@ -4287,6 +4293,10 @@ def _ccx(fea: Any, size: float) -> None:
 _kept: list[Any] = []
 #: Of them, the parts as placed, kept for the whole read whatever else is let go.
 _placed_now: list[Any] = []
+#: Each through-bolt's end's region, as `load_through` reads it on its own, of the read now
+#: (`_run`): an inside corner there is the joint's, not the corner rule's
+#: (mqucifer/print-shop#449's cold review).
+_joint_regions: list[JointRegion] = []
 #: What each part's glass band took from it, where the parts are placed without their bands, by
 #: the part's name (`_placed`, mqucifer/print-shop#375).
 _bands: dict[str, Band] = {}
@@ -4700,7 +4710,9 @@ def _corner_read(read: dict[str, Any], edges: list[Corner]) -> dict[str, Any]:
                                edges)
     found["turn_deg"] = round(max((edges[w].turn_deg for w in which if w >= 0), default=0.0), 1)
     found["radius_mm"] = round(max((edges[w].radius_mm for w in which if w >= 0), default=0.0), 3)
-    found.update(factor=CORNER_FACTOR, reach_mm=CORNER_REACH_MM, round_mm=ROUND_MM,
+    found["reach_mm"] = round(max((edges[w].reach_mm for w in which if w >= 0),
+                                  default=CORNER_REACH_MM), 3)
+    found.update(factor=CORNER_FACTOR, round_mm=ROUND_MM,
                  under_mm=CORNER_RADIUS_MM)
     return found
 
@@ -5010,6 +5022,7 @@ def run(args: Any, report: Report) -> None:
         _joined.clear()
         _kept.clear()
         _placed_now.clear()
+        _joint_regions.clear()
         _bands.clear()
         progress.stop()
 
@@ -5283,6 +5296,7 @@ def _run(
     _joined.clear()
     _kept.clear()
     _placed_now.clear()
+    _joint_regions.clear()
     args.lift = getattr(args, "lift", None)
     if args.lift is not None and (args.weight is not None or args.at):
         raise NoAnswer(
@@ -5315,6 +5329,10 @@ def _run(
     # Each through-bolt's way through both parts, before anything is solved.
     with step("finding each through joint's bolts' way through its parts"):
         ways = load_through.ways(assembly, placed)
+    _joint_regions[:] = [
+        JointRegion(np.asarray(side["seat"], dtype=float), np.asarray(side["out"], dtype=float),
+                    load_through.CUT * 2 * float(side["outer"]), float(side["hole_length_mm"]))
+        for bolts in ways.values() for bolt in bolts for side in bolt["sides"]]
     # And each dovetail's latch as what it catches on, and the faces of each that don't touch,
     # and would close on each other across their play as the tail shifts and turns
     # (mqucifer/print-shop#188).

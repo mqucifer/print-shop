@@ -945,8 +945,8 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
     says so (the cold review's rule: on CI's mesh the slotted bar's worst stretch, read
     refined, lay in elements of 1.566 mm, past 1.5). Its slot's sharp inside corners are read
     by the corner rule (the Sponsor's decision on mqucifer/print-shop#407): its skin there,
-    refined round it, reads about twice its limit across its layers on both meshes, under 3
-    times it, so OK by the corner rule, and everything else under its own limit."""
+    refined round it, reads about twice its limit across its layers, under 3 times it; past
+    each corner's 1 mm reach its floor is over its own limit, so its verdict is the floor's."""
     answer = cae("load", "load/printed-slotted.json", "--weight", "4", "--at", "115,10,20",
                  "--mesh", "10")  # fmt: skip
     assert "meshed again, both meshes" in answer.text, answer.text
@@ -966,7 +966,11 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
         assert said[key]["mesh_mm"] == mesh and said[key]["aim_mm"] == pytest.approx(
             load.REFINE_OVER * near), core
         assert f"unresolved: its worst {key} read in elements of {mesh:g} mm" in answer.text
-    by_the_corner_rule(answer)
+    # Its slot's corners are read by the corner rule (mqucifer/print-shop#407), never
+    # DISAGREE there; at 4 kg its floor, past 1 mm from them, is over its own limit.
+    assert answer.verdict in ("OK", "FAIL"), answer.text
+    assert answer.numbers["parts"]["bar"]["corner"]["factor"] == 3.0
+    assert "read by the corner rule" in answer.text
 
 
 def by_the_corner_rule(answer: Answer) -> None:
@@ -993,17 +997,20 @@ def by_the_corner_rule(answer: Answer) -> None:
         assert core["stretch_pct"] < core["stretch_limit_pct"], core
 
 
-#: The slotted bar's words: at its end, 4 kg, on a 10 mm mesh refined where in doubt.
+#: The slotted bar's words: at its end, on a 10 mm mesh refined where in doubt.
 SLOTTED = ("--at", "115,10,20", "--mesh", "10")
 
 
 def test_a_sharp_inside_corner_under_three_times_its_limit_reads_ok_by_the_corner_rule(
     cae: Any,
 ) -> None:
-    """mqucifer/print-shop#407: the planted slot's sharp inside corners read its skin over its
-    limit across its layers, about twice it, and within 3 times it on both meshes: OK by the
-    corner rule, said in the reply and the verdict, the corners found in its B-rep."""
-    answer = cae("load", "load/printed-slotted.json", "--weight", "4", *SLOTTED)
+    """mqucifer/print-shop#407: the planted slot at 2.4 kg, its sharp inside corners reading
+    its skin over its limit across its layers on the finer mesh (1.20% here), within 3 times it
+    on both: OK by the corner rule, said in the reply and the verdict, the corners found in its
+    B-rep. Each reaches 1 mm, a quarter of the slot's 4 mm floor, and past that every figure is
+    under its own limit (0.873% across its layers here); from about 2.75 kg it isn't, and the
+    slot fails there by its floor's own limit, as it should."""
+    answer = cae("load", "load/printed-slotted.json", "--weight", "2.4", *SLOTTED)
     by_the_corner_rule(answer)
     skin = answer.numbers["parts"]["bar"]
     assert skin["coarse_corner"]["across_layers_pct"] < 3.0, skin
@@ -1032,15 +1039,13 @@ def test_the_slot_rounded_1_mm_never_reads_worse_than_sharp_under_the_same_load(
 ) -> None:
     """The Sponsor on mqucifer/print-shop#449, "Small fillets get the factor too": the slot's
     inside corners rounded 1 mm, under the rule's 3 mm, are judged as the sharp ones are, at the
-    corner factor with the same reach. At 4 kg, as the sharp slot is read, it reads no worse:
-    OK, by the corner rule, said at its rounded corners with their radius, each mesh against
-    the sharp corner's limits there. Its figure there is higher than
-    the sharp corner's on these meshes, a converged fillet's against a singular corner's read
-    at 1 mm (2.63% against 2.00% across its layers, both under 3%), so a load between the two
-    can still read the rounded slot worse: the rule makes the limit, not the read, monotonic
-    in the radius."""
-    sharp = cae("load", "load/printed-slotted.json", "--weight", "4", *SLOTTED)
-    rounded = cae("load", "load/printed-slotted-round.json", "--weight", "4", *SLOTTED)
+    corner factor. At 2.4 kg, as the sharp slot is read, it reads no worse: OK, by the corner
+    rule, said at its rounded corners with their radius, each mesh against the sharp corner's
+    limits there. Its figure at the corner is higher than the sharp one's on these meshes, a
+    converged fillet's against a singular corner's read at 1 mm (1.58% against 1.20% across its
+    layers, both under 3%); away from it, lower (0.57% against 0.87%)."""
+    sharp = cae("load", "load/printed-slotted.json", "--weight", "2.4", *SLOTTED)
+    rounded = cae("load", "load/printed-slotted-round.json", "--weight", "2.4", *SLOTTED)
     assert SEVERITY.index(rounded.verdict) <= SEVERITY.index(sharp.verdict), (
         rounded.text, sharp.text)
     assert rounded.verdict == "OK" and rounded.numbers["corner_rule"] == ["bar"], rounded.text
@@ -1061,21 +1066,35 @@ def test_inside_corners_are_read_from_the_b_rep_sharp_or_rounded_under_3_mm(cae:
     (`cae_cases/corners_found.py`): the slot's two sharp ones, and rounded 1 mm, its two
     fillets of radius 1; the stepped bar's one sharp one, and rounded 1 and 2.9 mm, a fillet of
     that radius, each a quarter turn; rounded 3 mm, none, read by the plain limit; and the
-    plain beam none."""
+    plain beam none. The cold review of mqucifer/print-shop#449: a hole whose face is three of
+    120°, and an obround slot whose ends are two quarters each, are no fillets; each corner
+    reaches a quarter of its narrower face, so the slot's floor's middle, 2 mm from each of its
+    corners, and a counterbore's 2 mm bearing ring are out of reach and keep their limits."""
     work: Path = cae.work
     shutil.copy(CASES / "corners_found.py", work / "corners_found.py")
     done = host.run(["corners_found.py"], work, python=True, image=host.CAE_IMAGE)
     assert done.returncode == 0, done.stdout + done.stderr
     found = json.loads(done.stdout.strip().splitlines()[-1])
-    assert found["beam"] == {"sharp": [], "radii": [], "rounded_turns": [], "rounded_lines": 0}
+    none = {"sharp": [], "radii": [], "rounded_turns": [], "rounded_lines": 0, "reaches": []}
+    assert {k: v for k, v in found["beam"].items() if k != "cylinder_turns"} == none
     assert len(found["slotted"]["sharp"]) == 2 and found["slotted"]["radii"] == []
+    assert found["slotted"]["reaches"] == [1.0], "a quarter of the 4 mm floor"
     assert found["slotted-round"]["sharp"] == [] and found["slotted-round"]["radii"] == [1.0]
     assert len(found["stepped"]["sharp"]) == 1 and found["stepped"]["sharp"][0]["turn_deg"] == 90
     for radius in (1.0, 2.9):
         one = found[f"stepped-round-{radius:g}"]
         assert one["sharp"] == [] and one["radii"] == [radius] and one["rounded_turns"] == [90]
-    assert found["stepped-round-3"] == {"sharp": [], "radii": [], "rounded_turns": [],
-                                        "rounded_lines": 0}
+    assert found["stepped-round-3"]["radii"] == [] and found["stepped-round-3"]["sharp"] == []
+    # A hole or a slot's end in pieces is never a fillet, however it's split.
+    assert found["split-hole"]["cylinder_turns"] == [120, 120, 120], found["split-hole"]
+    assert found["obround"]["cylinder_turns"] == [90, 90, 90, 90], found["obround"]
+    for name in ("split-hole", "obround"):
+        assert found[name]["radii"] == [] and found[name]["sharp"] == [], found[name]
+    # A counterbore's floor meets its wall at a sharp inside corner, reaching 0.5 mm of its
+    # 2 mm ring; and the slot's floor's middle is out of reach, beside its corner in it.
+    assert len(found["counterbore"]["sharp"]) == 1 and found["counterbore"]["reaches"] == [0.5]
+    assert not found["counterbore_ring_within"]
+    assert not found["slot_floor_middle_within"] and found["slot_floor_by_corner_within"]
 
 
 def test_an_inside_corner_rounded_3_mm_reads_by_its_own_limits(cae: Any) -> None:

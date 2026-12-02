@@ -253,7 +253,11 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
     for case in cases:
         figures = [_figure(f) for f in case.get("figures", ())]
         worst = max(figures, key=lambda f: f.share, default=None)
+        # A verdict resting on `load`'s corner rule is marked, whatever its worst figure, as
+        # the table's cell is (mqucifer/print-shop#407).
+        rule = bool(case.get("cornered")) or (worst is not None and worst.corner)
         out.append(f"- **{case['case']}**: {case['verdict']}"
+                   + (", by the corner rule" if rule else "")
                    + (f", its worst figure {worst.said()}" if worst is not None else "")
                    + (f" ({case['why']})" if case.get("why") and case["verdict"] != "OK"
                       else ""))
