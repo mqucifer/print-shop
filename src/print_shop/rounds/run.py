@@ -361,9 +361,10 @@ class State:
     done_refused: dict[str, Any] | None = None
     # The last call that made progress, and what it's read from, for `thrashing`
     # (mqucifer/print-shop#417): a part file written, a need settled or changed, a stop sent or
-    # answered, or `done` with new arguments. A resume counts. `progress_key` is the needs and
-    # the stops' counts as they stood, and `progress_files` each part file as `descriptions.seen`
-    # keeps it.
+    # answered, or `done` with new arguments. A resume or a send-back counts, and a run from
+    # before this is read at its current call on load (mqucifer/print-shop#453). `progress_key`
+    # is the needs and the stops' counts as they stood, and `progress_files` each part file as
+    # `descriptions.seen` keeps it.
     progress_at: int = 0
     progress_key: str = ""
     progress_files: dict[str, list[Any]] = field(default_factory=dict)
@@ -904,6 +905,12 @@ class Run:
             run.session.limits = run.limits
         run.tools.use(run.toolset, run._start_toolset().required)
         run.session.restore()
+        if not run.state.progress_at:
+            # A run from before `thrashing` keeps none, or the default 0 once saved since: it's
+            # read at its current call, so its earlier compactions aren't counted as one stretch
+            # with no progress (mqucifer/print-shop#453). A run of this code has it past 0 from
+            # its first tool, its needs and stops first kept then.
+            run.state.progress_at = run.session.requests
         if not run.state.progress_files or run.state.progress_assemblies is None:
             run._progress_seed()
         run._read_window()
@@ -932,12 +939,11 @@ class Run:
                 "It takes `--approve` or `--send-back`, with `--by`"
             )
         # A drafted ask's count starts again from here: whoever resumed has seen it. So do the
-        # same `done` refusal's and the compactions' (mqucifer/print-shop#417); the refusal itself
-        # stands, and is said after the next compaction, until a `done` runs.
+        # same `done` refusal's and, in `_go_on`, the compactions' (mqucifer/print-shop#417); the
+        # refusal itself stands, and is said after the next compaction, until a `done` runs.
         self.state.unsent = None
         if self.state.done_refused:
             self.state.done_refused = {**self.state.done_refused, "times": 0, "at_calls": []}
-        self.state.progress_at = self.session.requests
         picked: dict[str, str] | None = None
         fault_told = ""
         # What a person said here, by kind and who, for the facts to be read against.
@@ -1172,6 +1178,10 @@ class Run:
         self.state.harness.append(f"{commit}{'+changes' if dirty else ''}")
         self.state.stop = None
         self.state.ending = None
+        # A resume or a send-back is progress, for `thrashing`: only compactions after it count
+        # (mqucifer/print-shop#417). A send-back of an approved part didn't, and was ended
+        # before its first call by its whole history of compactions (mqucifer/print-shop#453).
+        self.state.progress_at = self.session.requests
         self.session._record("resumed", commit=self.state.harness[-1])
         self.ledger.run_resumed(self.state.name)
         kept = self._facts()
