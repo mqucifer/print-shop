@@ -679,14 +679,19 @@ class PrintQueue:
     # -- preparing ------------------------------------------------------------
 
     def _prepare(self, job_id: str) -> None:
-        """Start the job's preparing, on a thread of its own, from where its checkpoint is."""
+        """Start the job's preparing, on a thread of its own, from where its checkpoint is.
+
+        The thread is kept on its run only once it has started: `__exit__` reads a run's thread
+        outside the lock, and a move or a retry can prepare a job again as the queue is put by,
+        so a thread kept before its start could be joined before it (mqucifer/print-shop#455).
+        """
         with self._lock:
             run = self._runs.setdefault(job_id, _Run())
             run.generation += 1
-            run.thread = threading.Thread(target=self._preparing_run,
-                                          args=(job_id, run.generation),
-                                          name=f"prepare-{job_id}", daemon=True)
-            run.thread.start()
+            thread = threading.Thread(target=self._preparing_run, args=(job_id, run.generation),
+                                      name=f"prepare-{job_id}", daemon=True)
+            thread.start()
+            run.thread = thread
 
     def _stale(self, job_id: str, generation: int) -> bool:
         with self._lock:

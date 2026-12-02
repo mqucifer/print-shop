@@ -20,12 +20,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from print_shop.core.mqtt import command_topic, gate_topic
+from print_shop.core.mqtt import command_topic, gate_topic, state_topic
 from print_shop.core.state import SliceResult
 from print_shop.inventory import Inventory
 from print_shop.ledger import Ledger
@@ -555,35 +556,54 @@ def test_the_terminal_start_asks_the_bed_and_only_y_starts(
 # --------------------------------------------------------------------------
 
 
-class SlowLedger(Ledger):
-    """A ledger whose row for a job that ended unprinted takes `slow_s` to write."""
+@dataclass
+class HeldSlicer(RecordedSlicer):
+    """A slicer that ends only when let: `slicing` is set as it begins, and it waits for
+    `may_end`."""
 
-    slow_s = 1.5
-
-    def record_unprinted(self, *args: Any, **kwargs: Any) -> Any:
-        time.sleep(self.slow_s)
-        return super().record_unprinted(*args, **kwargs)
-
-
-class SlowSlicer(RecordedSlicer):
-    slow_s: float = 0.4
+    slicing: threading.Event = field(default_factory=threading.Event)
+    may_end: threading.Event = field(default_factory=threading.Event)
 
     def __call__(self, stl_path: Path | str, profiles: SlicerProfiles,
                  outdir: Path | str) -> SliceResult:
-        time.sleep(self.slow_s)
+        self.slicing.set()
+        assert self.may_end.wait(WAIT_S), "the slice was never let end"
         return super().__call__(stl_path, profiles, outdir)
 
 
-def test_a_job_abandoned_as_its_slice_ends_never_opens_a_gate(tmp_path: Path) -> None:
+class HeldLedger(Ledger):
+    """A ledger whose row for a job that ended unprinted is written only once the held slice has
+    been let end and the job has gone on from it, to a gate or to its end (`gone_on`)."""
+
+    def __init__(self, path: Path, slicer: HeldSlicer, gone_on: threading.Event) -> None:
+        super().__init__(path)
+        self.slicer = slicer
+        self.gone_on = gone_on
+
+    def record_unprinted(self, *args: Any, **kwargs: Any) -> Any:
+        self.slicer.may_end.set()
+        assert self.gone_on.wait(WAIT_S), "the job never went on from its slice"
+        return super().record_unprinted(*args, **kwargs)
+
+
+def test_a_job_abandoned_as_its_slice_ends_never_opens_a_gate(
+    tmp_path: Path, three_days: Callable[[], None],
+) -> None:
     """The slice ends while the abandoned job's row is being written: no gate opens, the
-    printer's one job isn't held, and the job ends with the sentence the person was told."""
+    printer's one job isn't held, and the job ends with the sentence the person was told.
+
+    Run by events and the test's clock, never by how fast the host is (mqucifer/print-shop#455):
+    the wait runs out on the clock while the slice is held, and the slice is let end only as the
+    row is written, which waits for the job to go on from it."""
     (tmp_path / "work").mkdir()
     bridge = MemoryBridge()
     printer = FramePrinter()
+    slicer = HeldSlicer()
+    gone_on = threading.Event()
     daemon = Daemon(
         cfg=CFG, profiles=CI_PROFILES, workdir=tmp_path / "work", printer=printer,
-        slicer=SlowSlicer(), bridge=lambda cfg: bridge,
-        ledger=SlowLedger(tmp_path / "ledger.sqlite"),
+        slicer=slicer, bridge=lambda cfg: bridge,
+        ledger=HeldLedger(tmp_path / "ledger.sqlite", slicer, gone_on),
         proposer=Proposer(ask=_model, ask_questions=_top_question),
         asker=lambda questions: tuple(Answer(choice=0) for _ in questions),
         reviewer=lambda request: Review(approved=True),
@@ -594,15 +614,23 @@ def test_a_job_abandoned_as_its_slice_ends_never_opens_a_gate(tmp_path: Path) ->
     def watched(topic: str, payload: Any, retain: bool = False, qos: int = 1) -> None:
         if topic == gate_topic(CFG) and isinstance(payload, dict) and payload.get("pending"):
             opened.append(payload)
+            gone_on.set()
+        if topic == state_topic(CFG) and json.loads(payload)["status"] in (
+                "failed", "done", "rejected"):
+            gone_on.set()
         publish(topic, payload, retain, qos)
 
     bridge.publish = watched  # type: ignore[method-assign]
     with daemon:
         job_id = daemon.submit(write_stl("cube", tmp_path))
+        assert slicer.slicing.wait(WAIT_S), "the job never began to slice"
+        three_days()
         with pytest.raises(TimeoutError) as ran_out:
-            daemon.wait_for_gate(job_id, timeout_s=0.2)
+            daemon.wait_for_gate(job_id, timeout_s=DAYS_3)
+        # Decided by now, as the row waited for it: checked here, as a gate that opened would
+        # wait for the person, and `wait_for_finish` with it.
+        assert opened == [], "no gate opened for a job the person was told had timed out"
         result = daemon.wait_for_finish(job_id, timeout_s=WAIT_S)
-    assert opened == [], "no gate opened for a job the person was told had timed out"
     assert (result.printed, result.error) == (False, str(ran_out.value))
     assert printer.verbs == []
     assert WaitingJobs(tmp_path / "work" / "jobs.sqlite").all() == []
