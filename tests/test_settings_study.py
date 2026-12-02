@@ -54,7 +54,7 @@ from print_shop.study.reading import (
     margin_said,
     unchecked,
 )
-from print_shop.study.table import as_plain, table
+from print_shop.study.table import _cell_case, as_plain, table
 from tests.fakes import STORE_PROFILES
 from tests.test_slice_regions import _assembly, bar
 
@@ -351,6 +351,43 @@ def test_each_figure_is_a_share_of_its_limit_and_says_what_rests_on_the_infill_m
     assert read.worst is not None and read.worst.what.startswith("its core")
     assert not read.passes, "the core is past its limit"
     assert any("read solid in bar" in n for n in read.notes)
+
+
+def test_a_figure_at_a_sharp_inside_corner_is_read_by_the_corner_rule_and_marked() -> None:
+    """mqucifer/print-shop#407: `load` judges a figure at a sharp inside corner against its limit
+    times the corner factor, as the skin's `corner`; the study reads it against that, says so,
+    and its table marks a verdict resting on it, so a person sees it."""
+    record = fake_loading([])(
+        Candidate("c1", Settings(walls=3, infill=40.0)), Sliced(1, 1.0, OWN, {}), CASES[0],
+        Path())
+    skin = record["numbers"]["parts"]["bar"]
+    record["verdict"] = "OK"
+    skin["cores"][0]["across_layers_pct"] = 0.2
+    skin["corner"] = {"across_layers_pct": 1.8, "across_at": [58, 10, 8],
+                      "across_limit_pct": 3.0, "stretch_pct": 2.0, "stretch_at": [58, 10, 8],
+                      "stretch_is": "pull", "stretch_limit_pct": 15.3, "factor": 3.0}
+    record["numbers"]["corner_rule"] = ["bar"]
+    read = figures(record, "bar", CASES[0])
+    corner = next(f for f in read.figures if "sharp inside corner pulled" in f.what)
+    assert corner.corner and corner.factor == 3.0
+    assert corner.share == pytest.approx(0.6) and corner.limit == 3.0
+    assert "[by the corner rule: its limit 3 times its own]" in corner.said()
+    assert read.cornered == ["bar"] and read.passes
+    plain = {f["what"]: f for f in read.plain()["figures"]}
+    assert plain[corner.what]["corner"] and plain[corner.what]["factor"] == 3.0
+    reading = Reading(Candidate("c1", Settings()), Sliced(1, 1.0, OWN, {}), [read])
+    assert _cell_case(reading, CASES[0].name).endswith(", by the corner rule")
+    # Over the factor at the corner: it fails, and the figure says by what.
+    skin["corner"]["across_layers_pct"] = 3.3
+    over = figures(record, "bar", CASES[0])
+    assert not over.passes and over.worst is not None and over.worst.corner
+    # A figure away from any corner keeps its own limit, and no mark.
+    del skin["corner"], record["numbers"]["corner_rule"]
+    plain_read = figures(record, "bar", CASES[0])
+    assert not any(f.corner for f in plain_read.figures) and not plain_read.cornered
+    assert "corner rule" not in _cell_case(
+        Reading(Candidate("c1", Settings()), Sliced(1, 1.0, OWN, {}), [plain_read]),
+        CASES[0].name)
 
 
 def test_a_case_with_no_answer_fails_saying_why(part: StudyPart) -> None:

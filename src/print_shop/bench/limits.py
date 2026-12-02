@@ -24,6 +24,15 @@ ARITHMETIC = 1e-6
 #: The most places `said` gives: past these a figure is within `ARITHMETIC` of any limit it meets.
 PLACES = 6
 
+#: The corner rule's factor (the Sponsor's decision on mqucifer/print-shop#407, `corners`): a
+#: printed part's figure at a sharp inside corner is judged against its limit times this, and
+#: every other figure against its limit, unchanged. 3 is the lower bound the beam test bed gave:
+#: its stepped and notched beams held more than 3 times the load the as-printed read had them
+#: fail at, and broke where it put their worst figure, their break loads unmeasured. Set it
+#: again from the break loads of the re-test, with a rig that loads to the break; this is the one
+#: place it's set.
+CORNER_FACTOR = 3.0
+
 
 def under(value: float, least: float) -> bool:
     """Whether `value` is under its least, by more than arithmetic's noise."""

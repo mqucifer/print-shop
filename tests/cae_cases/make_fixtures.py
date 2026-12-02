@@ -1255,22 +1255,32 @@ def bowed() -> None:
 
 
 #: The slotted bar (mqucifer/print-shop#363): 120 by 20 by 20, held at x 0, a slot 4 wide and 12
-#: deep across its top at its middle, printed at 60% grid, its core's cell 1.36 mm.
-SLOT_AT, SLOT_WIDE, SLOT_DEEP = 58.0, 4.0, 12.0
+#: deep across its top at its middle, printed at 60% grid, its core's cell 1.36 mm; and its
+#: twin with the slot's two inside corners rounded, 1 mm (mqucifer/print-shop#407).
+SLOT_AT, SLOT_WIDE, SLOT_DEEP, SLOT_ROUND = 58.0, 4.0, 12.0, 1.0
 
 
 def slotted() -> None:
     """The slotted bar (mqucifer/print-shop#363): loaded at its end, its core's worst cells lie
     at the slot's inside corners, far from its held face, in elements of a coarse mesh many
     times its cell, so read at the mesh's scale: where that's near its limit, it's meshed
-    again finer round them (`load.refined`)."""
+    again finer round them (`load.refined`). Its slot's floor meets its walls at two sharp
+    inside corners along y, at z 8, which the corner rule reads (mqucifer/print-shop#407); its
+    twin `slotted-round` has them rounded `SLOT_ROUND`, so none."""
     out = Path("load")
     bar = box((0, 0, 0), (120, 20, 20)).cut(
         box((SLOT_AT, -1, 20 - SLOT_DEEP), (SLOT_AT + SLOT_WIDE, 21, 21)))
-    save(bar, out / "slotted.step")
-    row = {"name": "bar", "file": "slotted.step", "layers": "z",
-           "print": {**PRINT, "walls": 2, "infill": 60}}
-    assembly(out / "printed-slotted.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
+    floor = 20 - SLOT_DEEP
+    inside = [e for e in bar.Edges
+              if abs(e.BoundBox.ZMin - floor) < 1e-6 and abs(e.BoundBox.ZMax - floor) < 1e-6
+              and e.BoundBox.XLength < 1e-6
+              and min(abs(e.BoundBox.XMin - x) for x in (SLOT_AT, SLOT_AT + SLOT_WIDE)) < 1e-6]
+    assert len(inside) == 2, inside
+    for name, shape in (("slotted", bar), ("slotted-round", bar.makeFillet(SLOT_ROUND, inside))):
+        save(shape, out / f"{name}.step")
+        row = {"name": "bar", "file": f"{name}.step", "layers": "z",
+               "print": {**PRINT, "walls": 2, "infill": 60}}
+        assembly(out / f"printed-{name}.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
 
 
 #: The stepped and notched bars (mqucifer/print-shop#363, the Sponsor's safe-side choice): the

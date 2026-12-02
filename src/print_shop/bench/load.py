@@ -100,7 +100,12 @@ core fused into the body so the mesh has a face where it meets its skin. A core'
 its pattern's lines as Orca lays them, held to the least share of that the published tests of
 an infill alone reached, and its strain as a share of the solid's those tests took; written
 for CalculiX as anisotropic constants and taken for each element in the nodes' balance. The
-skin is read against the material's limits and each core against its own.
+skin is read against the material's limits and each core against its own. A printed part's
+figure within `corners.CORNER_REACH_MM` of a sharp concave edge, a slot's, a step's or a
+notch's inside corner with no fillet, is judged by the corner rule (mqucifer/print-shop#407):
+against its limit times `limits.CORNER_FACTOR`, on both meshes, never `DISAGREE` for its two
+meshes straddling its own limit there; and the reply advises rounding it. Every other figure
+keeps its limit.
 
 **What it can't read:** a part's walls and infill where it has no `print` (it's solid, so a
 sparse part is less stiff and less strong than this), a part read solid's stiffness the other
@@ -143,7 +148,9 @@ from . import (
 )
 from .assembly import AXES, DIAMETER, Assembly, Held, Joint, PartAt, read
 from .cae import ccx_one_thread, freecad, give_back, gmsh, tidy_mesh, tidy_solve
-from .limits import over, said, under
+from .corners import CORNER_RADIUS_MM, CORNER_REACH_MM, Corner, sharp_concave
+from .corners import nearest as nearest_corner
+from .limits import CORNER_FACTOR, over, said, under
 from .report import NoAnswer, Report
 from .through import channel_said, channel_saved, lean_off, lean_share, peak_said, peak_saved
 
@@ -3120,6 +3127,8 @@ class _Model:
             return self._read_rows(part, self.part_rows[part.name])
         found = self._skin_read(part)
         found["printed"] = True
+        # Its sharp inside corners, which the corner rule reads (mqucifer/print-shop#407).
+        found["sharp_corners"] = [c.plain() for c in self.corners_of(part)]
         found["skin_nodes"] = found.pop("nodes")
         found["nodes"] = len(self.part_rows[part.name])
         way, first, second = _frame(part)
@@ -3236,7 +3245,21 @@ class _Model:
             zone_read = figures.read(strains[inside], way, first, second)
             strains, places_at = strains[~inside], places_at[~inside]
             whose_point = whose_point[~inside]
+        # Its points within reach of a sharp concave edge, judged by the corner rule, apart
+        # (mqucifer/print-shop#407); each place it reads near its limit listed as before, the
+        # corner's too, for refinement and a study's strategy.
+        judged = (strains, places_at, whose_point)
+        at_corner = self._at_corner(part, places_at)
+        corner_read = None
+        if at_corner.any() and not at_corner.all():
+            corner_read = dict(figures.read(strains[at_corner], way, first, second))
+            for key in ("across_at", "stretch_at"):
+                corner_read[key] = _list(places_at[at_corner][int(corner_read[key])], 3)
+            strains, places_at = strains[~at_corner], places_at[~at_corner]
+            whose_point = whose_point[~at_corner]
         read: dict[str, Any] = dict(figures.read(strains, way, first, second))
+        if corner_read is not None:
+            read["corner"] = _corner_read(corner_read, self.corners_of(part))
         if zone_read is not None:
             read["held_zone"] = {"depth_mm": round(self.held_zone_mm(), 3),
                                  "corner_mm": round(self.held_corner_mm(), 3),
@@ -3265,9 +3288,10 @@ class _Model:
             volume = abs(float(np.linalg.det(corners[1:] - corners[:1]))) / 6
             read[f"{key}_cell_mesh_mm"] = round(float(np.cbrt(6 * math.sqrt(2) * volume)), 3)
             read[f"{key}_cell_elements"] = 1
-        points = classify.Averaged(strains, places_at, np.ones(len(strains)),
-                                   np.arange(len(strains)))  # fmt: skip
-        read["near_limit"] = self._near_limit(points, whose_point, way, read, size)
+        every, at_every, whose_every = judged
+        points = classify.Averaged(every, at_every, np.ones(len(every)),
+                                   np.arange(len(every)))  # fmt: skip
+        read["near_limit"] = self._near_limit(points, whose_every, way, read, size)
         # Its worst readings within its own cell of a held face's edge, where a rigid hold is
         # singular: unresolved, said, never beyond doubt (the operator's ruling, (B)).
         edged = held_edged(read, size, self._held_edge_mm)
@@ -3446,6 +3470,39 @@ class _Model:
                 found |= np.linalg.norm(places - point, axis=1) <= corner
         return found
 
+    def corners_of(self, part: PartAt) -> list[Corner]:
+        """A printed part's sharp concave edges in the assembly's axes, found once
+        (`corners.sharp_concave`, mqucifer/print-shop#407); none for a part read solid, which
+        keeps every limit as it was."""
+        found: dict[str, list[Corner]] = self.__dict__.setdefault("_corners", {})
+        if part.name not in found:
+            k = [p.name for p in self.assembly.parts].index(part.name)
+            found[part.name] = (sharp_concave(self.solids[k])
+                                if part.name in self.cores else [])
+        return found[part.name]
+
+    def _at_corner(self, part: PartAt, places: np.ndarray) -> np.ndarray:
+        """Which of `places` lie within `corners.CORNER_REACH_MM` of one of the part's sharp
+        concave edges, where the corner rule judges them (mqucifer/print-shop#407)."""
+        found = self.corners_of(part)
+        if not found or not len(places):
+            return np.zeros(len(places), dtype=bool)
+        off, _ = nearest_corner(places, found)
+        return np.asarray(off <= CORNER_REACH_MM)
+
+    def _cornered(self, part: PartAt, strain: np.ndarray, places: np.ndarray) -> dict[str, Any]:
+        """Strains at `places` read as `_judged` reads them, away from the part's sharp concave
+        edges, and those within reach of one as its `corner` (`_corner_read`), judged by the
+        corner rule (mqucifer/print-shop#407). All of them as before where none, or every one,
+        lies at a corner: a part all corner keeps its limits."""
+        at = self._at_corner(part, places)
+        if not at.any() or at.all():
+            return self._judged(part, strain, places)
+        found = self._judged(part, strain[~at], places[~at])
+        found["corner"] = _corner_read(self._judged(part, strain[at], places[at]),
+                                       self.corners_of(part))
+        return found
+
     def _judged(self, part: PartAt, strain: np.ndarray, places: np.ndarray,
                 read: Any = None) -> dict[str, Any]:
         """Strains at `places` read outside the held faces' zone, the verdict's, with what's
@@ -3480,7 +3537,7 @@ class _Model:
         rows = self.skin_rows.get(part.name, np.zeros(0, dtype=int))
         read = []
         if len(rows):
-            found_rows = self._judged(part, self.strain[rows], self.points[rows])
+            found_rows = self._cornered(part, self.strain[rows], self.points[rows])
             found_rows["nodes"] = len(rows)
             read.append(found_rows)
         mine = np.flatnonzero(self.wedge_part == k)
@@ -3494,7 +3551,7 @@ class _Model:
                 strain.append(one.reshape(-1, 3, 3))
                 at.append(where.reshape(-1, 3))
             places, tensors = np.concatenate(at), np.concatenate(strain)
-            found = self._judged(part, tensors, places)
+            found = self._cornered(part, tensors, places)
             found["nodes"] = len(np.unique(wired))
             read.append(found)
         if not read:
@@ -3503,6 +3560,17 @@ class _Model:
         most = max(read, key=lambda r: r["stretch_pct"])
         for key in ("stretch_pct", "stretch_is", "stretch_at", "stretch_from_layers_deg"):
             best[key] = most[key]
+        # At a sharp inside corner, the worse of each as well (mqucifer/print-shop#407).
+        best.pop("corner", None)
+        cornered = [r["corner"] for r in read if "corner" in r]
+        if cornered:
+            corner = dict(max(cornered, key=lambda c: c["across_layers_pct"]))
+            most = max(cornered, key=lambda c: c["stretch_pct"])
+            for key in ("stretch_pct", "stretch_is", "stretch_at", "stretch_from_layers_deg",
+                        "stretch_limit_pct", "own_stretch_limit_pct"):
+                corner[key] = most[key]
+            corner["turn_deg"] = max(c["turn_deg"] for c in cornered)
+            best["corner"] = corner
         zones = [r["held_zone"] for r in read if "held_zone" in r]
         if zones:
             best["held_zone"] = {
@@ -4509,25 +4577,32 @@ def _refine_order(fine: dict[str, Any], coarse: dict[str, Any], size: float,
         reach = max(REFINE_CELLS * cell, HELD_ZONE)
         if near >= size:
             continue
-        for value, limit, at in (("across_layers_pct", "across_limit_pct", "across_at"),
-                                 ("stretch_pct", "stretch_limit_pct", "stretch_at")):
-            most = part.get(limit)
-            readings = [float(r) for r in (part.get(value), theirs.get(value)) if r]
-            if not most or not readings:
-                continue
-            share = max(r / float(most) for r in readings)
-            if share < 1 - REFINE_DOUBT:
-                continue
-            for one in (part, theirs):
-                if at not in one:
+        # And at a sharp inside corner, against its limits times the corner rule's factor
+        # (mqucifer/print-shop#407).
+        sources = [(part, theirs)]
+        if part.get("corner") or theirs.get("corner"):
+            sources.append((part.get("corner") or {}, theirs.get("corner") or {}))
+        for mine, other in sources:
+            for value, limit, at in (("across_layers_pct", "across_limit_pct", "across_at"),
+                                     ("stretch_pct", "stretch_limit_pct", "stretch_at")):
+                most = mine.get(limit) or other.get(limit)
+                readings = [float(r) for r in (mine.get(value), other.get(value)) if r]
+                if not most or not readings:
                     continue
-                box = tuple(int(v // reach) for v in one[at])
-                if box in found and found[box][0] >= share:
+                share = max(r / float(most) for r in readings)
+                if share < 1 - REFINE_DOUBT:
                     continue
-                why = {"part": name, "cell": "its skin", "reading": value.replace("_pct", ""),
-                       "first_pct": round(float(one[value]), 4), "limit_pct": most,
-                       "first_cell_mesh_mm": None, "held": False}
-                found[box] = (share, (list(one[at]), near, reach, why))
+                for one in (mine, other):
+                    if at not in one:
+                        continue
+                    box = tuple(int(v // reach) for v in one[at])
+                    if box in found and found[box][0] >= share:
+                        continue
+                    why = {"part": name, "cell": "its skin",
+                           "reading": value.replace("_pct", ""),
+                           "first_pct": round(float(one[value]), 4), "limit_pct": most,
+                           "first_cell_mesh_mm": None, "held": False}
+                    found[box] = (share, (list(one[at]), near, reach, why))
     return sorted(found.values(), key=lambda kv: -kv[0])
 
 
@@ -4602,6 +4677,29 @@ def coarser_refine(places: list[Refine]) -> list[Refine]:
     """The places a read's coarser mesh is refined round: the finer's, at `REFINE_COARSER`
     times its size there, as the coarser mesh is coarser elsewhere."""
     return [(at, REFINE_COARSER * near, half, why) for at, near, half, why in places]
+
+
+#: What a reading at a sharp inside corner keeps of its figures (`_corner_read`).
+CORNER_KEYS = ("across_layers_pct", "across_at", "stretch_pct", "stretch_is", "stretch_at",
+               "stretch_from_layers_deg", "stretch_from_lines_deg")
+
+
+def _corner_read(read: dict[str, Any], edges: list[Corner]) -> dict[str, Any]:
+    """A skin's or a core's figures within reach of its sharp concave `edges`, as the corner
+    rule judges them (mqucifer/print-shop#407): its limits times `CORNER_FACTOR`, its own beside
+    them (`own_across_limit_pct`, `own_stretch_limit_pct`), the factor, how far the rule reaches,
+    the radius the reply advises, and the most the faces turn at the edges its worst places are
+    nearest."""
+    found = {key: read[key] for key in CORNER_KEYS if key in read}
+    for key in ("across_limit_pct", "stretch_limit_pct"):
+        found[f"own_{key}"] = float(read[key])
+        found[key] = round(float(read[key]) * CORNER_FACTOR, 6)
+    _, which = nearest_corner(np.array([read["across_at"], read["stretch_at"]], dtype=float),
+                               edges)
+    found["turn_deg"] = round(max((edges[w].turn_deg for w in which if w >= 0), default=0.0), 1)
+    found.update(factor=CORNER_FACTOR, reach_mm=CORNER_REACH_MM,
+                 radius_mm=CORNER_RADIUS_MM)
+    return found
 
 
 def held_edged(read: dict[str, Any], cell: float,
@@ -4694,6 +4792,10 @@ def _fails_beyond_doubt(fine: dict[str, Any], coarse: dict[str, Any]) -> bool:
     for name, part in fine.get("parts", {}).items():
         theirs = coarse.get("parts", {}).get(name) or {}
         readers = [(part, theirs, False)]
+        # A skin's at a sharp inside corner, against its limits times the corner rule's factor
+        # (mqucifer/print-shop#407), as its skin's are.
+        if part.get("corner") and theirs.get("corner"):
+            readers.append((part["corner"], theirs["corner"], False))
         readers += [(mine, other, True) for mine, other in zip(
             part.get("cores", []) or [], theirs.get("cores", []) or [], strict=False)]
         for mine, other, core in readers:
@@ -5389,10 +5491,15 @@ def _run(
     report.numbers["held"] = fine["held"]
     fails: list[str] = []
     apart: list[str] = []
+    # The parts whose verdict rests on the corner rule (mqucifer/print-shop#407).
+    cornered: list[str] = []
     lines, seconds_said = len(report.facts), len(report.second_check)
     _parts(
-        report, fine, coarse, fails, apart, 0.0 if two_pass is None else load_parts.BAND
+        report, fine, coarse, fails, apart, 0.0 if two_pass is None else load_parts.BAND,
+        cornered,
     )
+    if cornered:
+        report.numbers["corner_rule"] = cornered
     if two_pass is not None:
         _tag(report, lines, seconds_said, "pass 2, on its own: ", ("the part ",))
         lines, seconds_said = len(report.facts), len(report.second_check)
@@ -5504,8 +5611,10 @@ def _run(
     if apart:
         report.verdict(
             "DISAGREE",
-            "; and ".join(apart) + ": read both, and don't pick one. A sharp inside corner has "
-            "no one figure in any mesh: round it, or give a finer --mesh",
+            "; and ".join(apart) + ": read both, and don't pick one. Where it's at a sharp "
+            "inside corner of a part read solid, or a held face's edge, no mesh has one figure "
+            "there: round it, or give a finer --mesh. A printed part's sharp inside corner is "
+            "judged by the corner rule, never disagreeing (mqucifer/print-shop#407)",
         )
     elif fails:
         report.verdict("FAIL", "; and ".join(fails))
@@ -5547,9 +5656,12 @@ def _run(
             if args.lift is not None
             else f"under {args.weight:g} kg"
         )
+        rule = (f", {', '.join(cornered)} by the corner rule, at a sharp inside corner within "
+                f"{CORNER_FACTOR:g} times its limit there (mqucifer/print-shop#407: round it),"
+                if cornered else "")
         report.verdict(
             "OK",
-            f"{under} every part is within its material's limits and every "
+            f"{under} every part is within its material's limits{rule} and every "
             f"joint holds: the most across any part's layers is "
             f"{worst[1]['across_layers_pct']:.3f}%, in {worst[0]}, and "
             + ("what hangs" if args.lift is not None else "the loaded place")
@@ -5725,12 +5837,17 @@ def _parts(
     fails: list[str],
     apart: list[str],
     band: float = 0.0,
+    cornered: list[str] | None = None,
 ) -> None:
     """Each part against its material: pulled across its layers, and stretched any way. In
     two passes (mqucifer/print-shop#301), a strain within `band` of its share below its limit
-    is either side of it."""
+    is either side of it. A printed part's skin and cores at a sharp inside corner by the corner
+    rule (`_corner_judged`, mqucifer/print-shop#407), each part whose verdict rests on it named
+    in `cornered`."""
+    cornered = [] if cornered is None else cornered
     report.numbers["parts"] = fine["parts"]
     for name, one in fine["parts"].items():
+        failed = len(fails)
         other = coarse["parts"][name]
         one["coarse_across_layers_pct"] = other["across_layers_pct"]
         one["coarse_stretch_pct"] = other["stretch_pct"]
@@ -5786,8 +5903,12 @@ def _parts(
                         else "in its layers' plane"
                     )
                 )
+        _corner_judged(report, f"the part {name}{skin}", name, one, other, fails, cornered)
         for core, rough in zip(one.get("cores", []), other.get("cores", []), strict=True):
-            _core(report, name, core, rough, fails, apart)
+            _core(report, name, core, rough, fails, apart, cornered)
+        # A part that fails anyway, at its corner or away from it, doesn't rest on the rule.
+        if len(fails) > failed and name in cornered:
+            cornered.remove(name)
 
 
 def _core(
@@ -5797,10 +5918,12 @@ def _core(
     rough: dict[str, Any],
     fails: list[str],
     apart: list[str],
+    cornered: list[str] | None = None,
 ) -> None:
     """A printed part's core (mqucifer/print-shop#337): pulled across its layers, and its
     stretch any way against the limit for the way it points, against its lines and its
-    layers (`infill.Core.read`), on both meshes."""
+    layers (`infill.Core.read`), on both meshes; at a sharp inside corner by the corner rule
+    (`_corner_judged`, mqucifer/print-shop#407)."""
     core["coarse_across_layers_pct"] = rough["across_layers_pct"]
     core["coarse_stretch_pct"] = rough["stretch_pct"]
     where = f"the part {name}'s core in {core['cell']}"
@@ -5862,6 +5985,66 @@ def _core(
                 f"infill's {limit:.3g}% that way ({core['said']}): give it more walls or "
                 "denser infill there, or turn its lines along the stretch"
             )
+    _corner_judged(report, where, name, core, rough, fails,
+                   [] if cornered is None else cornered)
+
+
+def _corner_judged(report: Report, where: str, name: str, one: dict[str, Any],
+                   other: dict[str, Any], fails: list[str], cornered: list[str]) -> None:
+    """A printed skin's or core's figures at a sharp inside corner, its `corner` on each mesh
+    (`_corner_read`), by the corner rule (the Sponsor's decision on mqucifer/print-shop#407):
+    each against its limit times `CORNER_FACTOR`. Over that on either mesh, it fails; under it
+    on both, it holds, and where either is over its own limit the part's verdict rests on the
+    rule, `name` put in `cornered`. Never `DISAGREE` for its two meshes straddling a limit
+    there: no mesh has one figure at a sharp inside corner. Said, with why and the radius that
+    rounds it."""
+    mine, theirs = one.get("corner"), other.get("corner")
+    if not mine and not theirs:
+        return
+    first = mine or theirs
+    assert first is not None
+    if theirs:
+        one["coarse_corner"] = theirs
+    rests = []
+    for key, limit_key, what, at in (
+            ("across_layers_pct", "across_limit_pct", "pulled across its layers", "across_at"),
+            ("stretch_pct", "stretch_limit_pct", "stretched", "stretch_at")):
+        reads = [(float(c[key]), float(c[limit_key]), float(c[f"own_{limit_key}"]), c[at])
+                 for c in (mine, theirs) if c]
+        worst = max(reads, key=lambda r: r[0] / r[1])
+        if over(worst[0], worst[1]):
+            fails.append(
+                f"{where} is {what} by {said(worst[0], worst[1], 2)}% at a sharp inside corner, "
+                f"at {_xyz(worst[3])}, over {CORNER_FACTOR:g} times its {worst[2]:.3g}% limit "
+                f"there, {worst[1]:.3g}%, the corner rule's (mqucifer/print-shop#407): "
+                + _round_it(first))
+        elif any(over(value, own) for value, _, own, _ in reads):
+            rests.append(what)
+    if rests and name not in cornered:
+        cornered.append(name)
+    figures = "; and ".join(
+        f"{what} by {c['across_layers_pct' if way else 'stretch_pct']:.3f}% at "
+        f"{_xyz(c['across_at' if way else 'stretch_at'])} against "
+        f"{c['across_limit_pct' if way else 'stretch_limit_pct']:.3g}%"
+        for c, mesh in ((mine, ""), (theirs, " on the coarser mesh")) if c
+        for way, what in ((True, f"pulled across its layers{mesh}"),
+                          (False, f"stretched{mesh}")))
+    report.line(
+        f"{where} at a sharp inside corner, its faces turning {first['turn_deg']:.0f}° there, "
+        f"within {first['reach_mm']:g} mm of the edge, read by the corner rule: {figures}, "
+        f"each its limit times the rule's {first['factor']:g} (the Sponsor's decision on "
+        "mqucifer/print-shop#407), as a read has no one figure at a sharp inside corner, it "
+        "grows as the mesh is refined there, and the beam test bed's stepped and notched beams "
+        "held more than 3 times the load such a figure had them fail at, and broke there"
+        + (f"; {' and '.join(rests)} over its own limit there and within {first['factor']:g} "
+           "times it, so within it by the corner rule" if rests else "")
+        + "; " + _round_it(first))
+
+
+def _round_it(corner: dict[str, Any]) -> str:
+    """The reply's advice at a sharp inside corner (mqucifer/print-shop#407): round it."""
+    return (f"round it, a radius of {corner['radius_mm']:g} mm at least, and the read "
+            "converges there, judged against its own limit as any figure is")
 
 
 def _joints(
