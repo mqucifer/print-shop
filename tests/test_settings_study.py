@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 import trimesh
 
-from print_shop.bench import host
+from print_shop.bench import host, infill
 from print_shop.bench.assembly import MATERIALS
 from print_shop.bench.printed import Cylinder, Mesh, Printed, Settings, as_json
 from print_shop.ingest.orientation import AXIS_ALIGNED, read_part
@@ -52,6 +52,7 @@ from print_shop.study.reading import (
     check_names,
     figures,
     margin_said,
+    provisional,
     unchecked,
 )
 from print_shop.study.table import _cell_case, as_plain, table
@@ -110,6 +111,13 @@ def fake_slicing(seen: list[Candidate]) -> Callable[[Candidate, Path], Sliced]:
     return slicing
 
 
+def _standing(s: Settings) -> dict[str, bool]:
+    """What a core rests on, as `load` says it (`infill.standing`): unchecked below its tests
+    with no row there, provisional in a provisional row (mqucifer/print-shop#473)."""
+    stands = infill.standing(s.pattern or "rectilinear", float(s.infill or 0))
+    return {"unchecked": stands == "unchecked", "provisional": stands == "provisional"}
+
+
 def fake_loading(seen: list[tuple[str, str]]) -> Callable[..., dict[str, Any]]:
     """`load`, made up: the skin pulled across its layers at 1.6% over its walls and its core,
     against PETG's 1%; its core less as it's denser; the bolt's joint at 0.5 of its limit,
@@ -134,7 +142,7 @@ def fake_loading(seen: list[tuple[str, str]]) -> Callable[..., dict[str, Any]]:
                     "cores": [{"cell": "the part", "across_layers_pct": core_across,
                                "across_limit_pct": 0.481, "stretch_pct": 0.4,
                                "stretch_limit_pct": 1.51, "stretch_from_lines_deg": 45.0,
-                               "unchecked": (s.infill or 0) < 20, "across_at": [40, 10, 5]}],
+                               **_standing(s), "across_at": [40, 10, 5]}],
                 }},
                 "joints": {"bar+post": {"nearest_share": bolt, "gives_first": "the bolt"}},
                 "moves_mm": 3.0 / (s.walls or 1),
@@ -344,7 +352,15 @@ def test_each_figure_is_a_share_of_its_limit_and_says_what_rests_on_the_infill_m
         "moves_mm (the need's own)": 0.75,
     }
     core = next(f for f in read.figures if f.what.startswith("its core"))
-    assert core.infill and core.unchecked
+    # 15% rectilinear, below its tests, is in a provisional row (mqucifer/print-shop#473).
+    assert core.infill and core.provisional and not core.unchecked
+    assert ("[infill model, provisional: extrapolated below the published tests, to be tuned by "
+            "the home test bed]") in core.said()
+    low = fake_loading([])(Candidate("c1", Settings(infill=5.0)),
+                           Sliced(1, 1.0, replace(OWN, infill=5.0), {}), CASES[1], Path())
+    core = next(f for f in figures(low, "bar", CASES[1]).figures
+                if f.what.startswith("its core"))
+    assert core.infill and core.unchecked and not core.provisional
     assert "[infill model, unchecked: below its tests' densities]" in core.said()
     joint = next(f for f in read.figures if f.what.startswith("joint"))
     assert not joint.infill
@@ -592,7 +608,8 @@ def test_the_table_compares_each_with_the_defaults_and_says_what_it_rests_on(
     assert "## Those that fail, and why\n\n- defaults: standing: its core in the part " \
            "pulled across its layers" in text
     assert "mqucifer/print-shop#340" in text and "Round the joints, read solid" in text
-    assert "**Below the densities the tests reach:** defaults" in text
+    assert "**Provisional, below the densities the tests reach:** defaults" in text
+    assert "**Below the densities the tests reach:**" not in text
     assert "## The walls as built, a second reading" in text
     assert "Nothing was printed or armed." in text
     plain = as_plain(_studied(part), "bar")
@@ -748,45 +765,70 @@ def test_a_missing_need_figure_says_so_in_the_needs_own_words() -> None:
 
 
 def test_the_skin_resting_on_an_unchecked_core_is_unchecked_too() -> None:
-    record = fake_loading([])(
-        Candidate("c1", Settings(infill=15.0)), Sliced(1, 1.0, OWN, {}), CASES[0], Path())
+    """And on a provisional core, provisional (mqucifer/print-shop#473)."""
+    record = fake_loading([])(Candidate("c1", Settings(infill=5.0)),
+                              Sliced(1, 1.0, replace(OWN, infill=5.0), {}), CASES[0], Path())
     read = figures(record, "bar", CASES[0])
     skin = [f for f in read.figures if f.what.startswith("its skin")]
-    assert skin and all(f.unchecked for f in skin)
+    assert skin and all(f.unchecked and not f.provisional for f in skin)
+    record = fake_loading([])(
+        Candidate("c1", Settings(infill=15.0)), Sliced(1, 1.0, OWN, {}), CASES[0], Path())
+    skin = [f for f in figures(record, "bar", CASES[0]).figures if f.what.startswith("its skin")]
+    assert skin and all(f.provisional and not f.unchecked for f in skin)
     record = fake_loading([])(
         Candidate("c1", Settings(infill=25.0)), Sliced(1, 1.0, replace(OWN, infill=25.0), {}),
         CASES[0], Path())
-    assert not any(f.unchecked for f in figures(record, "bar", CASES[0]).figures)
+    assert not any(f.unchecked or f.provisional
+                   for f in figures(record, "bar", CASES[0]).figures)
 
 
 def test_unchecked_is_by_pattern_and_density_as_load_reads_it() -> None:
-    printed = {**as_json(Printed(replace(OWN, pattern="gyroid", infill=30.0))), "regions": [
+    """Below its tests, a pattern with a row there is provisional, from 10%
+    (mqucifer/print-shop#473); one without, or under 10%, is unchecked."""
+    printed = {**as_json(Printed(replace(OWN, pattern="triangles", infill=30.0))), "regions": [
         {"name": "ring", "cylinder": {}, "walls": 5},
         {"name": "dense", "box": [[0, 0, 0], [1, 1, 1]], "infill": 45},
-        {"name": "grid", "box": [[0, 0, 0], [1, 1, 1]], "pattern": "grid"}]}
+        {"name": "gyroid", "box": [[0, 0, 0], [1, 1, 1]], "pattern": "gyroid"}]}
     assert unchecked(printed) == [
-        "the part: gyroid at 30%, which the published tests of gyroid reach only from 40%",
+        "the part: triangles at 30%, which the published tests of triangles reach only from 40%",
     ]
-    assert unchecked(as_json(Printed(replace(OWN, pattern="grid", infill=15.0)))) == [
+    assert provisional(printed) == [
+        "region gyroid: gyroid at 30%, which the published tests of gyroid reach only from 40%",
+    ]
+    grid = as_json(Printed(replace(OWN, pattern="grid", infill=15.0)))
+    assert unchecked(grid) == []
+    assert provisional(grid) == [
         "the part: grid at 15%, which the published tests of grid reach only from 20%"]
+    assert unchecked(as_json(Printed(replace(OWN, pattern="grid", infill=5.0)))) == [
+        "the part: grid at 5%, which the published tests of grid reach only from 20%"]
+    assert unchecked(as_json(Printed(replace(OWN, pattern="zigzag", infill=15.0)))) == [
+        "the part: zigzag at 15%, which the published tests of zigzag reach only from 20%"]
+    for density in (5.0, 20.0):
+        assert provisional(as_json(Printed(replace(OWN, pattern="grid", infill=density)))) == []
     assert unchecked(as_json(Printed(replace(OWN, pattern="grid", infill=20.0)))) == []
 
 
 def test_the_recommendation_says_what_no_test_checks_and_the_star_marks_only_that(
     part: StudyPart,
 ) -> None:
-    model = Model([THREE_WALLS, WAIT], [("read", {"why": "low", "settings": {"walls": 4,
-                                                                        "infill": 18}}), WAIT],
+    """Zigzag has no row below its tests, so at 18% it's unchecked, marked *; the defaults'
+    15% rectilinear is in a provisional row, marked † (mqucifer/print-shop#473)."""
+    model = Model([THREE_WALLS, WAIT], [("read", {"why": "low", "settings": {
+                      "walls": 4, "infill": 18, "pattern": "zigzag"}}), WAIT],
                   [("recommend", {"candidate": "c2", "reason": "the least plastic"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     text = table(result, "bar", [c.name for c in CASES])
     para = text.split("**Recommended: c2**", 1)[1].split("## ", 1)[0]
     assert ("some are checked by no test at all, below the densities they reach: the part: "
-            "rectilinear at 18%, which the published tests of rectilinear reach only from 20%"
+            "zigzag at 18%, which the published tests of zigzag reach only from 20%"
             in para)
-    rows = {line.split(" | ")[0]: line for line in text.splitlines() if line.startswith("| c")}
-    assert "*" not in rows["| c1"], "25% rectilinear is within its tests"
-    assert "*" in rows["| c2"]
+    assert "some are provisional" not in para
+    rows = {line.split(" | ")[0]: line for line in text.splitlines()
+            if line.startswith(("| c", "| defaults"))}
+    assert "*" not in rows["| c1"] and "†" not in rows["| c1"], \
+        "25% rectilinear is within its tests"
+    assert "*" in rows["| c2"] and "†" not in rows["| c2"]
+    assert "†" in rows["| defaults"] and "*" not in rows["| defaults"]
     other = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                   [("recommend", {"candidate": "c1", "reason": "r"})])
     text = table(run(StudyLoop(strategy=None, chat=other), part), "bar", [c.name for c in CASES])

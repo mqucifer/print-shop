@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from print_shop.study.loop import StudyResult, front, reading_said
-from print_shop.study.reading import Reading, margin_said, unchecked
+from print_shop.study.reading import PROVISIONAL, Reading, margin_said, provisional, unchecked
 from print_shop.study.solid import FAR_MM
 
 __all__ = ["as_plain", "table"]
@@ -73,8 +73,9 @@ def _cell_case(r: Reading, name: str) -> str:
     if case.cornered or worst.corner:
         mark = ", by the corner rule" + mark
     # Only where no published test reaches its density (mqucifer/print-shop#342's `unchecked`):
-    # every figure of a printed part rests on the infill model.
-    rests = "*" if worst.unchecked else ""
+    # every figure of a printed part rests on the infill model. A provisional row below them
+    # (mqucifer/print-shop#473) is marked apart: its margin counts.
+    rests = "*" if worst.unchecked else "†" if worst.provisional else ""
     if not math.isfinite(worst.share):
         return f"past its limit{rests}{mark}"
     return f"{100 * worst.share:.0f}%{rests} ({margin_said(worst.margin)}){mark}"
@@ -136,7 +137,10 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
               "margin left. Every figure of a printed part rests on the infill model's "
               "published tests, which no print has checked yet (mqucifer/print-shop#340); * is "
               "a figure whose core, or the core its skin rests on, is below the density any "
-              "published test of its pattern reaches, so no test checks it. A cell marked "
+              "published test of its pattern reaches, so no test checks it; † is one whose "
+              "core, or the core its skin rests on, is below them in a provisional row of the "
+              "infill model, extrapolated from the tests and to be tuned by the home test bed "
+              "(mqucifer/print-shop#473): its margin is counted. A cell marked "
               "\"by the corner rule\" rests on a sharp inside corner's figure judged against "
               "its limit times `load`'s corner factor (mqucifer/print-shop#407): round that "
               "corner and read it again."] if cases else []),
@@ -211,6 +215,13 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
         out.append(f"- **Below the densities the tests reach:** {', '.join(loose)}: their "
                    "core's figures are its lines' at the tests' share, which no test checks, "
                    "and so are its skin's, which rest on them.")
+    rough = [f"{r.candidate.name} ({'; '.join(found)})" for r in rows if r.sliced is not None
+             and (found := provisional(r.sliced.printed))]
+    if rough:
+        out.append(f"- **Provisional, below the densities the tests reach:** "
+                   f"{', '.join(rough)}: their core's figures are a row of the infill model "
+                   f"below its tests (`infill.BELOW`), {PROVISIONAL}, and so are its skin's. "
+                   "A figure marked † rests on them, and its margin is counted.")
     notes = sorted({n for r in rows for c in r.cases for n in c.notes
                     if "read solid" in n or "solved again" in n})
     if notes:
@@ -301,6 +312,8 @@ def _choice(result: StudyResult, where: Path | None) -> list[str]:
             said += f", under {100 * float(choice['thin_margin']):g}%"
         if option.get("unchecked"):
             said += ", unchecked by any test, so not counted"
+        elif option.get("provisional"):
+            said += ", provisional: extrapolated below the published tests, counted"
         role = option["role"] + (" (recommended)" if option["name"] == result.recommended
                                  else " (the rule's)" if option["name"] == choice.get("chosen")
                                  else "")
@@ -341,10 +354,16 @@ def _rests_on(chosen: Reading) -> str:
     """What the recommended candidate's figures rest on, in its own paragraph."""
     said = ["Its figures rest on the infill model's published tests, which no print from this "
             "printer has checked yet (mqucifer/print-shop#340)"]
-    if chosen.sliced is not None and (loose := unchecked(chosen.sliced.printed)):
+    loose = unchecked(chosen.sliced.printed) if chosen.sliced is not None else []
+    rough = provisional(chosen.sliced.printed) if chosen.sliced is not None else []
+    if loose:
         said.append("and some are checked by no test at all, below the densities they reach: "
                     + "; ".join(loose))
-    else:
+    if rough:
+        said.append("and some are provisional, below the densities they reach, extrapolated "
+                    "from them and to be tuned by the home test bed (mqucifer/print-shop#473): "
+                    + "; ".join(rough))
+    if not loose and not rough:
         said.append("and every core's density is within what the tests of its pattern reach")
     text = ", ".join(said) + "."
     if chosen.sliced is not None and chosen.sliced.unread:

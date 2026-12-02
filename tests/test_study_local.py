@@ -442,3 +442,80 @@ def test_a_lighter_whole_part_read_by_the_model_leaves_the_kept_read_for_the_who
     assert c5.passes and has_margin(c5) and result.recommended == "c5"
     assert "None gave the margin, so the study tried the whole part's settings: c5" in \
         result.choice["tried"]
+
+
+# --------------------------------------------------------------------------
+# Provisional figures count on the defaults plus regions (mqucifer/print-shop#473)
+# --------------------------------------------------------------------------
+
+
+#: Where the part's own core is read elsewhere, far from the hot place.
+ELSEWHERE = (70.0, 10.0, 5.0)
+
+
+class ProvisionalLocal(Local):
+    """`Local`, where each core says what it rests on as `load` says it (`infill.standing`): the
+    hot place's by the region's infill where one holds it, else the part's; and the part's own
+    core elsewhere, at 60% of its limit at 15%, by the part's, its rectilinear at 15% a
+    provisional row below its tests."""
+
+    def __call__(self, candidate: Candidate, sliced: Sliced, case: Case,
+                 out: Path) -> dict[str, Any]:
+        from print_shop.bench import infill
+
+        record = super().__call__(candidate, sliced, case, out)
+        k = CASES.index(case)
+        s = sliced.settings
+        pattern, own = str(s.pattern), float(s.infill or 0)
+        held = next((r for r in candidate.regions
+                     if r.settings.infill and r.contains(CORE_AT[k])), None)
+        hot = infill.standing(pattern, float(held.settings.infill) if held is not None
+                              and held.settings.infill is not None else own)
+        bar = record["numbers"]["parts"]["bar"]
+        for core in bar["cores"]:
+            core["unchecked"], core["provisional"] = hot == "unchecked", hot == "provisional"
+        stands = infill.standing(pattern, own)
+        bar["cores"].append({"cell": "the part", "across_layers_pct": 9.0 / own,
+                             "across_limit_pct": 1.0, "across_at": self.placed(ELSEWHERE),
+                             "unchecked": stands == "unchecked",
+                             "provisional": stands == "provisional"})
+        return record
+
+
+def test_15_percent_defaults_plus_a_region_are_recommended_on_a_provisional_margin(
+    part: StudyPart, tmp_path: Path,
+) -> None:
+    """The defaults at 15% rectilinear pass with their core at 90% of its limit at one place,
+    thin, and at 60% elsewhere, each on the provisional row below the tests. The study's region
+    at the hot place, its own pattern at 25%, a density the tests check, takes it to 54%; the
+    part's own core elsewhere, 60% and provisional, is then its worst, a margin of 40% that
+    counts. So the defaults plus that region are recommended, and the README's "Defaults +
+    regions" says the margin is provisional."""
+    _with(part, skin=0.6, core=13.5)
+    loading = ProvisionalLocal(part, skin=0.6, core=13.5)
+    part.loading = loading
+    result = run(StudyLoop(least_own=1, chat=Script(
+        ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "the defaults plus a region"}))), part)
+    base, c1 = _named(result, DEFAULTS), _named(result, "c1")
+    assert base.passes and thin(base) and base.worst is not None and base.worst.provisional
+    assert [(p.at, p.case) for p in result_places(result)] == [(CORE_AT[0], "standing")]
+    assert on_defaults(c1.candidate, OWN, part.turn)
+    (region,) = c1.candidate.regions
+    assert region.settings.infill == 25.0
+    assert c1.worst is not None and c1.worst.provisional and not c1.worst.unchecked
+    assert c1.worst.share == pytest.approx(0.6) and has_margin(c1)
+    assert result.recommended == "c1" and not _refused(result)
+    assert result.choice["local"]["name"] == "c1" and result.choice["local"]["provisional"]
+    readme = _put_out(result, part, tmp_path)
+    first = readme[readme.index("### Defaults + regions"):readme.index("### The alternative")]
+    assert "(recommended)" in first and "**c1**" in first
+    assert "its margin 40%, provisional: extrapolated below the published tests, counted" in first
+    assert "[infill model, provisional: extrapolated below the published tests" in first
+
+
+def result_places(result: StudyResult) -> list[GivesFirst]:
+    """The places a study's regions went to first, from what gave first, as `GivesFirst`."""
+    return [GivesFirst(g["of"], g["what"], g["way"], g["case"], g["share"] or 0.0, g["place"],
+                       tuple(g["at"]) if g["at"] else None, regional=True)
+            for g in result.gives_first if g.get("regional")]

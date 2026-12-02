@@ -204,6 +204,8 @@ def _margin(option: dict[str, Any], choice: dict[str, Any]) -> str:
         said += f", under the {100 * float(choice.get('thin_margin') or 0):g}% asked"
     if option.get("unchecked"):
         said += ", unchecked by any test, so not counted"
+    elif option.get("provisional"):
+        said += ", provisional: extrapolated below the published tests, counted"
     return said
 
 
@@ -331,6 +333,12 @@ def _unsaid(plain: dict[str, Any], chosen: dict[str, Any] | None) -> list[str]:
     if unchecked:
         said.append("Below the density any published test of its pattern reaches, no test checks "
                     f"the core at all: {', '.join(unchecked)}.")
+    rough = sorted({f.cell or f.what for f in figures if f.provisional})
+    if rough:
+        said.append("Below the density any published test of its pattern reaches, the core's "
+                    "figures are provisional: extrapolated from the tests by the infill model's "
+                    "own scaling, to be tuned by the home test bed (mqucifer/print-shop#473), "
+                    f"and its margin counted: {', '.join(rough)}.")
     if any(f.infill for f in figures):
         said.append("Every printed figure rests on published tests of the infill, none yet checked "
                     "against a print from this printer.")

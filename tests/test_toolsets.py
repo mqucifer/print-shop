@@ -102,6 +102,28 @@ def test_one_piece_is_read_with_its_flag() -> None:
     assert read(need("thin frame.step", "printable")) == []
 
 
+def test_a_load_need_given_lift_is_refused_naming_the_lift_measure() -> None:
+    """mqucifer/print-shop#462: a `load` need on `load --lift` was told to find its limit and ask
+    for it, where the lift is the `lift` measure's, which takes none (mqucifer/print-shop#170)."""
+    furniture = toolsets.FURNITURE
+    (said,) = read(need("load assembly.json --lift tile-br", "load"), furniture)
+    assert "its `load` is given `--lift`: that reads `lift`, the joined parts lifted" in said, said
+    assert "which takes no limit. Declare it `\"measures\": \"lift\"`, as " in said, said
+    assert "`load assembly.json --lift PART`" in said, said
+    assert "questions" not in said, "there's no limit to ask for"
+    assert read(need("load assembly.json --lift tile-br", "lift"), furniture) == []
+    # With a weight beside it too, which the bench refuses with `--lift`, it's still a lift.
+    (both,) = read(need("load assembly.json --lift tile-br --weight 2 --at 1,2,3", "load",
+                        quote="At least 2 mm of wall"), furniture)  # fmt: skip
+    assert "Declare it `\"measures\": \"lift\"`" in both, both
+    # A `load` need with no `--lift` is still told its limit is the request's.
+    (weight,) = read(need("load assembly.json --at 1,2,3", "load"), furniture)
+    assert "gives its limit, `--weight`, or a `number`" in weight and "`lift`" not in weight
+    # The other way: a `lift` need given only a weight is told it reads `load` as it is.
+    (lifted,) = read(need("load assembly.json --weight 2 --at 1,2,3", "lift"), furniture)
+    assert "`lift` is read by `load` with `--lift`. As it is, `load` reads `load`" in lifted
+
+
 @pytest.mark.parametrize(
     ("entry", "says"),
     [

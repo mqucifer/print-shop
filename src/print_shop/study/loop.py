@@ -105,6 +105,7 @@ from print_shop.study.reading import (
     Slicing,
     figures,
     margin_said,
+    provisional,
     unchecked,
 )
 from print_shop.study.solid import (
@@ -119,6 +120,7 @@ from print_shop.study.solid import places as solid_places
 from print_shop.study.strategy import (
     NOISE,
     PLACE_MM,
+    PROVISIONAL,
     THIN_MARGIN,
     UNCHECKED,
     Choice,
@@ -132,7 +134,9 @@ from print_shop.study.strategy import (
     limiting,
     moves,
     on_defaults,
+    provisional_margin,
     read_order,
+    rests_said,
     stronger_at,
     thin,
     unchecked_margin,
@@ -776,6 +780,9 @@ def reading_said(reading: Reading, base: Reading | None, most: int = 3) -> list[
         if loose := unchecked(reading.sliced.printed):
             lines.append("  below the densities the published tests reach, so unchecked by "
                          "any: " + "; ".join(loose))
+        if rough := provisional(reading.sliced.printed):
+            lines.append(f"  below the densities the published tests reach, {PROVISIONAL}: "
+                         + "; ".join(rough))
     return lines
 
 
@@ -1216,7 +1223,7 @@ class _Target:
             assert self.base is not None
             return (f"a candidate stronger than {self.base.candidate.name}, the lightest pass, "
                     f"its worst at {100 * self.share:.0f}% of its limit"
-                    + (f", {UNCHECKED}" if unchecked_margin(self.base) else "")
+                    + rests_said(self.base)
                     + f", at what gives first in it: {first.said()}; "
                     f"{first.targets_said(False)} targets it")
         where = (f"({', '.join(f'{v:g}' for v in first.at)})" if first.at is not None
@@ -1409,7 +1416,7 @@ def _thin_explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: C
                         part.may_turn and len(part.shaper.poses) > 1)
     if not found:
         return ""
-    loose = f", {UNCHECKED}" if unchecked_margin(target.base) else ""
+    loose = rests_said(target.base)
     return (f"stronger than {base.name}, the lightest pass, its worst at "
             f"{100 * target.share:.0f}% of its limit{loose}, where it gives first: "
             f"{'; '.join(found)}")
@@ -1835,8 +1842,10 @@ def _worst_said(reading: Reading) -> tuple[str, Any]:
     case, worst = max(found, key=lambda cw: cw[1].share)
     share = (f"{100 * worst.share:.0f}% of its limit" if math.isfinite(worst.share)
              else "past its limit")
-    # As a figure says it (`Figure.said`): no published test reaches its density.
-    rests = f" [infill model, {UNCHECKED}]" if worst.unchecked else ""
+    # As a figure says it (`Figure.said`): no published test reaches its density, or a
+    # provisional row stands below them (mqucifer/print-shop#473).
+    rests = (f" [infill model, {UNCHECKED}]" if worst.unchecked
+             else f" [infill model, {PROVISIONAL}]" if worst.provisional else "")
     return f"{worst.what} under {case}, {share}{rests}", worst
 
 
@@ -1877,7 +1886,8 @@ def _option(part: StudyPart, reading: Reading, role: str, aims: list[GivesFirst]
         "share": worst.share if worst is not None and math.isfinite(worst.share) else None,
         "margin": worst.margin if worst is not None and math.isfinite(worst.share) else None,
         "thin": thin(reading, strategy.thin_margin),
-        "unchecked": unchecked_margin(reading), "modifiers": modifiers,
+        "unchecked": unchecked_margin(reading),
+        "provisional": provisional_margin(reading), "modifiers": modifiers,
         "has_margin": has_margin(reading, strategy.thin_margin),
         "project": str(sliced.project) if sliced.project else None}
 

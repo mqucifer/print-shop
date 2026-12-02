@@ -17,11 +17,13 @@ the bench, LiteLLM, a printer, a ledger or the real `~/print-shop`.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from print_shop.bench import infill
 from print_shop.bench.assembly import MATERIALS
 from print_shop.bench.printed import Settings
 from print_shop.ingest.orientation import AXIS_ALIGNED, read_part
@@ -30,7 +32,14 @@ from print_shop.study.candidate import DEFAULTS, Candidate, Shaper
 from print_shop.study.limits import Limits
 from print_shop.study.loop import StudyLoop, StudyPart, StudyResult, run
 from print_shop.study.reading import Case, CaseRead, Figure, Reading, Sliced
-from print_shop.study.strategy import MODIFIER_AT, THIN_MARGIN, Strategy, choose, thin
+from print_shop.study.strategy import (
+    MODIFIER_AT,
+    THIN_MARGIN,
+    Strategy,
+    choose,
+    has_margin,
+    thin,
+)
 from print_shop.study.table import as_plain, table
 from tests.sliced_fixtures import project_file, write_gcode
 from tests.test_slice_regions import _assembly, bar
@@ -658,8 +667,9 @@ def test_the_studys_own_infill_region_is_deep_enough_or_asks_walls(
 
 
 class Unchecked(Loading):
-    """`Loading`, where a core below 20%, under every published test of rectilinear and grid,
-    is said unchecked, as `load` says it (`infill.checked_from`)."""
+    """`Loading`, where a core below 20% is said unchecked, as `load` says it of a pattern with no
+    row below its tests, such as zigzag's (`infill.standing`): planted on the bar's rectilinear,
+    which has rows from 10% (mqucifer/print-shop#473)."""
 
     def __call__(self, candidate: Candidate, sliced: Sliced, case: Case,
                  out: Path) -> dict[str, Any]:
@@ -696,3 +706,128 @@ def test_a_wide_margin_no_test_checks_doesnt_drop_a_stronger_checked_candidate(
         "unchecked: below its tests' densities" in queued
     assert not c2.skipped and "c2" in _read(loading) and c2.passes
     assert result.recommended == "c2"
+
+
+# --------------------------------------------------------------------------
+# Provisional figures below the published tests count (mqucifer/print-shop#473)
+# --------------------------------------------------------------------------
+
+
+def _patterned(part: StudyPart) -> None:
+    """The part's slicer, its `print` with its pattern, as Orca's has it, so the table can name
+    each cell's."""
+    orca = part.slicing
+
+    def sliced(candidate: Candidate, out: Path) -> Sliced:
+        found = orca(candidate, out)
+        found.printed = {**found.printed, "pattern": found.settings.pattern}
+        return found
+
+    part.slicing = sliced
+
+
+class Provisional(Modified):
+    """`Modified`, where each core says what it rests on as `load` says it (`infill.standing`):
+    the bar's rectilinear at 15%, below its tests, is in a provisional row."""
+
+    def __call__(self, candidate: Candidate, sliced: Sliced, case: Case,
+                 out: Path) -> dict[str, Any]:
+        record = super().__call__(candidate, sliced, case, out)
+        s = sliced.settings
+        stands = infill.standing(str(s.pattern), float(s.infill or 0))
+        for core in record["numbers"]["parts"]["bar"]["cores"]:
+            core["unchecked"] = stands == "unchecked"
+            core["provisional"] = stands == "provisional"
+        return record
+
+
+def test_a_15_percent_figure_is_provisional_and_its_margin_counts(
+    part: StudyPart, tmp_path: Path,
+) -> None:
+    """The defaults at 15% rectilinear, their core at 60% of its limit: a margin of 40%, resting
+    on a provisional row below the tests. It counts, so a heavier grid at 20% isn't read, the
+    rule recommends the defaults, and "provisional" is said in its why, the table, study.md's
+    choice and the README. The same part planted unchecked
+    (`test_a_wide_margin_no_test_checks_doesnt_drop_a_stronger_checked_candidate`) can't."""
+    _with(part, skin=0.6, core=9.0)
+    _patterned(part)
+    loading = Provisional(part, skin=0.6, core=9.0)
+    part.loading = loading
+    result = run(StudyLoop(least_own=1, chat=Script(
+        ("read", {"why": "checked", "settings": {"pattern": "grid", "infill": 20}}),
+        ("wait", {}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest, with margin"}))), part)
+    base = _named(result, DEFAULTS)
+    assert base.worst is not None and base.worst.provisional and not base.worst.unchecked
+    assert has_margin(base) and not _refused(result)
+    assert result.recommended == DEFAULTS
+    assert result.choice["why"] == (
+        "defaults is the lightest pass, its worst figure at 60% of its limit, provisional: "
+        "extrapolated below the published tests, to be tuned by the home test bed, a margin of "
+        "40%: at least the 20% the rule asks")
+    (option,) = [o for o in result.choice["options"] if o["name"] == DEFAULTS]
+    assert option["provisional"] and not option["unchecked"]
+    study = part.workdir.parent
+    plain = as_plain(result, "bar")
+    (study / "study.json").write_text(json.dumps(plain))
+    text = table(result, "bar", [c.name for c in CASES], study)
+    (study / "study.md").write_text(text)
+    rows = {line.split(" | ")[0]: line for line in text.splitlines()
+            if line.startswith(("| c1", "| defaults"))}
+    assert "60%† (a margin of 40%)" in rows["| defaults"] and "*" not in rows["| defaults"]
+    assert _named(result, "c1").skipped, "heavier and slower than a pass with the margin"
+    assert "**Provisional, below the densities the tests reach:** defaults (the part: " \
+        "rectilinear at 15%" in text
+    assert "and some are provisional, below the densities they reach" in text
+    (lightest,) = [line for line in text.splitlines() if line.startswith("| the lightest")]
+    assert "provisional: extrapolated below the published tests, counted" in lightest
+    folder = review.put_out(study, STUDY, lambda _line: None, tmp_path / "review")
+    readme = (folder / review.README).read_text()
+    assert "## Recommended: defaults" in readme
+    assert "[infill model, provisional: extrapolated below the published tests, to be tuned by " \
+        "the home test bed]" in readme
+    assert "the core's figures are provisional" in readme
+    (lightest,) = [line for line in readme.splitlines() if line.startswith("| the lightest")]
+    assert "provisional: extrapolated below the published tests, counted" in lightest
+
+
+def test_the_defaults_plus_a_region_resting_on_a_provisional_figure_can_be_recommended(
+    part: StudyPart,
+) -> None:
+    """The defaults' core at 90% of its limit at 15%, a thin margin. A region of 25% infill at
+    its worst halves it: 45%, a margin of 55% still resting on the provisional row the part's
+    15% is in, so it counts and the rule recommends the defaults plus that region, said
+    provisional. The study's own region there is c1, read first as the defaults pass thin
+    (mqucifer/print-shop#469); the model's like one, c2, ties it, so the rule takes c1."""
+    _with(part, skin=0.6, core=13.5)
+    _patterned(part)
+    loading = Provisional(part, skin=0.6, core=13.5)
+    part.loading = loading
+    deep = {"at": [40.0, 10.0, 5.0], "axis": "z", "radius": 4.0, "length": 4.0}
+    result = run(StudyLoop(least_own=1, chat=Script(
+        ("read", {"why": "denser at the core's worst", "regions": [{"cylinder": deep,
+                                                                    "infill": 25}]}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c1", "reason": "the lightest with margin"}))), part)
+    base, c1 = _named(result, DEFAULTS), _named(result, "c1")
+    assert thin(base) and base.worst is not None and base.worst.provisional
+    assert c1.candidate.why.startswith("the study's own, read first")
+    assert c1.candidate.regions and c1.candidate.settings.over(OWN) == OWN
+    assert c1.worst is not None and c1.worst.provisional and has_margin(c1)
+    assert result.recommended == "c1"
+    assert ("defaults is the lightest pass, its worst figure at 90% of its limit, provisional: "
+            "extrapolated below the published tests, to be tuned by the home test bed, a margin "
+            "under the 20% the rule asks; c1 is the lightest pass with at least that, its worst "
+            "at 45%, provisional: extrapolated below the published tests") in result.choice["why"]
+
+
+def test_a_provisional_figure_counts_where_an_unchecked_one_doesnt() -> None:
+    """The rule alone: the lightest pass's 50% margin counts where it's provisional, not where
+    it's unchecked."""
+    rough = _figured("a", 20, [0.5])
+    rough.cases[0].figures = [replace(f, provisional=True) for f in rough.cases[0].figures]
+    checked = _figured("b", 24, [0.7])
+    found = choose([checked, rough])
+    assert found.chosen is rough
+    assert ", provisional: extrapolated below the published tests" in found.why
+    assert choose([checked, _figured("a", 20, [0.5], unchecked=True)]).chosen is checked

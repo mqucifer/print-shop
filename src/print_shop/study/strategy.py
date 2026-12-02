@@ -67,7 +67,7 @@ from typing import Any
 from print_shop.bench.printed import Region, Settings
 from print_shop.slicer.regions import degrees_said
 from print_shop.study.candidate import Candidate
-from print_shop.study.reading import Figure, Reading
+from print_shop.study.reading import PROVISIONAL, Figure, Reading
 
 __all__ = [
     "JOINT_REACH_MM",
@@ -77,6 +77,7 @@ __all__ = [
     "NEAR",
     "ORDERED",
     "PLACE_MM",
+    "PROVISIONAL",
     "THIN_MARGIN",
     "UNCHECKED",
     "Choice",
@@ -90,8 +91,10 @@ __all__ = [
     "joint_of",
     "limiting",
     "on_defaults",
+    "provisional_margin",
     "reaches",
     "read_order",
+    "rests_said",
     "same_place",
     "stronger_at",
     "thin",
@@ -837,7 +840,8 @@ def thin(reading: Reading, thin_margin: float = THIN_MARGIN) -> bool:
 
 def has_margin(reading: Reading, thin_margin: float = THIN_MARGIN) -> bool:
     """Whether a pass has the margin the rule asks (`choose`): a worst figure against a limit,
-    leaving at least `thin_margin` of it, that a published test checks."""
+    leaving at least `thin_margin` of it, that a published test checks, or a provisional row of
+    the infill model's below them stands for (`provisional_margin`, mqucifer/print-shop#473)."""
     return reading.passes and _share(reading) is not None and not thin(reading, thin_margin) \
         and not unchecked_margin(reading)
 
@@ -935,14 +939,34 @@ def unchecked_margin(reading: Reading) -> bool:
 UNCHECKED = "unchecked: below its tests' densities"
 
 
+def provisional_margin(reading: Reading) -> bool:
+    """Whether a reading's margin rests on a provisional row of the infill model below its
+    tests (`infill.BELOW`, mqucifer/print-shop#473): its worst figure is. It's counted, the
+    Sponsor's decision of 2026-12-02 on that issue, and said so wherever it's shown."""
+    worst = reading.worst
+    return worst is not None and worst.provisional and not worst.unchecked
+
+
+def rests_said(reading: Reading) -> str:
+    """What a reading's margin rests on, where that's not a published test, as a tag:
+    `, unchecked: ...`, `, provisional: ...`, or ""."""
+    if unchecked_margin(reading):
+        return f", {UNCHECKED}"
+    if provisional_margin(reading):
+        return f", {PROVISIONAL}"
+    return ""
+
+
 def choose(readings: Sequence[Reading], thin_margin: float = THIN_MARGIN) -> Choice:
     """The passes read and the one the rule recommends: the lightest pass whose worst figure
-    leaves at least `thin_margin` of its limit, checked by the tests; where none does, the pass
+    leaves at least `thin_margin` of its limit, counted; where none does, the pass
     with the most margin. A pass with no figure against a limit has a margin not known, not a
     whole one, so it's counted for neither; and one whose worst figure is below its tests'
-    densities isn't counted as having the margin, as no test checks it. With no figure at all,
-    as with no load cases, it's the lightest. Passes of the same grams and time go by their
-    margin. Why, in words."""
+    densities, with no row of the infill model's there, isn't counted as having the margin, as
+    no test checks it. One whose worst figure rests on a provisional row below its tests
+    (`infill.BELOW`) is counted, and said provisional (mqucifer/print-shop#473). With no figure
+    at all, as with no load cases, it's the lightest. Passes of the same grams and time go by
+    their margin. Why, in words."""
     passing = sorted((r for r in readings if r.passes and r.sliced is not None
                       and r.sliced.grams is not None and r.sliced.time_s is not None),
                      key=lambda r: (float(r.sliced.grams or 0),  # type: ignore[union-attr]
@@ -971,17 +995,17 @@ def choose(readings: Sequence[Reading], thin_margin: float = THIN_MARGIN) -> Cho
                            f"{UNCHECKED}, so its margin isn't counted")
         elif r is lightest:
             lighter.append(f"{name} is the lightest pass, its worst figure at {_pct(share)} of "
-                           f"its limit" + (f", {UNCHECKED}" if unchecked_margin(r) else "")
+                           f"its limit" + rests_said(r)
                            + f", a margin under the {need} the rule asks")
     share = _share(chosen) or 0.0
-    tag = f", {UNCHECKED}" if unchecked_margin(chosen) else ""
+    tag = rests_said(chosen)
     if wide and chosen is lightest:
         why = (f"{chosen.candidate.name} is the lightest pass, its worst figure at "
-               f"{_pct(share)} of its limit, a margin of {_pct(1 - share)}: at least the {need} "
-               "the rule asks")
+               f"{_pct(share)} of its limit{tag}, a margin of {_pct(1 - share)}: at least the "
+               f"{need} the rule asks")
     elif wide:
         why = ("; ".join(lighter) + f"; {chosen.candidate.name} is the lightest pass with at "
-               f"least that, its worst at {_pct(share)}" + _costs(chosen, lightest))
+               f"least that, its worst at {_pct(share)}{tag}" + _costs(chosen, lightest))
     else:
         why = (f"no pass has a margin of {need} that the tests check: "
                + "; ".join(lighter) + ("; " if lighter else "")
