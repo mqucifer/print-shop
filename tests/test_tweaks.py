@@ -561,6 +561,7 @@ def test_a_new_ask_keeps_what_its_sheet_drew(tmp_path: Path) -> None:
 def test_a_tweak_is_only_of_an_approved_part_and_names_its_regions(tmp_path: Path) -> None:
     run = approved(tmp_path, LOOK)
     again = Run.load(run.folder, Scripted(), sleep=lambda _: None)
+    boxed(again, Bench(again.work))
     with pytest.raises(Refused, match="needs its change"):
         again.tweak("sponsor", " ", [SLOT])
     with pytest.raises(Refused, match="at least one region"):
@@ -634,6 +635,7 @@ def test_a_close_drops_the_tweak_and_the_approval_stands(tmp_path: Path) -> None
     assert run.state.ending["name"] == APPROVED
     # The work folder is as approved again, so a tweak can start from it.
     again = Run.load(run.folder, Scripted(), sleep=lambda _: None)
+    boxed(again, Bench(again.work))
     assert again.tweak("sponsor", WIDEN, [SLOT])
 
 
