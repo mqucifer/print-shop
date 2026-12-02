@@ -1574,7 +1574,13 @@ class Run:
             raise Refused(f"{folder} exists: a tweak's folder is made once")
         # A region over its share of the part is the Sponsor's alone to ask for: a box round the
         # whole part would hold nothing outside it.
-        shares, unread = tweaks.shares(self.box, judged, part, regions, folder / "shares")
+        measured = tweaks.shares(self.box, judged, part, regions, folder / "shares")
+        # A region that meets nothing of the part holds nothing to change, whoever asks.
+        astray = measured.outside(regions, part)
+        if astray:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise Refused("; ".join(astray))
+        shares, unread = measured.shares, measured.unread
         limit = self.limits.tweak_region_share
         large = []
         for one in regions:

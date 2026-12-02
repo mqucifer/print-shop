@@ -73,7 +73,35 @@ def _solid_box(low: list[float], high: list[float]) -> Any:
 
 
 def _volume(shape: Any) -> float:
-    return float(shape.Volume()) if shape is not None else 0.0
+    return float(shape.Volume()) if not _empty(shape) else 0.0
+
+
+def _empty(shape: Any) -> bool:
+    """None, a null shape, or one with no solid: what a boolean of nothing leaves."""
+    return shape is None or shape.wrapped.IsNull() or not shape.Solids()
+
+
+def _cut(shape: Any, tool: Any) -> Any:
+    """`shape` less `tool`, None where nothing's left: OCCT gives a null shape for an empty
+    result, which CadQuery can't cast (mqucifer/print-shop#451)."""
+    if _empty(shape):
+        return None
+    if _empty(tool):
+        return shape
+    try:
+        return shape.cut(tool)
+    except ValueError:
+        return None
+
+
+def _common(shape: Any, other: Any) -> Any:
+    """What two shapes share, None where they share nothing."""
+    if _empty(shape) or _empty(other):
+        return None
+    try:
+        return shape.intersect(other)
+    except ValueError:
+        return None
 
 
 def _box_of(wrapped: Any) -> list[list[float]]:
@@ -88,7 +116,7 @@ def _box_of(wrapped: Any) -> list[list[float]]:
 
 def _box(shape: Any) -> list[list[float]] | None:
     """A shape's tightest box, by its geometry, or None where it has no volume to have one."""
-    if shape is None or not shape.Solids() or _volume(shape) <= 0:
+    if _empty(shape) or _volume(shape) <= 0:
         return None
     return [[round(v, 4) for v in corner] for corner in _box_of(shape.wrapped)]
 
@@ -372,16 +400,20 @@ def compare(before_name: str, after_name: str, regions: list[dict[str, Any]]) ->
     was, now = before.shape, after.shape
     boxes = [_solid_box(*r["box"]) for r in regions]
     # A file no region reaches is held whole.
-    was_out, now_out = (was.cut(_union(boxes)), now.cut(_union(boxes))) if boxes else (was, now)
-    removed, added, common = was_out.cut(now_out), now_out.cut(was_out), was_out.intersect(now_out)
-    faces_was, faces_now = was_out.Faces(), now_out.Faces()
+    was_out, now_out = (_cut(was, _union(boxes)), _cut(now, _union(boxes))) if boxes else (was, now)
+    removed, added = _cut(was_out, now_out), _cut(now_out, was_out)
+    common = _common(was_out, now_out)
+    faces_was = was_out.Faces() if not _empty(was_out) else []
+    faces_now = now_out.Faces() if not _empty(now_out) else []
     read_was, read_now = [_face(f) for f in faces_was], [_face(f) for f in faces_now]
     pairs, alone_was, alone_now = match(read_was, read_now, AREA_MM2)
-    edges_was, edges_now = _edges(was_out), _edges(now_out)
+    edges_was = _edges(was_out) if not _empty(was_out) else []
+    edges_now = _edges(now_out) if not _empty(now_out) else []
     lines_was, lines_now = [_edge(e) for e in edges_was], [_edge(e) for e in edges_now]
     edge_pairs, lone_was, lone_now = match(lines_was, lines_now, FACE_MM)
     for shape in (was_out, now_out):
-        BRepMesh_IncrementalMesh(shape.wrapped, DEFLECTION_MM, False, 0.5, True)
+        if not _empty(shape):
+            BRepMesh_IncrementalMesh(shape.wrapped, DEFLECTION_MM, False, 0.5, True)
     off_was: list[tuple[float, list[float]]] = []
     off_now: list[tuple[float, list[float]]] = []
     count_was = count_now = 0
@@ -401,14 +433,15 @@ def compare(before_name: str, after_name: str, regions: list[dict[str, Any]]) ->
         off_now += _off_shape(points, edges_was[i])
     inside = []
     for region, box in zip(regions, boxes, strict=True):
-        was_in, now_in = was.intersect(box), now.intersect(box)
+        # A region that meets nothing of the file reads as empty, never as a fault.
+        was_in, now_in = _common(was, box), _common(now, box)
         inside.append(
             {
                 "name": region["name"],
                 "before_mm3": round(_volume(was_in), 4),
                 "after_mm3": round(_volume(now_in), 4),
-                "removed_mm3": round(_volume(was_in.cut(now_in)), 6),
-                "added_mm3": round(_volume(now_in.cut(was_in)), 6),
+                "removed_mm3": round(_volume(_cut(was_in, now_in)), 6),
+                "added_mm3": round(_volume(_cut(now_in, was_in)), 6),
                 "visible": _visible([was, now], region["box"]),
             }
         )
@@ -468,10 +501,11 @@ def measure(name: str, regions: list[dict[str, Any]]) -> dict[str, Any]:
         return {"unread": "it isn't a B-rep: an STL's volume inside a box isn't read"}
     return {
         "volume_mm3": round(_volume(part.shape), 4),
+        "box": _box(part.shape),
         "regions": [
             {
                 "name": r["name"],
-                "inside_mm3": round(_volume(part.shape.intersect(_solid_box(*r["box"]))), 4),
+                "inside_mm3": round(_volume(_common(part.shape, _solid_box(*r["box"]))), 4),
             }
             for r in regions
         ],

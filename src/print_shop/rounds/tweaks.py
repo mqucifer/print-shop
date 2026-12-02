@@ -416,6 +416,8 @@ class Outside:
     compared: dict[str, Compared] = field(default_factory=dict)
     unchanged: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    #: How long the bench took over it, as it says, or None where it wasn't asked or didn't say.
+    seconds: float | None = None
 
     @property
     def held(self) -> bool:
@@ -441,6 +443,7 @@ class Outside:
             "compared": {name: one.plain() for name, one in self.compared.items()},
             "unchanged": self.unchanged,
             "missing": self.missing,
+            "seconds": self.seconds,
         }
 
 
@@ -480,12 +483,15 @@ def compare(
         files.append({"name": name, "before": was, "after": now, "regions": applying})
     request = {"files": files, "answer": "regions.json"}
     ran = box.helper("regions", [json.dumps(request)], timeout=COMPARE_S, where=scratch)
+    read: dict[str, Any] = {}
     try:
-        read = answered(ran, REGIONS_MARK, scratch).get("files") or {}
+        answer = answered(ran, REGIONS_MARK, scratch)
     except Unanswered as exc:
-        read, why = {}, str(exc)[:400]
+        why = str(exc)[:400]
+        found.seconds = ran.seconds
     else:
-        why = "the bench gave no answer for it"
+        read, why = answer.get("files") or {}, "the bench gave no answer for it"
+        found.seconds = answer.get("seconds", ran.seconds)
     for name in changed:
         one = read.get(name)
         if not isinstance(one, dict) or one.get("unread"):
@@ -499,11 +505,35 @@ def compare(
     return found
 
 
+@dataclass
+class Shares:
+    """Each region's share of the approved part's volume, every file it applies to, by the bench:
+    None for each where a file's volume couldn't be read, and why; and each file's box."""
+
+    shares: dict[str, float | None]
+    unread: str = ""
+    boxes: dict[str, Any] = field(default_factory=dict)
+
+    def outside(self, regions: list[Region], files: list[str]) -> list[str]:
+        """Each region that meets no file it applies to, by the files' boxes, in words. A file
+        whose box wasn't read is taken as met."""
+        found = []
+        for one in regions:
+            applying = [f for f in files if one.applies(f)]
+            boxes = [self.boxes.get(f) for f in applying]
+            if any(not b for b in boxes) or any(one.meets(b[0], b[1]) for b in boxes if b):
+                continue
+            named = ", ".join(f"`{f}` {_span(self.boxes[f])}" for f in applying)
+            found.append(
+                f"the region `{one.name}` doesn't meet the part: {one.said()}, where {named}"
+            )
+        return found
+
+
 def shares(
     box: Box, before: Path, files: list[str], regions: list[Region], scratch: Path
-) -> tuple[dict[str, float | None], str]:
-    """Each region's share of the approved part's volume, every file it applies to, by the
-    bench: None for each where a file's volume couldn't be read, and why."""
+) -> Shares:
+    """Each region's share of the approved part's volume, and each file's box, by the bench."""
     shutil.rmtree(scratch, ignore_errors=True)
     asked = []
     for k, name in enumerate(files):
@@ -517,17 +547,19 @@ def shares(
         timeout=COMPARE_S, where=scratch,
     )  # fmt: skip
     shutil.rmtree(scratch / "approved", ignore_errors=True)
+    none = dict.fromkeys((r.name for r in regions), None)
     try:
         read = answered(ran, REGIONS_MARK, scratch).get("measure") or {}
     except Unanswered as exc:
-        return dict.fromkeys((r.name for r in regions), None), str(exc)[:400]
+        return Shares(none, str(exc)[:400])
+    boxes = {name: (read.get(name) or {}).get("box") for name in files}
     unread = [
         f"`{name}`: {(read.get(name) or {}).get('unread') or 'no answer'}"
         for name in files
         if not isinstance(read.get(name), dict) or "volume_mm3" not in read[name]
     ]
     if unread:
-        return dict.fromkeys((r.name for r in regions), None), "; ".join(unread)
+        return Shares(none, "; ".join(unread), boxes)
     whole = sum(float(read[name]["volume_mm3"]) for name in files)
     found: dict[str, float | None] = {}
     for region in regions:
@@ -538,7 +570,7 @@ def shares(
             if one["name"] == region.name
         )
         found[region.name] = inside / whole if whole > 0 else None
-    return found, "" if whole > 0 else "the part has no volume"
+    return Shares(found, "" if whole > 0 else "the part has no volume", boxes)
 
 
 # A tweak round's part of `done`

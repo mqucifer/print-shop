@@ -191,6 +191,7 @@ class Bench(Answers):
                 measured = {
                     one["name"]: {
                         "volume_mm3": 10000.0,
+                        "box": [[0.0, 0.0, 0.0], [40.0, 30.0, 20.0]],
                         "regions": [{"name": r["name"], "inside_mm3": self.inside}
                                     for r in one["regions"]],
                     }
@@ -202,7 +203,7 @@ class Bench(Answers):
                 assert (where / one["before"]).is_file() and (where / one["after"]).is_file()
             self.regions.append(request)
             files = {one["name"]: self.read for one in request["files"]}
-            return Ran(0, REGIONS_MARK + json.dumps({"files": files}), 0.1)
+            return Ran(0, REGIONS_MARK + json.dumps({"files": files, "seconds": 1.5}), 0.1)
         return super().helper(module, args, timeout, where)
 
 
@@ -318,6 +319,8 @@ def test_a_tweak_that_widens_one_slot_passes_with_only_the_slot_changed(tmp_path
         "- `slot` in `block.step`: 1031.200 mm³ before, 718.400 after: 312.800 removed, 0.000 "
         "added"
     ) in reply
+    kept = json.loads((run.folder / "rounds" / "002" / "tweak" / "outside.json").read_text())
+    assert kept["seconds"] == 1.5, "the bench's own time"
     # Only the changed file goes to the bench, held outside the one region.
     [request] = box.regions
     assert [one["name"] for one in request["files"]] == ["block.step"]
@@ -584,6 +587,24 @@ def test_a_tweak_is_only_of_an_approved_part_and_names_its_regions(tmp_path: Pat
         fresh.tweak("sponsor", WIDEN, [SLOT])
 
 
+def test_a_region_that_doesn_t_meet_the_part_is_refused_whoever_asks(tmp_path: Path) -> None:
+    """A probe box far off the part holds nothing to change; a box of air touching the part, for
+    a tab to be added, meets it."""
+    run = approved(tmp_path, LOOK)
+    again = Run.load(run.folder, Scripted(), sleep=lambda _: None)
+    boxed(again, Bench(again.work, inside=0.0))
+    with pytest.raises(Refused) as refused:
+        again.tweak("sponsor", WIDEN, [SLOT, "probe=-1010,-1010,-1010,-1000,-1000,-1000"])
+    assert str(refused.value) == (
+        "the region `probe` doesn't meet the part: `probe`: x -1010 to -1000, y -1010 to -1000, "
+        "z -1010 to -1000, where `block.step` x 0 to 40, y 0 to 30, z 0 to 20, `lid.step` x 0 "
+        "to 40, y 0 to 30, z 0 to 20"
+    )
+    assert not (again.folder / "tweaks" / "1").exists() and again.state.tweak is None
+    again.tweak("stand-in: a Claude builder", WIDEN, ["block.step:tab=40,10,0,45,20,5"])
+    assert again.state.tweak is not None
+
+
 def test_done_naming_other_files_than_the_approved_ones_is_refused(tmp_path: Path) -> None:
     other = tool("done", script="make.py", part=["block.step"], on_bed=flat("block.step"),
                  fix_shape="tweak", closing="The block alone.")  # fmt: skip
@@ -639,7 +660,7 @@ def planted(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def held_in(planted: Path, where: Path, after: str, before: str = "approved",
-            region: str = SLOT) -> tweaks.Outside:  # fmt: skip
+            region: str = SLOT, *more: str) -> tweaks.Outside:  # fmt: skip
     """`tweaks.compare` with the bench in its image: the approved file `before` against `after`,
     outside `region`."""
     (where / "before").mkdir(parents=True)
@@ -649,7 +670,7 @@ def held_in(planted: Path, where: Path, after: str, before: str = "approved",
     approved = (planted / f"{before}.step").read_bytes()
     hashes = {"block.step": paths.content_hash("block.step", approved)}
     left = paths.geometry_hashes(where / "judged")
-    regions = [tweaks.region(region, 1)]
+    regions = [tweaks.region(one, k + 1) for k, one in enumerate([region, *more])]
     return tweaks.compare(Box(where), where / "before", where / "judged", hashes, left, regions,
                           where / "kept")  # fmt: skip
 
@@ -658,11 +679,16 @@ def held_in(planted: Path, where: Path, after: str, before: str = "approved",
 def test_in_the_image_the_widened_slot_holds_outside_its_region(
     planted: Path, tmp_path: Path
 ) -> None:
-    outside = held_in(planted, tmp_path, "widened")
+    # With a probe region far off it too, which reads empty, never as a fault.
+    probe = "probe=-1010,-1010,-1010,-1000,-1000,-1000"
+    outside = held_in(planted, tmp_path, "widened", "approved", SLOT, probe)
     assert outside.held, outside.refused()
+    assert outside.seconds is not None and outside.seconds > 0
     [compared] = outside.compared.values()
     assert compared.changed_in() == ["slot"]
-    [slot] = compared.read["regions"]
+    slot, far = compared.read["regions"]
+    assert (far["before_mm3"], far["after_mm3"], far["removed_mm3"]) == (0, 0, 0)
+    assert not any(far["visible"].values())
     # The slot 2.3 mm wider, 8 long and 17 deep inside the block.
     assert slot["removed_mm3"] == pytest.approx(2.3 * 8 * 17, abs=1e-3)
     assert slot["added_mm3"] == pytest.approx(0, abs=1e-6)
@@ -694,6 +720,18 @@ def test_in_the_image_a_hole_moved_outside_the_region_is_found_where_it_is(
 
 #: The plate's region: round its first hole, at x 5, y 5.
 HOLE = "hole=2,2,-1,8,8,4"
+
+
+@pytest.mark.bench
+def test_in_the_image_a_region_round_the_whole_part_leaves_nothing_outside_to_hold(
+    planted: Path, tmp_path: Path
+) -> None:
+    """Every booleans' empty result reads as empty: nothing outside, nothing to match."""
+    outside = held_in(planted, tmp_path, "moved", "approved", "all=-1,-1,-1,41,31,21")
+    assert outside.held, outside.refused()
+    [compared] = outside.compared.values()
+    assert compared.read["outside"]["before_mm3"] == 0
+    assert compared.read["faces"]["before"] == compared.read["edges"]["before"] == 0
 
 
 @pytest.mark.bench
