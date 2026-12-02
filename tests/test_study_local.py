@@ -415,3 +415,30 @@ def test_a_place_the_budget_holds_no_read_for_is_said(part: StudyPart) -> None:
     assert "(70, 10, 5)" in held and held.endswith("its budget was spent first")
     assert "Not tried, as the budget was spent first: the defaults plus a region at" in \
         result.choice["tried"]
+
+
+def test_a_lighter_whole_part_read_by_the_model_leaves_the_kept_read_for_the_whole_part(
+    part: StudyPart,
+) -> None:
+    """The model reads one wall first, lighter than the defaults and thin too: a whole-part
+    change, but not the stronger one the budget keeps a read for. So the regions at the three
+    places don't spend that read, and once none gives the margin the study builds its own
+    whole-part candidate, stronger than the thin lightest pass, which gives the margin and is
+    recommended (the review of mqucifer/print-shop#470)."""
+    _three(part)
+    script = Script(
+        ("read", {"why": "lighter", "settings": {"walls": 1}}),
+        ("wait", {}), ("wait", {}), ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c5", "reason": "the margin"}))
+    result = run(StudyLoop(chat=script), part)
+    c4, c5 = _named(result, "c4"), _named(result, "c5")
+    assert c4.candidate.settings.walls == 1 and c4.passes and thin(c4)
+    (own,) = _refused(result)
+    assert "c5, a candidate stronger than c4, the lightest pass" in own
+    assert not on_defaults(c5.candidate, OWN, part.turn) and "on the whole part" in \
+        c5.candidate.why
+    assert c5.passes and has_margin(c5) and result.recommended == "c5"
+    assert "None gave the margin, so the study tried the whole part's settings: c5" in \
+        result.choice["tried"]

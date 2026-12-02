@@ -1429,14 +1429,28 @@ def _targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
 REGIONS = ("local", "modifier")
 
 
-def _whole_tried(part: StudyPart, state: _State) -> bool:
-    """Whether the whole part changed was tried: the study's own built, or any candidate off
-    the defaults' own settings read or reading."""
+def _whole_tried(loop: StudyLoop, part: StudyPart, state: _State) -> bool:
+    """Whether the whole part changed was tried as the fallback the budget keeps a read for
+    (mqucifer/print-shop#469): the study's own built for the thin target, a candidate off the
+    defaults' own settings, read or reading, that's stronger than the thin pass where it gives
+    first (`_thin_explores`), or one read that passes with the margin the rule counts. A lighter
+    or weaker one, as the model's fewer walls, isn't: the read stays kept (the review of
+    mqucifer/print-shop#470)."""
     if any(key.startswith("thin ") for key in state.built):
         return True
-    return any(r.candidate.name != DEFAULTS and not _on_defaults(part, r)
-               and (r.candidate.name in state.pending or _read_through(r))
-               for r in state.readings)
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    done = state.done()
+    for reading in state.readings:
+        if reading.candidate.name == DEFAULTS or _on_defaults(part, reading):
+            continue
+        read = _read_through(reading)
+        if not read and reading.candidate.name not in state.pending:
+            continue
+        if read and reading.passes and has_margin(reading, thin_margin):
+            return True
+        if _thin_explores(loop, part, state, reading.candidate, done):
+            return True
+    return False
 
 
 def _kept(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
@@ -1447,7 +1461,7 @@ def _kept(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
     thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
     if any(has_margin(r, thin_margin) for r in _local_reads(part, state.done())):
         return []
-    whole = _whole_tried(part, state)
+    whole = _whole_tried(loop, part, state)
     kept = []
     if len(state.limiting) > 1 and "combine" not in state.built and not whole:
         kept.append("the regions together")
