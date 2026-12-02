@@ -8,6 +8,7 @@ records it. A restart is a second queue on the same jobs folder, the first one p
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import threading
 import time
@@ -902,8 +903,9 @@ def test_a_slice_past_its_limit_stops_saying_so_and_is_retried(shop: Shop) -> No
             assert line.step == ("STOPPED: its slice took over 0 s: `retry 1` prepares it again, "
                                  "with what you gave it, or `remove 1`")
             assert line.stopped == "its slice took over 0 s", "why alone, for the phone (#476)"
-            assert any(s.startswith("Stopped: hung.stl") and "`retry 1`" in s
-                       for s in queue.said())
+            said = [s for s in queue.said() if s.startswith("Stopped: hung.stl")]
+            assert said and said[0].endswith(": its slice took over 0 s."), said
+            assert "retry" not in said[0], "no number to go stale in the job's log"
             slow.clear()
             queue._slice_limit_s = 3600.0
             assert queue.retry(job_id) == ""
@@ -927,6 +929,45 @@ def test_a_job_stopped_before_says_its_number_now_and_keeps_why_alone(
     assert line.stopped == "its slice took over 1 h"
     assert line.step == ("STOPPED: its slice took over 1 h: `retry 2` prepares it again, with "
                          "what you gave it, or `remove 2`")
+
+
+def test_two_retries_at_once_prepare_it_once(
+    shop: Shop, running: tuple[Daemon, PrintQueue], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two taps on the phone's Retry, or the phone and the terminal together, each on its own
+    thread: each read of the job is held until the other's comes, so without the lock both see
+    it stopped. One prepares it again; the other is told it hasn't stopped
+    (mqucifer/print-shop#476)."""
+    _, queue = running
+    job_id = queue.add([Adding(shop.part("twice"))])[0][0]
+    queue.hold(job_id)  # never offered meanwhile
+    shop.ready(queue, job_id)
+    queue._jobs.at(job_id, Waits.STOPPED, "its slice took over 1 h")
+    meet = threading.Barrier(2, timeout=1.0)
+    real_get = queue._jobs.get
+
+    def get(found: str) -> Any:
+        if threading.current_thread().name.startswith("tap-"):
+            # Broken where the other waits on the lock: it reads once this one has marked it.
+            with contextlib.suppress(threading.BrokenBarrierError):
+                meet.wait()
+        return real_get(found)
+
+    prepared: list[str] = []
+    monkeypatch.setattr(queue._jobs, "get", get)
+    monkeypatch.setattr(queue, "_prepared_again",
+                        lambda found, thread: prepared.append(found))
+    said: list[str] = []
+    taps = [threading.Thread(target=lambda: said.append(queue.retry(job_id)), name=f"tap-{n}")
+            for n in range(2)]
+    for tap in taps:
+        tap.start()
+    for tap in taps:
+        tap.join(WAIT_S)
+    wait_until(lambda: len(prepared) >= 1)
+    time.sleep(0.2)  # a second prepare, were there one, has started by now
+    assert sorted(said) == ["", "it hasn't stopped"], said
+    assert prepared == [job_id], "prepared again once"
 
 
 def test_a_job_moved_in_colour_while_at_its_review_names_the_new_spool_once_ready(

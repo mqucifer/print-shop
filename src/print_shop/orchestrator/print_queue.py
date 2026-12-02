@@ -1143,29 +1143,32 @@ class PrintQueue:
                     and self.reading(job_id) is None
                     and now - run.back_at >= self._slice_limit_s]
         for job_id, _ in over:
-            numbers = {j.job_id: n for n, j in enumerate(self._jobs.all(), 1)}
-            if job_id not in numbers:
+            if self._jobs.get(job_id) is None:
                 continue
-            n = numbers[job_id]
             self._stop(job_id)
-            # Only why is kept: each screen says what to do in its own words, the terminal by
-            # the job's number now (`lines`), the phone by its buttons (mqucifer/print-shop#476).
+            # Only why is kept and said: each screen says what to do in its own words, the
+            # terminal by the job's number now (`lines`), the phone by its buttons
+            # (mqucifer/print-shop#476). A number said here would go stale in the job's log.
             why = f"its slice took over {_said_limit(self._slice_limit_s)}"
             self._jobs.at(job_id, Waits.STOPPED, why)
             job = self._jobs.get(job_id)
-            self._say(f"Stopped: {job.part if job else job_id[:8]}, job {job_id[:8]}: {why}: "
-                      f"{_retry_said(n)}.", job_id)
+            self._say(f"Stopped: {job.part if job else job_id[:8]}, job {job_id[:8]}: {why}.",
+                      job_id)
 
     def retry(self, job_id: str) -> str:
         """A stopped job prepared again, with the answers and changes kept: once what it was
-        doing has ended, from its start. Returns "", or why not."""
-        job = self._jobs.get(job_id)
-        if job is None:
-            return "not in the queue"
-        if job.waits is not Waits.STOPPED:
-            return "it hasn't stopped"
-        thread = self._stop(job_id)
-        self._jobs.at(job_id, Waits.PREPARING)
+        doing has ended, from its start. Returns "", or why not.
+
+        Checked and marked under the lock: two at once (two taps on the phone, or the phone and
+        the terminal) prepare it once, and the other is told it hasn't stopped."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return "not in the queue"
+            if job.waits is not Waits.STOPPED:
+                return "it hasn't stopped"
+            thread = self._stop(job_id)
+            self._jobs.at(job_id, Waits.PREPARING)
         threading.Thread(target=self._prepared_again, args=(job_id, thread),
                          name=f"retry-{job_id}", daemon=True).start()
         return ""
