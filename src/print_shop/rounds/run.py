@@ -1314,7 +1314,7 @@ class Run:
 
     def _withdrawn_told(self, who: str) -> str:
         """Each given part whose approval was withdrawn since it was taken, said to the model and
-        to whoever resumed: no `done` that places it is met (mqucifer/print-shop#452)."""
+        to whoever resumed: no `done` is met while the run is given it (mqucifer/print-shop#452)."""
         gone = by_approval.withdrawn(self.ledger, self.state.by_approval)
         if not gone:
             return ""
@@ -4699,13 +4699,10 @@ class Run:
             )
         steps_failed = order is not None and order.status == assembly_steps.SENT_BACK
         met = met and not steps_failed
-        # A placed part whose approval was withdrawn since it was taken, pinned or not, leaves
-        # the round unmet, naming it (mqucifer/print-shop#452).
-        placed_gone: dict[str, str] = {}
-        if given is not None:
-            gone = by_approval.withdrawn(self.ledger, self.state.by_approval)
-            placed_gone = {f: why for f, why in gone.items() if f in given.files()}
-        met = met and not placed_gone
+        # A part taken by an approval withdrawn since, pinned or not, placed or not, leaves the
+        # round unmet, naming it: the same parts `approve` refuses (mqucifer/print-shop#452).
+        withdrawn_parts = by_approval.withdrawn(self.ledger, self.state.by_approval)
+        met = met and not withdrawn_parts
         files = paths.snapshot(self.work)
         diff = self._diff(folder)
         (folder / "diff.patch").write_text(diff, encoding="utf-8")
@@ -4760,9 +4757,9 @@ class Run:
                 reply += "\n" + "\n".join(said_steps)
         if steps_failed:
             reply = reply.replace(OWN_CHECKS_DIDNT, assembly_steps.DIDNT)
-        if placed_gone:
+        if withdrawn_parts:
             reply = reply.replace(OWN_CHECKS_DIDNT, by_approval.WITHDRAWN_DIDNT)
-            reply += "\n\n" + "\n".join(by_approval.withdrawn_said(placed_gone))
+            reply += "\n\n" + "\n".join(by_approval.withdrawn_said(withdrawn_parts))
         if joints_failed and skeleton is not None:
             reply = reply.replace(OWN_CHECKS_DIDNT, skeleton.didnt)
         if skeleton is not None:
@@ -4812,8 +4809,8 @@ class Run:
                 "unnamed": skeleton.unnamed,
                 "refused": skeleton.refused,
             }
-        if placed_gone:
-            detail["withdrawn"] = sorted(placed_gone)
+        if withdrawn_parts:
+            detail["withdrawn"] = sorted(withdrawn_parts)
         if held:
             detail["held"] = holding.plain(held)
         if met:

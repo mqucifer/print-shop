@@ -373,13 +373,14 @@ def withdrawn(ledger: Any, given: dict[str, dict[str, Any]]) -> dict[str, str]:
         if why is not None:
             found[file] = (
                 f"`{file}` was taken as {said_approval(held)}, named `approved: "
-                f"{held['named']}`, and {why}: the part it places isn't approved"
+                f"{held['named']}`, and {why}: that part isn't approved"
             )
     return found
 
 
-#: What `done`'s reply leads with where it isn't met for one.
-WITHDRAWN_DIDNT = "and a given part it places was approved, and that approval was withdrawn."
+#: What `done`'s reply leads with where it isn't met for one, placed or not: `approve` refuses
+#: every part taken by an approval withdrawn since, so `done` is never met with one.
+WITHDRAWN_DIDNT = "and a part it was given by an approval had that approval withdrawn."
 
 
 def withdrawn_said(found: dict[str, str]) -> list[str]:
@@ -387,8 +388,8 @@ def withdrawn_said(found: dict[str, str]) -> list[str]:
     return [
         f"## {WITHDRAWN_HEADING}",
         *[f"- {one}" for one in found.values()],
-        "Nothing that places it is met until its run is approved again, or the request names an "
-        "approval that stands: a person's to do. Ask, or stop.",
+        "No `done` is met while the run is given it, placed or not, until its run is approved "
+        "again, or the request names an approval that stands: a person's to do. Ask, or stop.",
     ]
 
 
@@ -542,15 +543,14 @@ class Reread:
         placed = _flag(argv, "--placed")
         # A file named otherwise than plainly, `./references/a.step` or through a link, could be
         # a changed part under another spelling: read again, never kept.
-        crooked = [
-            f
-            for f in [*files, *jsons]
-            if f != posixpath.normpath(f) or paths.inside(judged, f) is None
-        ]
+        # So is one in another case, `references/BLOCK.step`, which a filesystem that ignores
+        # case opens as the changed `references/block.step`: each is held to the folder's own
+        # spelling, by the file's identity, and one that isn't there can't be told either.
+        crooked = [f for f in [*files, *jsons] if _on_disk(judged, f) != f]
         if crooked:
             return (
-                f"it names {_listed(crooked)} through `..` or a link, or not as written once "
-                "cleaned, so it can't be told from a changed part"
+                f"it names {_listed(crooked)} through `..` or a link, not as written once cleaned, "
+                "not as the folder spells it, or not there, so it can't be told from a changed part"
             )
         for word in argv[1:]:
             if word.startswith("-") or word in files or word in jsons:
@@ -615,6 +615,29 @@ def _sha(where: Path, name: str) -> str | None:
     if found is None or found.is_symlink() or not found.is_file():
         return None
     return hashlib.sha256(found.read_bytes()).hexdigest()
+
+
+def _on_disk(where: Path, name: str) -> str | None:
+    """`name` as the folder spells it, each part as its folder lists the file it opens, or None
+    where it leads out, through a link, or to nothing. Told by the file's identity, so a name in
+    another case or Unicode form that opens the same file, as macOS's folders allow, is given
+    the folder's spelling, and one that opens no file is None."""
+    if paths.inside(where, name) is None:
+        return None
+    step, spelled = where, []
+    for part in PurePosixPath(name).parts:
+        try:
+            if not (step / part).exists():
+                return None
+            same = [e.name for e in step.iterdir() if e.name == part]
+            same = same or [e.name for e in step.iterdir() if e.samefile(step / part)]
+        except OSError:
+            return None
+        if not same:
+            return None
+        spelled.append(same[0])
+        step = step / same[0]
+    return posixpath.join(*spelled) if spelled else None
 
 
 def _jsons(need: Need) -> list[str]:

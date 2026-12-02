@@ -199,6 +199,11 @@ def done_reply(run: Run) -> dict[str, Any]:
     return [e for e in events(run, "tool") if e["name"] == "done"][-1]
 
 
+def ignores_case(folder: Path) -> bool:
+    (folder / "case-probe").write_text("")
+    return (folder / "CASE-PROBE").exists()
+
+
 def fit_ons(asked: list[list[str]]) -> list[list[str]]:
     return [a for a in asked if "fit-on" in a]
 
@@ -466,10 +471,45 @@ def test_a_part_whose_approval_was_withdrawn_isnt_met_pinned_or_not(tmp_path: Pa
         assert not (run.folder / "approvals" / "2").exists()
 
 
-@pytest.mark.parametrize("spelled", ["./references/block.step", "references//block.step"])
+def test_a_withdrawn_part_the_assembly_doesnt_place_isnt_met_either(tmp_path: Path) -> None:
+    # `approve` refuses every part taken by an approval withdrawn since, placed or not, so
+    # `done` is never met with one: a met stop would be one nobody could approve.
+    test_tweaks.approved(tmp_path)
+    run = assembly_run(tmp_path, DONE)
+    unplaced = {
+        "parts": [p for p in ASSEMBLY["parts"] if p["name"] != "block"],
+        "steps": ["rail", {"parts": ["post"], "way": "-z"}],
+    }
+    (run.work / "table.json").write_text(json.dumps(unplaced))
+    assert run.drive().name == "met", done_reply(run)["reply"]
+    Run.load(tmp_path / "r", lambda _: {}).send_back("sponsor", "The slot is wrong.")
+    run, _ = again(run, DONE)
+    run.send_back("sponsor", "Read it again.")
+    assert run.drive().name == "blocked"
+    done = done_reply(run)
+    assert done["detail"]["met"] is False, done["reply"]
+    assert done["detail"]["withdrawn"] == ["references/block.step"]
+    assert by_approval.WITHDRAWN_DIDNT in done["reply"]
+    assert "`references/block.step` was taken as approval 1 of `r`" in done["reply"]
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    [
+        "./references/block.step",
+        "references//block.step",
+        # Another case: a filesystem that ignores case, as macOS's do, opens the changed block.
+        "references/BLOCK.step",
+        "references/block.STEP",
+    ],
+)
 def test_a_need_spelling_the_changed_part_otherwise_is_read_again(
     tmp_path: Path, spelled: str
 ) -> None:
+    if spelled.lower() != spelled and not ignores_case(tmp_path):
+        # Where case counts, as on CI's Linux, no such file is there and it's never met: the
+        # changed block can't be opened under it.
+        pytest.skip("this filesystem tells case apart")
     test_tweaks.approved(tmp_path)
     run = assembly_run(tmp_path, DONE)
     odd = Need(
@@ -492,7 +532,8 @@ def test_a_need_spelling_the_changed_part_otherwise_is_read_again(
     run.send_back("sponsor", "Take the block.")
     assert run.drive().name == "met"
     reply = done_reply(run)["reply"]
-    assert f"`odd` (it names `{spelled}` through `..` or a link, or not as written" in reply
+    assert f"`odd` (it names `{spelled}` through `..` or a link, not as written once" in reply
+    assert "not as the folder spells it, or not there" in reply
     assert "- needs kept as read at round 1: `pair`" in reply
 
 
