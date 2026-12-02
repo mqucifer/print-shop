@@ -48,6 +48,11 @@ pointed there:
    (`choose`). Under a thin margin, every candidate stronger than the thin pass at what gives
    first in it is read though it's heavier than a pass without the margin, not only the first
    to take it (mqucifer/print-shop#440).
+8. **Passing defaults are given regions first** (mqucifer/print-shop#469). Where the defaults
+   pass without the margin, each place that keeps them from it (`limiting`: their worst under
+   each case) is targeted by a region there alone, read on the defaults, with the solid pass's
+   places; the lightest set of regions that gives each place the margin (`fixes`) may combine
+   into one candidate; and the whole part's settings are tried only where no region gives it.
 
 Nothing here runs Orca or `load`: it reads readings, as the loop gives them.
 """
@@ -79,11 +84,15 @@ __all__ = [
     "Step",
     "Strategy",
     "choose",
+    "fixes",
     "gives_first",
     "has_margin",
     "joint_of",
+    "limiting",
+    "on_defaults",
     "reaches",
     "read_order",
+    "same_place",
     "stronger_at",
     "thin",
     "unchecked_margin",
@@ -170,6 +179,10 @@ class GivesFirst:
     #: the solid pass's but of the other kind, skin for core or core for skin (`solid.
     #: disagreement`): the as-printed kind chooses what targets it there.
     printed_as: str = ""
+    #: A place that keeps passing defaults from the margin, their worst under one case
+    #: (`limiting`, mqucifer/print-shop#469): a region there targets it, and nothing else does,
+    #: so it never lets the whole part's settings or a turn through.
+    local: bool = False
 
     @property
     def settings(self) -> tuple[str, ...]:
@@ -196,8 +209,8 @@ class GivesFirst:
         """Whether the whole part's settings target it: its skin's or its core's, not a joint's.
         A place read from figures' worst points alone (each figure gives one) is targeted by the
         whole part's settings as well as a region there, as they don't say how far it reaches;
-        mqucifer/print-shop#379's places near the limit will."""
-        return bool(self.settings)
+        mqucifer/print-shop#379's places near the limit will. A local place's isn't."""
+        return bool(self.settings) and not self.local
 
     @property
     def region(self) -> bool:
@@ -206,8 +219,9 @@ class GivesFirst:
 
     @property
     def turned(self) -> bool:
-        """Whether a turn of the part targets it: across the layers at a joint or hole."""
-        return self.way == "across" and bool(self.joint)
+        """Whether a turn of the part targets it: across the layers at a joint or hole. A local
+        place's region is all that targets it."""
+        return self.way == "across" and bool(self.joint) and not self.local
 
     def at_place(self, region: Region, holds: Holds) -> bool:
         """Whether `region` is at its place: round its joint, by the joint's name, or holding its
@@ -250,6 +264,12 @@ class GivesFirst:
         return said
 
     def place_said(self) -> str:
+        if self.local:
+            where = (f"({_point(self.at)}) in its own axes" if self.at is not None
+                     else f"the joint {self.joint}")
+            if self.joint and self.at is not None:
+                where += f", at the joint {self.joint}"
+            return f"its worst under {self.case} at {where}, a place that keeps it from the margin"
         if self.solid:
             where = f"the joint {self.joint}" if self.joint and self.at is None else (
                 f"({_point(self.at)}) in its own axes" if self.at is not None else "no point")
@@ -287,6 +307,9 @@ class GivesFirst:
         if self.solid:
             where = (f"({_point(self.at)})" if self.at is not None else f"the joint {self.joint}")
             return f" at {where}, where the solid pass found it gives first under {self.case}"
+        if self.local:
+            where = (f"({_point(self.at)})" if self.at is not None else f"the joint {self.joint}")
+            return f" at {where}, where it gives first in {self.of} under {self.case}"
         return f", which gives first in {self.of}"
 
     def said(self) -> str:
@@ -304,7 +327,8 @@ class GivesFirst:
                 "place": self.place, "at": list(self.at) if self.at else None,
                 "joint": self.joint, "cell": self.cell, "part": self.part,
                 "solid": self.solid, "depth_mm": self.depth_mm, "face": self.face,
-                "skin_mm": self.skin_mm, "printed_as": self.printed_as, "said": self.said()}
+                "skin_mm": self.skin_mm, "printed_as": self.printed_as, "local": self.local,
+                "said": self.said()}
 
 
 def joint_of(name: str) -> str:
@@ -374,6 +398,115 @@ def reaches(region: Region, point: Point) -> bool:
         return all(low[a] - JOINT_REACH_MM <= point[a] <= high[a] + JOINT_REACH_MM
                    for a in range(3))
     return False
+
+
+# --------------------------------------------------------------------------
+# The places that keep passing defaults from the margin (mqucifer/print-shop#469)
+# --------------------------------------------------------------------------
+
+
+def _identity(point: Point) -> Point:
+    return point
+
+
+def _without_margin(figure: Figure, thin_margin: float) -> bool:
+    """Whether a figure keeps its pass from the margin the rule counts: over `1 - thin_margin`
+    of its limit, or below its tests' densities, which no test checks (`has_margin`)."""
+    return not math.isnan(figure.share) and (
+        figure.share > 1.0 - thin_margin + NOISE or figure.unchecked)
+
+
+def _local_place(of: str, case: str, figure: Figure, own: Callable[[Point], Point],
+                 joints: Sequence[Region], main: str,
+                 places: Mapping[str, tuple[Callable[[Point], Point], Sequence[Region]]]
+                 ) -> GivesFirst | None:
+    """A figure's place, as a local place (`limiting`): its point in its part's own axes, or its
+    joint; None where it has neither, as a case's own figure, which no region targets."""
+    to_own, joints = places.get(figure.name, (own, joints))
+    what = figure.kind or "need"
+    way = "" if figure.across is None else ("across" if figure.across else "along")
+    if what == "joint":
+        return GivesFirst(of, what, way, case, figure.share, "one", joint=figure.name, local=True)
+    if figure.where is None or len(figure.where) != 3:
+        return None
+    at = to_own((float(figure.where[0]), float(figure.where[1]), float(figure.where[2])))
+    point = (float(at[0]), float(at[1]), float(at[2]))
+    joint = next((r.name for r in joints if reaches(r, point)), "")
+    part = figure.name if figure.name and figure.name != main else ""
+    return GivesFirst(of, what, way, case, figure.share, "one" if joint else "unsure", point,
+                      joint, figure.cell if what == "core" else "", part, local=True)
+
+
+def same_place(a: GivesFirst, b: GivesFirst) -> bool:
+    """Whether two places are one: of one part and kind, at one joint or within `PLACE_MM`."""
+    if a.part != b.part or a.what != b.what:
+        return False
+    if a.joint and b.joint and joint_of(a.joint) == joint_of(b.joint):
+        return True
+    return a.at is not None and b.at is not None and math.dist(a.at, b.at) <= PLACE_MM
+
+
+def limiting(reading: Reading, own: Callable[[Point], Point] | None = None,
+             joints: Sequence[Region] = (), main: str = "",
+             places: Mapping[str, tuple[Callable[[Point], Point], Sequence[Region]]]
+             | None = None, thin_margin: float = THIN_MARGIN) -> list[GivesFirst]:
+    """Each place that keeps a pass from the margin the rule counts (mqucifer/print-shop#469):
+    under each case, its worst figure where that's over `1 - thin_margin` of its limit or below
+    its tests' densities, at its worst point taken to its part's own axes (or its joint), as
+    `gives_first` places it. A place under two cases is one place, the more loaded; a case's
+    worst with no point, as its own figure, has none. The most loaded first. Each is `local`:
+    a region there targets it, and nothing else does."""
+    found = []
+    for case in reading.cases:
+        worst = case.worst
+        if worst is None or not _without_margin(worst, thin_margin):
+            continue
+        place = _local_place(reading.candidate.name, case.case, worst, own or _identity, joints,
+                             main, places or {})
+        if place is not None:
+            found.append(place)
+    kept: list[GivesFirst] = []
+    for place in sorted(found, key=lambda p: -p.share):
+        if not any(same_place(place, k) for k in kept):
+            kept.append(place)
+    return kept
+
+
+def fixes(reading: Reading, place: GivesFirst, own: Callable[[Point], Point] | None = None,
+          main: str = "",
+          places: Mapping[str, tuple[Callable[[Point], Point], Sequence[Region]]] | None = None,
+          thin_margin: float = THIN_MARGIN) -> bool:
+    """Whether a pass gives a place the margin (mqucifer/print-shop#469): no figure of it under
+    any case, at that place (its joint, or a worst point within `PLACE_MM`), is over
+    `1 - thin_margin` of its limit or below its tests' densities. Its figures elsewhere are
+    other places'."""
+    if not reading.passes or not reading.answered:
+        return False
+    for case in reading.cases:
+        for figure in case.figures:
+            if not _without_margin(figure, thin_margin):
+                continue
+            if figure.kind == "joint":
+                if place.joint and joint_of(figure.name) == joint_of(place.joint):
+                    return False
+                continue
+            part = figure.name if figure.name and figure.name != main else ""
+            if place.at is None or part != place.part or figure.where is None \
+                    or len(figure.where) != 3:
+                continue
+            to_own = (places or {}).get(figure.name, (own or _identity, ()))[0]
+            at = to_own((float(figure.where[0]), float(figure.where[1]), float(figure.where[2])))
+            if math.dist(at, place.at) <= PLACE_MM:
+                return False
+    return True
+
+
+def on_defaults(candidate: Candidate, defaults: Settings, turn: tuple[float, float, float]
+                ) -> bool:
+    """Whether a candidate is the defaults plus regions (mqucifer/print-shop#469): it has
+    regions, and the part's own settings, its pose and its wall order are the defaults'."""
+    return bool(candidate.regions) and candidate.wall_sequence is None and all(
+        m.region is not None for m in moves(candidate, defaults, turn))
 
 
 # --------------------------------------------------------------------------
@@ -484,8 +617,10 @@ class Strategy:
                 f"where the lightest pass's margin is under {100 * self.thin_margin:g}%, a "
                 "stronger candidate that targets what gives first in it is read though it's "
                 "heavier, and so is a modifier at each place the solid pass found at "
-                f"{100 * self.modifier_at:g}% of its limit or more; and the recommendation is "
-                f"{self.rule()}")
+                f"{100 * self.modifier_at:g}% of its limit or more; where the defaults pass "
+                "without that margin, the defaults plus a region at each place that keeps them "
+                "from it are read first, and the whole part's settings only where no region "
+                f"gives it; and the recommendation is {self.rule()}")
 
     def rule(self) -> str:
         """The recommendation's rule, in words."""

@@ -287,6 +287,9 @@ def _choice(result: StudyResult, where: Path | None) -> list[str]:
            "The lightest pass and the pass with the most margin, and each pass between them, "
            f"side by side. The recommendation is {choice['rule']}: "
            f"{choice.get('chosen') or 'none'}, as {_escape(str(choice.get('why') or ''))}.", "",
+           # Where passing defaults were given regions first (mqucifer/print-shop#469).
+           *([f"What was tried, and why: {_escape(str(choice['tried']))}", ""]
+             if choice.get("tried") else []),
            "| | Candidate | Grams | Time | Worst figure | Margin | Modifiers | Orca project |",
            "|---|---|---|---|---|---|---|---|"]
     for option in options:
