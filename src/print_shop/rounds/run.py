@@ -67,6 +67,7 @@ from print_shop.rounds import (
     stuck,
     toolsets,
     transcript,
+    tweaks,
     unprintable,
 )
 from print_shop.rounds import request as forms
@@ -154,6 +155,7 @@ SAID_KINDS = {
     "answers": "answers",
     "pick": "pick",
     "fix_first": "fix-first",
+    "tweak": "tweak",
 }
 #: A round's opening where every need passed and a check of the harness's own didn't.
 OWN_CHECKS_DIDNT = "and the harness's own checks on the files to be printed didn't."
@@ -376,6 +378,15 @@ class State:
     # The call an assembly run with no needs settled was told to set them, 0 if never: it's said
     # once (`Limits.assembly_needs_by`, mqucifer/print-shop#444).
     needs_nudged: int = 0
+    # The open tweak of an approved part (`tweaks.py`, mqucifer/print-shop#451): who asked, what
+    # changes, its regions, the approval and decision it starts from with that ending, each part
+    # file as approved by what it holds and kept in `tweaks/n/before/`, the script, each bench
+    # need's reading and command at approval, and its stop for approval once asked. None
+    # outside a tweak. Each that ended, how, in `tweaks`; each approval a tweak's approval took
+    # the place of, in `superseded`.
+    tweak: dict[str, Any] | None = None
+    tweaks: list[dict[str, Any]] = field(default_factory=list)
+    superseded: list[dict[str, Any]] = field(default_factory=list)
 
 
 def repository_version() -> tuple[str, bool]:
@@ -930,7 +941,7 @@ class Run:
         if ending == MET:
             raise Refused("this run ended at `met`, from before approval was a stop")
         if ending == APPROVED:
-            raise Refused("this run is approved: only a send-back goes on from here")
+            raise Refused("this run is approved: only a send-back or a tweak goes on from here")
         if ending == CLOSED:
             raise Refused(_closed(self.state.name))
         stop = self.state.stop
@@ -1247,6 +1258,10 @@ class Run:
         decision = self.ledger.decided(self.state.name, int(stop["n"]), APPROVED, by, note.strip())
         self.state.stop = None
         said = {"approval": stop["n"], "by": by, "note": note.strip(), "decision": decision}
+        if self.state.tweak is not None:
+            # A tweak's stop: this approval takes the place of the one it started from
+            # (mqucifer/print-shop#451).
+            said.update(self._tweak_approved(int(stop["n"]), decision, by))
         return self._close(self.session._ended(Ending(APPROVED, said)))
 
     def close(self, by: str, note: str) -> Ending:
@@ -1263,6 +1278,10 @@ class Run:
         _who_decides(by, "--by")
         if not note.strip():
             raise Refused("a close needs its note: it's what the model's lessons start from")
+        if self.state.tweak is not None:
+            # A tweak is dropped, not the run: its approval stands (mqucifer/print-shop#451).
+            (self.folder / "stop").unlink(missing_ok=True)
+            return self._tweak_dropped(by, note.strip())
         stop = self.state.stop
         if stop:
             was: dict[str, Any] = {"name": stop["kind"], "said": {"n": stop["n"]}}
@@ -1486,6 +1505,220 @@ class Run:
         self._start_round()
         self.save()
         return [t for t in told if t]
+
+    def tweak(self, by: str, change: str, given: list[str]) -> list[str]:
+        """A short round that changes an approved part inside named regions only, from the run's
+        approved files and its build script, never from scratch (`tweaks.py`,
+        mqucifer/print-shop#451). The approval stands until the tweak's own is given, which then
+        supersedes it; it's never withdrawn by a tweak."""
+        ending = self.state.ending or {}
+        if self.state.tweak is not None:
+            raise Refused(f"a tweak is open already: {self.state.tweak['change'][:200]}")
+        if ending.get("name") != APPROVED:
+            was = ending.get("name") or "not ended"
+            raise Refused(f"a tweak is of an approved part: this run is {was}")
+        _who_decides(by, "--by")
+        if not change.strip():
+            raise Refused("a tweak needs its change: what changes, in words and figures")
+        said = ending.get("said") or {}
+        approval = int(said.get("approval") or self.state.approvals)
+        found = self.ledger.rows(
+            "SELECT round, part_rows, part_hashes FROM approvals WHERE run=? AND n=?",
+            self.state.name,
+            approval,
+        )
+        if not found:
+            raise Refused(f"approval {approval} isn't in the ledger, so its files aren't known")
+        round_n = int(found[0]["round"])
+        hashes: dict[str, str] = json.loads(found[0]["part_hashes"])
+        part = list(hashes)
+        try:
+            regions = tweaks.regions_read(given, part)
+        except ValueError as exc:
+            raise Refused(str(exc)) from exc
+        approved = self.folder / "rounds" / f"{round_n:03}"
+        judged = approved / "judged"
+        for name, sha in hashes.items():
+            kept = paths.inside(judged, name) if judged.is_dir() else None
+            if kept is None or not kept.is_file():
+                raise Refused(f"`{name}` as approved isn't kept in {judged}")
+            if paths.content_hash(name, kept.read_bytes()) != sha:
+                raise Refused(f"`{name}` in {judged} isn't what approval {approval} holds")
+        judgement = json.loads((approved / "judgement.json").read_text(encoding="utf-8"))
+        script = str(judgement["script"])
+        if not (self.work / script).is_file():
+            raise Refused(f"the approved script `{script}` isn't in {self.work}")
+        now_files = paths.snapshot(self.work)
+        moved = sorted(
+            name
+            for name in set(now_files) | set(self.state.last_files)
+            if now_files.get(name) != self.state.last_files.get(name)
+        )
+        if moved:
+            named = ", ".join(f"`{name}`" for name in moved[:8])
+            raise Refused(f"the work folder isn't as approved: {named} changed since")
+        followed = approved / "followed.json"
+        commands = json.loads(followed.read_text(encoding="utf-8")) if followed.is_file() else {}
+        readings: dict[str, dict[str, Any]] = {}
+        for one in judgement.get("readings") or []:
+            record = approved / "readings" / f"{one['need']}.json"
+            readings[str(one["need"])] = {
+                **one,
+                "record": json.loads(record.read_text(encoding="utf-8"))
+                if record.is_file()
+                else {},
+            }
+        n = len(self.state.tweaks) + 1
+        folder = self.folder / "tweaks" / str(n)
+        if folder.exists():
+            raise Refused(f"{folder} exists: a tweak's folder is made once")
+        # A region over its share of the part is the Sponsor's alone to ask for: a box round the
+        # whole part would hold nothing outside it.
+        measured = tweaks.shares(self.box, judged, part, regions, folder / "shares")
+        # A region that meets nothing of the part holds nothing to change, whoever asks.
+        astray = measured.outside(regions, part)
+        if astray:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise Refused("; ".join(astray))
+        shares, unread = measured.shares, measured.unread
+        limit = self.limits.tweak_region_share
+        large = []
+        for one in regions:
+            share = shares[one.name]
+            if share is None:
+                large.append(f"`{one.name}`'s share of the part couldn't be read: {unread}")
+            elif share > limit:
+                large.append(f"`{one.name}` is {share:.1%} of the part's volume")
+        if large and by != SPONSOR:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise Refused(
+                f"{'; '.join(large)}, where a region holds at most {limit:.0%} of it unless the "
+                f"Sponsor asks for it: --by {SPONSOR}"
+            )
+        for name in hashes:
+            target = folder / "before" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(judged / name, target)
+        # The work folder as approved, put back if the tweak is dropped.
+        paths.copy_plain(self.work, folder / "work")
+        (folder / "change.md").write_text(change.strip() + "\n", encoding="utf-8")
+        decision = said.get("decision")
+        self.state.tweak = {
+            "n": n,
+            "by": by,
+            "by_words": from_words(by),
+            "change": change.strip(),
+            "regions": [one.plain() for one in regions],
+            "shares": shares,
+            "approval": approval,
+            "decision": decision,
+            "round": round_n,
+            "approved_ending": ending,
+            "approved_files": dict(self.state.last_files),
+            "before": hashes,
+            "kept": f"tweaks/{n}/before",
+            "script": script,
+            "rows": json.loads(found[0]["part_rows"]),
+            "readings": readings,
+            "commands": commands,
+            "at_call": self.session.requests,
+        }
+        (folder / "tweak.json").write_text(
+            json.dumps({k: v for k, v in self.state.tweak.items() if k != "readings"}, indent=1),
+            encoding="utf-8",
+        )
+        self.ledger.tweak_started(
+            self.state.name,
+            n,
+            by=by,
+            at_call=self.session.requests,
+            change=change.strip(),
+            regions=[one.plain() for one in regions],
+            approval=approval,
+            decision=decision,
+            before=hashes,
+            script=script,
+        )
+        self._go_on()
+        self.session._record(
+            "tweak", n=n, by=by, approval=approval, regions=[one.plain() for one in regions]
+        )
+        changed = self._toolset_changed()
+        self.state.notes.append(change.strip())
+        self.state.notes_from.append(by)
+        message = tweaks.relayed(
+            picked_by_words(by), approval, change.strip(), regions, script
+        )
+        self._relay("tweak", by, change.strip(), message)
+        self._start_round()
+        self.save()
+        told = [
+            changed,
+            f"Tweak {n} of approval {approval}: only {', '.join(r.said() for r in regions)} may "
+            "change. The approval stands until the tweak's own is given.",
+        ]
+        return [t for t in told if t]
+
+    def _tweak_approved(self, approval: int, decision: int, by: str) -> dict[str, Any]:
+        """The tweak's stop approved: the approval it started from is superseded, and stands as
+        history, never withdrawn (mqucifer/print-shop#451)."""
+        tweak = self.state.tweak
+        assert tweak is not None
+        found = self.ledger.rows(
+            "SELECT part_hashes FROM approvals WHERE run=? AND n=?", self.state.name, approval
+        )
+        hashes = json.loads(found[0]["part_hashes"]) if found else {}
+        at = now()
+        old = tweak.get("decision")
+        if old is not None:
+            self.ledger.superseded(int(old), decision, int(tweak["n"]), at)
+        one = {
+            "approval": tweak["approval"],
+            "decision": old,
+            "by": approval,
+            "by_decision": decision,
+            "tweak": tweak["n"],
+            "at": at,
+        }
+        self.state.superseded.append(one)
+        self.session._record("approval_superseded", **one)
+        self.ledger.tweak_ended(
+            self.state.name,
+            int(tweak["n"]),
+            APPROVED,
+            by,
+            approval=approval,
+            decision=decision,
+            hashes=hashes,
+        )
+        self.state.tweaks.append(
+            {"n": tweak["n"], "ended": APPROVED, "approval": approval, "decision": decision}
+        )
+        self.state.tweak = None
+        return {"tweak": one["tweak"], "supersedes": old}
+
+    def _tweak_dropped(self, by: str, why: str) -> Ending:
+        """A close while a tweak is open drops the tweak: the work folder is put back as approved,
+        the tweaked one kept beside it, and the run is approved as it was, its approval standing.
+        Nothing of the part changes, and nothing is withdrawn."""
+        tweak = self.state.tweak
+        assert tweak is not None
+        folder = self.folder / "tweaks" / str(tweak["n"])
+        if self.work.exists():
+            shutil.move(self.work, folder / "work-dropped")
+        shutil.copytree(folder / "work", self.work, symlinks=True)
+        self.ledger.tweak_ended(self.state.name, int(tweak["n"]), "dropped", by, why)
+        self.state.tweaks.append(
+            {"n": tweak["n"], "ended": "dropped", "by": by, "why": why, "at": now()}
+        )
+        self.session._record("tweak_dropped", n=tweak["n"], by=by, why=why)
+        was = tweak["approved_ending"]
+        # As approved again, so a later tweak starts from it.
+        self.state.last_files = dict(tweak["approved_files"])
+        self.state.tweak = None
+        self.state.stop = None
+        said = {**(was.get("said") or {}), "tweak_dropped": tweak["n"]}
+        return self._close(Ending(str(was["name"]), said))
 
     def _withdraw(self, approval: int, by: str, why: str, sent_back: int) -> None:
         """A send-back after approval withdraws that approval: it doesn't stand as a success
@@ -1856,6 +2089,8 @@ class Run:
         standing = faults.standing_said(self._faults())
         if standing:
             self.session.say(standing)
+        if self.state.tweak:
+            self.session.say(tweaks.standing(self.state.tweak))
         listed = self._facts_listed()
         if listed:
             # The facts still to be marked against a person's word, listed beside it again.
@@ -2843,6 +3078,8 @@ class Run:
             self.failing_said() or NOTHING_FAILING,
             # The end checks' send-back, until they pass (mqucifer/print-shop#150).
             str((self.state.end_sent or {}).get("note") or ""),
+            # An open tweak's regions, until it's approved or dropped (mqucifer/print-shop#451).
+            tweaks.standing(self.state.tweak) if self.state.tweak else "",
             # Each fault that stands, and never a suggestion (mqucifer/print-shop#175).
             faults.standing_said(self._faults()),
             facts.block(self._facts(), facts.NONE_YET),
@@ -4011,6 +4248,33 @@ class Run:
             failing,
         )
 
+    def _tweak_part(self, part: list[str]) -> Judged | None:
+        """A tweak keeps the approved part's files, each held to its approved copy outside the
+        regions: `done` naming others is refused before anything runs."""
+        tweak = self.state.tweak
+        if tweak is None or set(part) == set(tweak["before"]):
+            return None
+        approved = list(tweak["before"])
+        left = [f"`{f}`" for f in approved if f not in part]
+        added = [f"`{f}`" for f in part if f not in approved]
+        reply = (
+            "Nothing was checked: a tweak keeps the approved part's files, "
+            f"{', '.join(f'`{f}`' for f in approved)}, each held to its approved copy outside "
+            "the regions."
+        )
+        if left:
+            reply += f" This `done` leaves out {', '.join(left)}."
+        if added:
+            reply += f" It names {', '.join(added)}, which wasn't approved."
+        return Judged("done", "failed", reply, "tweak_files")
+
+    def _tweak_check(self, folder: Path) -> tweaks.Check | None:
+        """The open tweak's part of this round's `done`, kept in the round's `tweak/`."""
+        if self.state.tweak is None:
+            return None
+        placing = getattr(self.box, "placing", None)
+        return tweaks.Check(self.state.tweak, self.folder, folder / "tweak", ASK_VIEWS, placing)
+
     def _done(self, args: dict[str, Any]) -> Judged:
         if not self.state.needs:
             reply = "There are no needs yet, so there's nothing to check it against: `needs` first."
@@ -4049,6 +4313,9 @@ class Run:
                 return Judged("done", "failed", given.too_few(), "assembly_too_few")
         self.state.assembly = assembly
         part = list(dict.fromkeys(name for row in rows for name in row["files"]))
+        tweak_wrong = self._tweak_part(part)
+        if tweak_wrong is not None:
+            return tweak_wrong
         self.state.part, self.state.part_at = part, self.session.requests
         looks = self._looks(args.get("looks"), part, "done")
         if isinstance(looks, Judged):
@@ -4127,6 +4394,9 @@ class Run:
             json.dumps({n.id: n.command for n in wanted if n.by == "bench"}, indent=1),
             encoding="utf-8",
         )
+        # A tweak's part is held to the approved one outside its regions first, and a bench
+        # need whose files didn't change keeps its reading (mqucifer/print-shop#451).
+        tweak_check = self._tweak_check(folder)
         judgement = judge.check(
             self.box,
             self.work,
@@ -4137,6 +4407,7 @@ class Run:
             part,
             on_bed,
             asks=self.folder / "asks",
+            tweak=tweak_check,
         )
         # The assembly as the clean run left it: placing the given parts, unchanged.
         if assembly is not None:
@@ -4343,6 +4614,8 @@ class Run:
                 steps=order.plain() if order is not None else None,
             )
         reply = self._said_of(judgement, wanted, met, standing, clashes)
+        if tweak_check is not None:
+            reply += "\n\n" + "\n".join(tweaks.said(tweak_check, wanted, judgement.readings))
         if assembly_wrong:
             reply += "\n" + assembly_wrong
         elif given is not None and judgement.met:
@@ -4388,6 +4661,13 @@ class Run:
         self.state.last_files = files
         self._write_record()
         detail: dict[str, Any] = {"round": n, "met": met, "code": judgement.code}
+        if judgement.outside is not None:
+            detail["outside"] = {
+                "held": judgement.outside_held,
+                "refused": tweak_check.outside.refused()
+                if tweak_check is not None and tweak_check.outside is not None
+                else [],
+            }
         if faults_standing:
             detail["faults_standing"] = [one.id for one in faults_standing]
         if joints_failed and skeleton is not None:
@@ -4416,6 +4696,7 @@ class Run:
                 "placed": placed_read,
                 "steps": order,
                 "joints": skeleton,
+                "tweak": tweak_check,
             }
             self.state.end_sent = None
             return self._stop_for_approval(
@@ -5092,6 +5373,9 @@ class Run:
             ),
             f"The sheet: {sheet}" if sheet else f"The sheet couldn't be made: {why_not}",
             "",
+            # A tweak's stop shows the change first: each region before and after, and what
+            # moved there (mqucifer/print-shop#451).
+            *self._tweak_at_stop(delivered.get("tweak"), folder, stop, wanted, judgement),
             "## What the model said",
             "",
             closing,
@@ -5205,6 +5489,7 @@ class Run:
             part_hashes=part_hashes,
             closing=closing,
             review={"folder": str(self.folder / "review"), **made},
+            tweak=self._tweak_row(part_hashes),
         )
         if given is not None:
             self.ledger.change(
@@ -5224,6 +5509,50 @@ class Run:
         if image and len(rows) <= SHOWN_ROWS:
             images = [(f"approvals/{n}/sheet.png", base64.b64encode(image).decode())]
         return Judged("done", "ok", reply, images=images, detail=detail, ending=Ending(MET, said))
+
+    def _tweak_at_stop(
+        self,
+        check: tweaks.Check | None,
+        folder: Path,
+        stop: Path,
+        wanted: list[Need],
+        judgement: judge.Judgement,
+    ) -> list[str]:
+        """A tweak's stop for approval: each region before and after, side by side as the
+        sheet's two rows, close up, with what changed there and outside, and which needs and
+        picks were kept. Nothing outside a tweak."""
+        if check is None or check.outside is None or self.state.tweak is None:
+            return []
+        self.state.tweak["stop"] = self.state.approvals
+        drawn = tweaks.pictures(
+            self.box,
+            check.outside,
+            check.regions,
+            self.folder / self.state.tweak["kept"],
+            folder / "judged",
+            stop / "tweak",
+            ASK_SIZE,
+        )
+        lines = tweaks.said(check, wanted, judgement.readings)
+        lines += ["", "Each region before and after, the approved part above and the tweak below:"]
+        for region, picture, why in drawn:
+            shown = str(picture) if picture else f"no picture, {why}"
+            lines.append(f"- `{region.name}`: {shown}")
+        return [*lines, ""]
+
+    def _tweak_row(self, hashes: dict[str, Any]) -> dict[str, Any] | None:
+        """What a stop asked in a tweak keeps in its approval row: the tweak, what changed, its
+        regions, the approval it started from and each file's new hash."""
+        tweak = self.state.tweak
+        if tweak is None:
+            return None
+        return {
+            "tweak": tweak["n"],
+            "change": tweak["change"],
+            "regions": tweak["regions"],
+            "of_approval": tweak["approval"],
+            "part_hashes": hashes,
+        }
 
     def _next_round(self, reply: str, detail: dict[str, Any]) -> Judged:
         n = self.state.round
@@ -5278,6 +5607,8 @@ class Run:
         met = judgement.met if met is None else met
         if met:
             opening = f"Round {n}: every need is met."
+        elif not judgement.outside_held:
+            opening = f"Round {n}: not met yet. {tweaks.OUTSIDE_CHANGED}"
         elif judgement.met:
             opening = (
                 f"Round {n}: not met yet. Every need passed, {OWN_CHECKS_DIDNT}"
@@ -5556,6 +5887,9 @@ class Run:
                 "sheet": hashlib.sha256(image).hexdigest() if sheet else None,
             },
             "sheet": sheet,
+            # What the sheet drew of the part, so a tweak can tell whether a pick's stop showed
+            # the region it changes (mqucifer/print-shop#451).
+            "shown": asdict(tweaks.shown_by(args, ASK_VIEWS)) if named else None,
             "bench_said": bench_said,
             "standing": [one.plain() for one in standing],
             "at_call": self.session.requests,
@@ -6031,6 +6365,7 @@ class Run:
             "holds": draft.get("holds") or [],
             "end_checks": draft.get("end_checks"),
             "held_checks": draft.get("held_checks") or [],
+            **({"shown": draft["shown"]} if draft.get("shown") else {}),
         }
         (folder / "asked.json").write_text(json.dumps(asked, indent=1), encoding="utf-8")
         options = draft.get("options") or []
@@ -6710,6 +7045,17 @@ def summarise(folder: Path) -> dict[str, Any]:
         # Each approval a send-back after it withdrew, with who and why
         # (mqucifer/print-shop#150): an approval listed here no longer stands.
         "approvals_withdrawn": state.get("withdrawn") or [],
+        # Each tweak of the approved part and how it ended, and each approval a tweak's approval
+        # took the place of, which stands as history (mqucifer/print-shop#451).
+        "tweaks": [
+            *(state.get("tweaks") or []),
+            *(
+                [{k: state["tweak"][k] for k in ("n", "approval", "change")} | {"ended": None}]
+                if state.get("tweak")
+                else []
+            ),
+        ],
+        "approvals_superseded": state.get("superseded") or [],
         "questions": state["questions"],
         "restarts": state["restarts"],
         # Every new conversation from the record, by why: `restarts` counts `context_full` alone.

@@ -36,7 +36,7 @@ import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from print_shop.bench import host
 from print_shop.bench.limits import ARITHMETIC
@@ -81,10 +81,20 @@ class Judgement:
     part_missing: list[str] = field(default_factory=list)
     # What the clean run left, each piece of geometry by what it holds.
     left: dict[str, str] = field(default_factory=dict)
+    # A tweak's part held to the approved one outside its regions (`tweaks.py`,
+    # mqucifer/print-shop#451): whether it held, and the reading. None outside a tweak, or where
+    # the clean run left nothing to hold.
+    outside: dict[str, Any] | None = None
+    outside_held: bool = True
 
     @property
     def met(self) -> bool:
-        return self.code == 0 and not self.part_missing and all(r.passed for r in self.readings)
+        return (
+            self.code == 0
+            and not self.part_missing
+            and self.outside_held
+            and all(r.passed for r in self.readings)
+        )
 
     def plain(self) -> dict[str, Any]:
         return {
@@ -95,6 +105,7 @@ class Judgement:
             "met": self.met,
             "part_missing": self.part_missing,
             "left": self.left,
+            **({"outside": self.outside} if self.outside is not None else {}),
             "tail": self.tail,
             "readings": [
                 {k: v for k, v in r.__dict__.items() if k not in ("text", "record")}
@@ -238,6 +249,41 @@ class ByGeometry:
 
     same: bool
     why: str
+    #: How it holds: by its geometry, or as a tweak's file changed only where its stop didn't
+    #: show (`tweaks.py`, mqucifer/print-shop#451).
+    how: str = "geometry"
+
+
+#: A file a tweak changed only inside its regions, which the pick's stop didn't show.
+BY_TWEAK = "tweak"
+
+
+class Held(Protocol):
+    """What a tweak's comparison outside its regions came to: whether it held, and the reading."""
+
+    @property
+    def held(self) -> bool: ...
+
+    def plain(self) -> dict[str, Any]: ...
+
+
+class Tweaking(Protocol):
+    """A tweak round's own part of `done` (`tweaks.Check`, mqucifer/print-shop#451): the part
+    held to the approved one outside the regions, a bench need whose files didn't change kept as
+    it read at approval, and a picked file changed only inside the regions held where the pick's
+    stop didn't show them."""
+
+    def compare(self, box: Box, judged: Path, left: dict[str, str]) -> Held: ...
+
+    def kept(self, need: Need, judged: Path, left: dict[str, str]) -> Reading | None: ...
+
+    def held(self, pick: dict[str, Any], left: dict[str, str]) -> dict[str, ByGeometry]: ...
+
+
+#: Each need's reading where the part changed outside a tweak's regions: nothing else is read.
+NOT_READ_OUTSIDE = (
+    "not read: the part changed outside the tweak's regions, so nothing else was read this round"
+)
 
 
 def _agree(was: float, now: float, by_size: bool) -> bool:
@@ -421,10 +467,13 @@ def eye_reading(
             "sheet answers"
         )
         return Reading(need.id, "eye", False, why)
-    held = [one.why for one in (geometry or {}).values() if one.same]
+    held = [one.why for one in (geometry or {}).values() if one.same and one.how != BY_TWEAK]
+    kept = [one.why for one in (geometry or {}).values() if one.same and one.how == BY_TWEAK]
     said = f"{who} picked {pick['pick']}: {reason}"
     if held:
         said += ". It holds by geometry: " + "; ".join(held)
+    if kept:
+        said += ". Kept for the tweak: " + "; ".join(kept)
     return Reading(need.id, "eye", True, said)
 
 
@@ -438,10 +487,13 @@ def check(
     part: list[str] | None = None,
     on_bed: dict[str, str] | None = None,
     asks: Path | None = None,
+    tweak: Tweaking | None = None,
 ) -> Judgement:
     """`done`, as the harness runs it. A script that fails leaves every bench need unread, and a
     part a clean run didn't leave isn't met, whatever the needs read. A bed need is read against
-    `done`'s `on_bed` (mqucifer/print-shop#73)."""
+    `done`'s `on_bed` (mqucifer/print-shop#73). In a tweak round the part is first held to the
+    approved one outside the tweak's regions, and where it changed there nothing else is read;
+    a bench need whose files didn't change keeps its reading (mqucifer/print-shop#451)."""
     judged = round_dir / "judged"
     judgement = run_clean(box, work, script, judged)
     judgement.part_missing = [
@@ -450,16 +502,26 @@ def check(
     (round_dir / "run.txt").write_text(judgement.tail, encoding="utf-8")
     # Before any check runs, as `panes` writes geometry of its own.
     judgement.left = geometry_hashes(judged)
+    if tweak is not None and judgement.code == 0 and not judgement.part_missing:
+        outside = tweak.compare(box, judged, judgement.left)
+        judgement.outside, judgement.outside_held = outside.plain(), outside.held
     # A picked file the clean run wrote differently, read for its geometry once a pick.
     compared: dict[tuple[Any, Any], dict[str, ByGeometry]] = {}
     for need in needs:
-        if need.by == "eye":
+        if not judgement.outside_held:
+            judgement.readings.append(Reading(need.id, need.by, False, NOT_READ_OUTSIDE))
+        elif need.by == "eye":
             pick = picks.get(need.id)
             geometry: dict[str, ByGeometry] = {}
             if pick is not None:
                 key = (pick.get("ask"), pick.get("pick"))
                 if key not in compared:
-                    compared[key] = by_geometry(box, pick, judgement.left, judged, asks)
+                    by_bytes = by_geometry(box, pick, judgement.left, judged, asks)
+                    # A file the same by its geometry holds so first; one that isn't may hold
+                    # as a tweak's, changed where the pick's stop didn't show.
+                    held = tweak.held(pick, judgement.left) if tweak is not None else {}
+                    same = {k: v for k, v in by_bytes.items() if v.same}
+                    compared[key] = {**by_bytes, **held, **same}
                 geometry = compared[key]
             judgement.readings.append(eye_reading(need, picks, judgement.left, part, geometry))
         elif need.by == BED:
@@ -468,7 +530,10 @@ def check(
             why = f"the script didn't finish from a clean start: exit {judgement.code}"
             judgement.readings.append(Reading(need.id, "bench", False, why))
         else:
-            judgement.readings.append(read_need(box, need, judged, round_dir / "readings"))
+            kept = tweak.kept(need, judged, judgement.left) if tweak is not None else None
+            judgement.readings.append(
+                kept if kept is not None else read_need(box, need, judged, round_dir / "readings")
+            )
     (round_dir / "judgement.json").write_text(
         json.dumps(judgement.plain(), indent=1), encoding="utf-8"
     )
