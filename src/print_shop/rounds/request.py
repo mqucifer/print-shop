@@ -7,7 +7,9 @@ A request is free text, with any of four headings of its own, a line each under 
     ## Non-negotiables    what mustn't change. Each line is covered by a need marked `fixed`,
                           quoted from the line.
     ## Kind               one word for the kind of object, such as `stained-glass`. Its toolset is
-                          mqucifer/print-shop#37's.
+                          mqucifer/print-shop#37's: a base kind's with a qualifier, as
+                          `furniture-assembly`, and `start` refuses a kind that names none
+                          (mqucifer/print-shop#445).
     ## Stops              what's shown to a person before the run goes on, in order, such as
                           "the 2D layout". Each is held until its `ask` has a pick.
 

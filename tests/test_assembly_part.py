@@ -534,7 +534,7 @@ def test_a_breakdown_naming_given_files_by_their_dash_joined_paths_is_an_assembl
 
 
 def test_a_request_of_the_assembly_kind_finishes_with_its_assembly(tmp_path: Path) -> None:
-    request = REQUEST.replace("## Stops", "## Kind\nassembly\n\n## Stops")
+    request = REQUEST.replace("## Stops", "## Kind\nfurniture-assembly\n\n## Stops")
     run = _run(
         tmp_path,
         BROKEN_DOWN_OWN,
@@ -553,7 +553,7 @@ def test_an_assembly_run_that_adds_a_part_holds_it_to_the_part_rules(
 ) -> None:
     """A run that adds a printed file names it beside the assembly, and it's read with every
     check, as on a marked run."""
-    request = REQUEST.replace("## Stops", "## Kind\nassembly\n\n## Stops")
+    request = REQUEST.replace("## Stops", "## Kind\nfurniture-assembly\n\n## Stops")
     run = _run(
         tmp_path,
         BROKEN_DOWN_OWN,

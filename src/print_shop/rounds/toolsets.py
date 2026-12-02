@@ -3,8 +3,11 @@ object (mqucifer/print-shop#37).
 
 The Sponsor, 2026-11-03: "not everything is going to be a stained glass print". So a check for
 one kind of object comes in that kind's toolset, and the core stays general. The request's
-`## Kind` names the kind, and a run with none has the core only. A run from before toolsets has
-every command, as it had then, and its needs are read as they were.
+`## Kind` names the kind, and a run with none has the core only. A kind may be a base kind with
+a qualifier, `furniture-assembly`, and takes the base kind's toolset; `start` refuses a kind that
+names no toolset, saying which do, so a run never finds mid-run it hasn't its kind's commands
+(mqucifer/print-shop#445). A run from before toolsets has every command, as it had then, and its
+needs are read as they were.
 
 **What a need measures.** Each bench need says what it's about, in `check.measures`, from its
 toolset's short list, and the harness checks that against its command. In all three stained-glass
@@ -71,9 +74,18 @@ class Toolset:
     def measure(self, name: str) -> Measure | None:
         return next((m for m in self.measures if m.name == name), None)
 
+    def line(self, asked: str | None = None) -> str:
+        """The toolset line `start` prints and the state keeps (mqucifer/print-shop#445): the
+        kind the request names, the toolset it takes, and its bench commands, so a person sees
+        before any call what the run can read."""
+        kind = f"`{asked.strip()}`" if asked and asked.strip() else "none"
+        title = self.title if self.title.startswith("the ") else f"the {self.title}"
+        return f"Kind {kind}: {title} toolset, bench commands {_listed(self.commands)}."
+
     def said(self, asked: str | None = None) -> str:
         """The line the start gives: which toolset, and what it adds to the core. `asked` is the
-        kind the request names, which may have no toolset of its own."""
+        kind the request names, which may have no toolset of its own, or be a base kind's with
+        a qualifier (`furniture-assembly`)."""
         if self.kind is None:
             own = (
                 f"The request's kind, {asked!r}, has no toolset of its own, so this run's "
@@ -85,8 +97,14 @@ class Toolset:
                 "request's `## Kind` adds a kind's own, where it has one: "
                 f"{', '.join(f'`{k}`' for k in KINDS)}."
             )
+        based = (
+            f"The request's kind, {asked!r}, is {self.title} with a qualifier, so "
+            if asked and key(asked) != self.kind
+            else ""
+        )
+        this = "this" if based else "This"
         return (
-            f"This run's toolset is {self.title}: the core's bench commands and "
+            f"{based}{this} run's toolset is {self.title}: the core's bench commands and "
             f"{_listed(self.added)}, and the `{self.skills[-1]}` skill, which says how to use "
             "them for this kind."
         )
@@ -349,13 +367,65 @@ def key(kind: str) -> str:
     return re.sub(r"[\s_]+", "-", kind.strip().casefold())
 
 
+def _based(kind: str) -> list[Toolset]:
+    """The toolsets a kind names: its own, or else each base kind's whose words it holds in
+    order, with a qualifier before or after, `furniture-assembly` furniture's
+    (mqucifer/print-shop#445). A kind that holds two kinds' words names both."""
+    said = key(kind)
+    own = KINDS.get(said)
+    if own is not None:
+        return [own]
+    words = said.split("-")
+    found = []
+    for base, toolset in KINDS.items():
+        wanted = str(base).split("-")
+        if any(words[at : at + len(wanted)] == wanted for at in range(len(words))):
+            found.append(toolset)
+    return found
+
+
+def base_of(kind: str | None) -> str | None:
+    """The base kind a kind qualifies, `furniture` for `furniture-assembly`, or None: for no
+    kind, a toolset's own kind, and a kind that names no one toolset. A run takes the base kind's
+    lessons as it takes its toolset (mqucifer/print-shop#445)."""
+    if kind is None or not kind.strip():
+        return None
+    found = _based(kind)
+    if len(found) == 1 and found[0].kind != key(kind):
+        return found[0].kind
+    return None
+
+
 def named(kind: str | None) -> Toolset:
-    """The toolset for a kind: its own, or the core for none and for a kind with none of its
-    own. A request's `## Kind` is the request's words, and a kind's lessons are given by it
-    whether or not it has a toolset, so a kind with none isn't refused: the start says so."""
+    """The toolset for a kind: its own, a base kind's it qualifies, or the core for none. A kind
+    that names no one toolset gets the core here, for a run started before `start` refused it
+    (`refusal`), which carries on as it began."""
     if kind is None or not kind.strip():
         return CORE
-    return KINDS.get(key(kind), CORE)
+    found = _based(kind)
+    return found[0] if len(found) == 1 else CORE
+
+
+def refusal(kind: str | None) -> str | None:
+    """Why `start` refuses a request's kind, or None: a kind that names no toolset, or two, would
+    run with the core and no kind's own commands, found only mid-run (mqucifer/print-shop#445,
+    a `furniture-assembly` run that couldn't call `load` or `fit-bed`). No kind is the core, as
+    the request means it."""
+    if kind is None or not kind.strip() or len(_based(kind)) == 1:
+        return None
+    found = _based(kind)
+    have = ", ".join(f"`{k}`" for k in KINDS)
+    if found:
+        why = f"names more than one kind's toolset, {_listed(tuple(str(t.kind) for t in found))}"
+    else:
+        why = "has no toolset"
+    own = tuple(c for t in KINDS.values() for c in t.added)
+    return (
+        f"the request's `## Kind`, `{kind.strip()}`, {why}, so it would get the core toolset, "
+        f"without any kind's own bench commands ({_listed(own)}). The kinds with a toolset are "
+        f"{have}, each also with a qualifier, such as `furniture-assembly`. Name one, or leave "
+        "`## Kind` out for the core"
+    )
 
 
 def of_run(kind: str | None, toolsets: bool) -> Toolset:

@@ -872,10 +872,8 @@ def features_named(request: str, part_kind: str | None = None) -> tuple[str, ...
     """The features a run's request names, by its words or its kind of part, in `FEATURES`'
     order."""
     words = _words_in(request)
-    kind = part_kind_of(part_kind)
-    return tuple(
-        f.name for f in FEATURES if words & f.words or (kind is not None and kind in f.part_kinds)
-    )
+    kinds = set(kinds_of(part_kind))
+    return tuple(f.name for f in FEATURES if words & f.words or kinds & f.part_kinds)
 
 
 def features_of(ledger: Readable, found: dict[str, Any]) -> tuple[str, ...]:
@@ -941,21 +939,45 @@ def _ordered(ledger: DesignLedger, found: Iterable[dict[str, Any]]) -> list[dict
     return sorted(found, key=lambda one: (*_rate(ledger, int(one["id"])), int(one["id"])))
 
 
-def _tiers(
-    ledger: DesignLedger, part_kind: str | None
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """A run's lessons to draw from: those for its kind of part, and the general ones."""
+def kinds_of(part_kind: str | None) -> tuple[str, ...]:
+    """The kinds of part whose lessons a run takes, in order: the base kind its kind qualifies,
+    then its own, `furniture` then `furniture-assembly`, as it takes the base kind's toolset
+    (mqucifer/print-shop#445). None for a run with no kind, which takes the general ones alone."""
     kind = part_kind_of(part_kind)
+    if kind is None or kind == GENERAL:
+        return ()
+    base = toolsets.base_of(kind)
+    return (base, kind) if base is not None else (kind,)
+
+
+def _tier(found: dict[str, Any], kinds: tuple[str, ...]) -> int:
+    """Where a lesson stands among a run's: its kinds' in their order, then the general ones;
+    any other kind's after them all."""
+    if is_general(found):
+        return len(kinds)
+    kind = part_kind_of(found.get("part_kind"))
+    return kinds.index(kind) if kind in kinds else len(kinds) + 1
+
+
+def _tiers(ledger: DesignLedger, part_kind: str | None) -> list[list[dict[str, Any]]]:
+    """A run's lessons to draw from: those for each of its kinds of part (`kinds_of`), the base
+    kind's first, and the general ones, which reach every start."""
+    kinds = kinds_of(part_kind)
     kept = kept_for_model(ledger)
-    mine = [k for k in kept if not is_general(k) and part_kind_of(k["part_kind"]) == kind]
-    return mine, [k for k in kept if is_general(k)]
+    tiers: list[list[dict[str, Any]]] = [[] for _ in range(len(kinds) + 1)]
+    for one in kept:
+        at = _tier(one, kinds)
+        if at <= len(kinds):
+            tiers[at].append(one)
+    return tiers
 
 
 def to_give(
     ledger: DesignLedger, part_kind: str | None = None, named: Iterable[str] | None = None
 ) -> list[dict[str, Any]]:
     """What a run's start draws from, in the order it takes them: each kept lesson for the model
-    whose text is still given, those for this kind of part first, then the general ones. In each,
+    whose text is still given, those for this kind of part first, a qualified kind's base kind's
+    before its own (`kinds_of`), then the general ones. In each,
     those about more of the features the request names first (`named`, `features_named`; the
     kind's own when none are given), then the best share of runs that used it (`_rate`), any that
     got in the way last, and the oldest first among equals. Each carries the features it's about,
@@ -981,15 +1003,12 @@ def shown(
     """The lessons a start gives, in the order it shows them: as a start showed them before
     mqucifer/print-shop#313, its kind's then general, in each the runs that used it most first,
     any that got in the way last, oldest first. So a ledger whose lessons all fit reads as it
-    did, and only which are given changes when they don't."""
-    kind = part_kind_of(part_kind)
-
-    def tier(one: dict[str, Any]) -> int:
-        return int(is_general(one) or part_kind_of(one["part_kind"]) != kind)
-
+    did, and only which are given changes when they don't. A qualified kind's base kind's come
+    before its own (`kinds_of`)."""
+    kinds = kinds_of(part_kind)
     return sorted(
         given,
-        key=lambda one: (tier(one), *_standing(ledger, int(one["id"])), int(one["id"])),
+        key=lambda one: (_tier(one, kinds), *_standing(ledger, int(one["id"])), int(one["id"])),
     )
 
 
@@ -1043,13 +1062,19 @@ def line(found: dict[str, Any]) -> str:
 
 def left_said(left: list[dict[str, Any]], part_kind: str | None = None) -> str:
     """What a start says of the lessons it left out: how many, and how to find them."""
-    kind = part_kind_of(part_kind)
+    kinds = kinds_of(part_kind)
     general = sum(is_general(one) for one in left)
-    mine = len(left) - general
-    counts = [f"{mine} for {kind} parts"] if mine else []
+    counts = []
+    for at, kind in enumerate(kinds):
+        mine = sum(_tier(one, kinds) == at for one in left)
+        counts += [f"{mine} for {kind} parts"] if mine else []
     counts += [f"{general} general"] if general else []
     one = len(left) == 1
-    yours = f"`{kind}`, or `general`" if kind not in (None, GENERAL) else "`general`, or a kind's"
+    yours = (
+        ", ".join(f"`{kind}`" for kind in kinds) + ", or `general`"
+        if kinds
+        else "`general`, or a kind's"
+    )
     long = [str(found["id"]) for found in left if found.get("too_long")]
     too_long = ""
     if long:

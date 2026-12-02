@@ -156,8 +156,9 @@ SAID_KINDS = {
 }
 #: A round's opening where every need passed and a check of the harness's own didn't.
 OWN_CHECKS_DIDNT = "and the harness's own checks on the files to be printed didn't."
-#: A request's `## Kind` word that makes its run an assembly run, `assembly` or
-#: `furniture-assembly` (mqucifer/print-shop#365).
+#: A request's `## Kind` word that makes its run an assembly run, as `furniture-assembly`
+#: (mqucifer/print-shop#365). `assembly` alone names no toolset, so `start` refuses it since
+#: mqucifer/print-shop#445; a run started with it before still reads as one.
 ASSEMBLY_KIND = "assembly"
 #: How much of a person's message the compaction note quotes, where it asks nothing.
 SAID_CHARS = 300
@@ -234,6 +235,14 @@ class State:
     # is false for a run from before them, which keeps every command it had.
     kind: str | None = None
     toolsets: bool = False
+    # The toolset line `start` printed: the kind, the toolset it took and its bench commands
+    # (mqucifer/print-shop#445). None for a run started before it.
+    toolset_line: str | None = None
+    # The toolset the conversation's first message was built with, by its kind, `core` for the
+    # core: None for a run started before it, read as that start read its kind. And the toolset
+    # the model was last told it has now, where that's another (mqucifer/print-shop#445).
+    start_toolset: str | None = None
+    toolset_told: str | None = None
     # The files the latest `done` named as the part, and the call it was at: a file it left out
     # has left the part, and a failing `thin` on it isn't said any more.
     part: list[str] | None = None
@@ -604,6 +613,15 @@ def _same_check(a: Need, b: Need) -> bool:
     ) and (a.file, a.side) == (b.file, b.side)
 
 
+def _toolset_key(toolset: toolsets.Toolset) -> str:
+    """A toolset as the state keeps it: its kind, or `core`."""
+    return toolset.kind or "core"
+
+
+def _backticked(names: tuple[str, ...]) -> str:
+    return ", ".join(f"`{n}`" for n in names)
+
+
 def _closed(name: str) -> str:
     return (
         "this run is closed: a person ended it without approving it. Nothing goes on from here "
@@ -702,6 +720,10 @@ class Run:
             form = forms.read(request)
         except forms.NotAForm as exc:
             raise Refused(str(exc)) from exc
+        # Said before anything is made, never found mid-run (mqucifer/print-shop#445).
+        wrong_kind = toolsets.refusal(form.kind)
+        if wrong_kind:
+            raise Refused(wrong_kind)
         for reference in references:
             if not reference.is_file():
                 raise Refused(f"there's no reference file {reference}")
@@ -734,6 +756,8 @@ class Run:
                 "at": run.limits.trim_reasoning_at,
                 "keep": run.limits.trim_keep,
             }
+        run.state.toolset_line = run.toolset.line(form.kind)
+        run.state.start_toolset = _toolset_key(run.toolset)
         run.tools.use(run.toolset)
         read = getattr(send, "effort", None)
         effort, effort_from = (
@@ -755,6 +779,7 @@ class Run:
                 "kind": run.toolset.kind,
                 "commands": list(run.toolset.commands),
                 "skills": list(run.toolset.skills),
+                "line": run.state.toolset_line,
             },
             reasoning_effort=effort,
             reasoning_effort_from=effort_from,
@@ -877,7 +902,7 @@ class Run:
             trim = run.state.trim_reasoning
             run.limits = replace(run.limits, trim_reasoning_at=trim["at"], trim_keep=trim["keep"])
             run.session.limits = run.limits
-        run.tools.use(run.toolset)
+        run.tools.use(run.toolset, run._start_toolset().required)
         run.session.restore()
         if not run.state.progress_files or run.state.progress_assemblies is None:
             run._progress_seed()
@@ -925,7 +950,7 @@ class Run:
             fault_told = picked.pop("told")
             arrived.append(("pick", picked["by"]))
         self._go_on()
-        told: list[str] = []
+        told: list[str] = [self._toolset_changed()]
         if reopen_needs:
             # A note from someone who decides opens the fixed needs, and so does a pick's
             # fix-first, which only someone who decides writes (mqucifer/print-shop#66).
@@ -1435,6 +1460,7 @@ class Run:
             # Before the note is kept, so the new conversation has it once: as the message
             # after its start.
             self._from_the_record(why=FRESH_SEND_BACK)
+        changed = self._toolset_changed()
         self.state.notes.append(note.strip())
         self.state.notes_from.append(by)
         message = _answer_with_facts(
@@ -1443,7 +1469,7 @@ class Run:
             note.strip(),
         )
         self._relay("send_back", by, note.strip(), message)
-        told = [self._reopen(by, True)] if reopen_needs else []
+        told = [changed, *([self._reopen(by, True)] if reopen_needs else [])]
         told.append(self._set_beside())
         told.append(self._facts_beside([("send_back", by)]))
         self._start_round()
@@ -1804,6 +1830,10 @@ class Run:
             {"role": "system", "content": prompt.SYSTEM},
             {"role": "user", "content": text},
         )
+        # The new start is built with the run's toolset, its required skills given whole.
+        if not self.toolset.legacy:
+            self.state.start_toolset = _toolset_key(self.toolset)
+            self.tools.in_start = frozenset(self.toolset.required)
         self._skills_given()
         sent = self.state.end_sent
         if sent and why == END_CHECKS:
@@ -1861,6 +1891,60 @@ class Run:
     def toolset(self) -> toolsets.Toolset:
         """The run's toolset: its kind's, the core with no kind, or every command from before."""
         return toolsets.of_run(self.state.kind, self.state.toolsets)
+
+    def _start_toolset(self) -> toolsets.Toolset:
+        """The toolset the conversation's first message was built with. A run started before
+        it was kept took its kind's own toolset, by its exact key, or else the core: a qualified
+        kind's base kind's came with mqucifer/print-shop#445."""
+        if not self.state.toolsets:
+            return toolsets.EVERY
+        kept = self.state.start_toolset
+        if kept is None:
+            return toolsets.KINDS.get(self.state.kind or "") or toolsets.CORE
+        return toolsets.KINDS.get(kept) or toolsets.CORE
+
+    def _toolset_changed(self) -> str:
+        """Where the run's toolset isn't the one its conversation's first message was built
+        with, said once to the model, and to whoever resumed it: a run started with a qualified
+        kind before mqucifer/print-shop#445, resumed onto its base kind's toolset. The first
+        message doesn't hold the new commands or the kind's skill, so the model is told them,
+        and `skill` gives the skill whole. A restart from the record builds a start with it."""
+        now, then = self.toolset, self._start_toolset()
+        if now.legacy or now is then or self.state.toolset_told == _toolset_key(now):
+            return ""
+        self.state.toolset_told = _toolset_key(now)
+        form = self._form()
+        asked = form.kind if form is not None else None
+        self.state.toolset_line = now.line(asked or self.state.kind)
+        added = tuple(c for c in now.commands if c not in then.commands)
+        gone = tuple(c for c in then.commands if c not in now.commands)
+        unread = tuple(s for s in now.required if s not in then.required)
+        said = [
+            f"Your toolset has changed since this conversation began: this run's is {now.title} "
+            f"now, where your first message said {then.title}."
+        ]
+        if added:
+            said.append(
+                f"It adds the bench commands {_backticked(added)}, in the `bench` tool's "
+                "description now."
+            )
+        if gone:
+            said.append(f"It hasn't {_backticked(gone)} any more.")
+        if unread:
+            said.append(
+                f"Its skill{'s' if len(unread) > 1 else ''} {_backticked(unread)}, which say how "
+                "to use them for this kind, aren't in your first message: read each whole with "
+                "`skill` before you go on."
+            )
+        self.session._record(
+            "toolset_changed", was=_toolset_key(then), now=_toolset_key(now), added=list(added)
+        )
+        self.session.say(" ".join(said))
+        given = f", and `skill` gives {_backticked(unread)} whole" if unread else ""
+        return (
+            f"The run's toolset changed since its conversation began, from {then.title}: "
+            f"{self.state.toolset_line} The model is told{given}."
+        )
 
     def save(self) -> None:
         _write_atomic(self.folder / "state.json", json.dumps(asdict(self.state), indent=1))

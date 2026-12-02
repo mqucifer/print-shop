@@ -39,7 +39,7 @@ A wall bracket for a small shelf, in PETG. It should look plain and sturdy.
   after the countersinks are cut.
 
 ## Kind
-bracket
+furniture-bracket
 
 ## Stops
 - the 2D profile of the arm
@@ -224,7 +224,7 @@ def test_a_request_in_the_set_form_gives_each_line_its_id() -> None:
         ("N1", "The arm is 120 mm long, from the wall to its tip."),
         ("N2", "The plate is at least 4 mm thick, measured after the countersinks are cut."),
     ]
-    assert form.kind == "bracket"
+    assert form.kind == "furniture-bracket"
     assert [(s.id, s.text) for s in form.stops] == [
         ("plan", request.PLAN_WHAT),
         ("S1", "the 2D profile of the arm"),
@@ -272,7 +272,7 @@ def test_the_first_message_names_each_line_and_stop_and_the_ledger_keeps_them(
     assert run.drive().name == "blocked"
     first = model.bodies[0]["messages"][1]["content"]
     assert "- `N2`: The plate is at least 4 mm thick" in first
-    assert "Its kind: `bracket`." in first
+    assert "Its kind: `furniture-bracket`." in first
     assert "- `S1`: the 2D profile of the arm" in first
     assert first.index("- `plan`:") < first.index("- `S1`:")
     assert "`breakdown`" in model.bodies[0]["messages"][0]["content"]
@@ -758,7 +758,7 @@ def test_the_requests_kind_picks_the_lessons_for_that_kind_of_part(tmp_path: Pat
     )
     for n in (general, bracket):
         lessons.accept(ledger, n, BY)
-    lessons.edit(ledger, bracket, BY, part_kind="bracket", why="only for brackets")
+    lessons.edit(ledger, bracket, BY, part_kind="furniture-bracket", why="only for brackets")
     for name, text in (("bracket", BRACKET), ("lamp", LAMP)):
         Run.start(tmp_path, name, text, [], Scripted(), sleep=lambda _: None)
     given = {
