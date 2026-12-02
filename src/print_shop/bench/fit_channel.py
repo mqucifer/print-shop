@@ -240,8 +240,8 @@ def _end(
     else:
         ring = math.pi * (outer**2 - inner**2)
         seat = ring - through.channel_cut(hole, inner, outer)
-        exact = _seat_exact(found, centre, out, inner, outer)
-        by_mesh = _seat_by_mesh(found["triangles"], centre, out, inner, outer)
+        exact = seat_exact(found, centre, out, inner, outer)
+        by_mesh = seat_by_mesh(found["triangles"], centre, out, inner, outer)
         seated = exact >= SEATED * seat
         end.update(ring_mm2=ring, seat_mm2=seat, bears_mm2=exact, bears_by_mesh_mm2=by_mesh,
                    seated=seated)  # fmt: skip
@@ -335,7 +335,7 @@ def _own(found: dict[str, Any], point: Any) -> np.ndarray:
     return np.asarray(found["turn"].T @ (np.asarray(point, dtype=float) - found["move"]))
 
 
-def _seat_exact(
+def seat_exact(
     found: dict[str, Any], centre: np.ndarray, out: np.ndarray, inner: float, outer: float
 ) -> float:
     """The part's flat faces at the wall, facing `out`, cut to the ring round the axis, by
@@ -360,7 +360,7 @@ def _seat_exact(
     return total
 
 
-def _seat_by_mesh(
+def seat_by_mesh(
     triangles: np.ndarray, centre: np.ndarray, out: np.ndarray, inner: float, outer: float
 ) -> float:
     """The fine mesh's triangles in the wall's plane, facing `out`, cut to the ring by Shapely."""

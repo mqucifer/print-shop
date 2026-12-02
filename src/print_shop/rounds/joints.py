@@ -36,7 +36,8 @@ part of the run's is another run's, and is listed.
 
 **What each comes to:**
 - *seats:* `fit-bed` read every bolt of it, and each fits: the nut in its pocket, or the bolt in
-  its channel, with each washer on its wall.
+  its channel, with each washer on its wall; and every other through joint's washers, under the
+  head and under a nut that isn't in a pocket, each whole on its seat (mqucifer/print-shop#457).
 - *doesn't seat:* a bolt that doesn't fit, or no seat where the skeleton puts it: `fit-bed`'s
   `NO ANSWER` on the joint, such as no hole or channel through the skeleton's point. `done` isn't
   met, naming the joint, the hardware and the room it lacks, with `fit-bed`'s own words.
@@ -44,8 +45,7 @@ part of the run's is another run's, and is listed.
   disagreed on the joint, or the skeleton's joint isn't one the bench can read. Neither a pass
   nor a fail, as `thin`'s no-answer is, and shown at the stop.
 - *not read:* the skeleton gives it no hardware, or hardware `fit-bed` reads nothing of: a bolt
-  into an insert, a through-bolt with neither `pocket` nor `channel`, or a pocket joint's head
-  side alone. So is the washer under a pocket joint's head, until mqucifer/print-shop#457.
+  into an insert.
 """
 
 from __future__ import annotations
@@ -101,8 +101,6 @@ PART_FIELDS = ("file", "at", "turn", "layers", "material")
 WHY_CHARS = 900
 #: The file a joint's reading is written to beside the run's assembly file, numbered.
 WRITTEN = ".skeleton-joint"
-#: Where the washer under a pocket joint's head will be read.
-HEAD_WASHER = "mqucifer/print-shop#457"
 
 
 @dataclass
@@ -349,13 +347,7 @@ def _hardware(entry: dict[str, Any]) -> str:
     if kind == "bolted":
         return (
             "it's a bolt into an insert, and `fit-bed` reads nothing of an insert's seat: only a "
-            "through-bolt's nut in its pocket, or its washers on a drop-in channel's walls"
-        )
-    if entry.get("pocket") is None and entry.get("channel") is None:
-        return (
-            "the skeleton gives this through-bolt neither a `pocket` for its nut nor a `channel`, "
-            "and `fit-bed` reads a through-bolt's hardware only in one of those: its washers and "
-            "its nut on plain faces aren't read"
+            "through-bolt's washers on their seats, its nut in its pocket, or its drop-in channel"
         )
     return ""
 
@@ -464,13 +456,6 @@ def _planned(
                 "parts meet at, so this run's side can't be read alone"
             )
             return joint, []
-        if entry.get("pocket") is not None and other == pair[1]:
-            joint.why = (
-                f"this run's side is the head's, and `{other}`, the nut's, is another run's: "
-                "`fit-bed` reads a pocket joint's nut, and the washer under its head isn't read "
-                f"until {HEAD_WASHER}"
-            )
-            return joint, []
         joint.alone = str(entry["meet"])
     try:
         bench_assembly._joint(stated, [sid for sid in pair if sides[sid]], one_sided=True)
@@ -554,7 +539,21 @@ def _fit_bed(
     joint.verdict = str(record.get("verdict") or reading.verdict or "")
     why = str(record.get("why") or reading.why)
     numbers = record.get("numbers") if isinstance(record.get("numbers"), dict) else {}
-    _judged(joint, why, numbers or {}, reading.stopped, bool(record))
+    _judged(joint, why, numbers or {}, reading.stopped, bool(record), tuple(parts))
+
+
+def readings(joint: Joint, present: tuple[str, ...]) -> list[str]:
+    """Under which of `fit-bed`'s numbers each bolt of a joint is read, with `present` its parts
+    that are there: a channel's under `channels`, its washers with it; otherwise each washer on
+    its seat under `washers` (mqucifer/print-shop#457), and where the nut's part is there and
+    the nut sits in a pocket, the pocket under `pockets`."""
+    if joint.given.get("channel") is not None:
+        return ["channels"]
+    head, nut = joint.between
+    pocketed = joint.given.get("pocket") is not None
+    found = ["pockets"] if pocketed and nut in present else []
+    # A washer under the head, and under the nut where it isn't in a pocket.
+    return found + ["washers"] * (head in present or (nut in present and not pocketed))
 
 
 def _judged(
@@ -563,15 +562,20 @@ def _judged(
     numbers: dict[str, Any],
     stopped: str = "",
     recorded: bool = True,
+    present: tuple[str, ...] | None = None,
 ) -> None:
-    """What a joint comes to from `fit-bed`'s answer on it: its pocket's or its channel's rows,
-    one a bolt, each with whether it fits. The bed's own reading of the parts isn't the joint's.
-    `stopped` says where the container itself was stopped, and `recorded` whether the bench
-    saved an answer at all: the bench's own failure is told by those and by the exception its
-    record names, never by its words."""
+    """What a joint comes to from `fit-bed`'s answer on it: its pocket's, its washers' or its
+    channel's rows, one a bolt for each, each with whether it fits. The bed's own reading of the
+    parts isn't the joint's. `stopped` says where the container itself was stopped, and
+    `recorded` whether the bench saved an answer at all: the bench's own failure is told by those
+    and by the exception its record names, never by its words. `present` are the joint's parts
+    read, both unless said."""
     said = why[:WHY_CHARS]
-    where = "channels" if joint.given.get("channel") is not None else "pockets"
-    rows = (numbers.get(where) or {}).get("+".join(joint.between))
+    name = "+".join(joint.between)
+    found = {
+        where: (numbers.get(where) or {}).get(name)
+        for where in readings(joint, joint.between if present is None else present)
+    }
     bolts = len(joint.given.get("at") or [])
     failed = stopped or (
         f"it failed with {numbers['exception']}" if isinstance(numbers.get("exception"), str)
@@ -604,15 +608,22 @@ def _judged(
         joint.status = UNSURE
         joint.why = f"`fit-bed`'s two methods disagree on it: {said}"
         return
-    if not isinstance(rows, list) or len(rows) != bolts:
-        joint.status = UNSURE
-        joint.why = f"`fit-bed` gave no reading of its {bolts} bolt(s) under `{where}`: {said}"
-        return
-    joint.bolts = [r for r in rows if isinstance(r, dict)]
+    for where, rows in found.items():
+        if not isinstance(rows, list) or len(rows) != bolts:
+            joint.status = UNSURE
+            joint.why = f"`fit-bed` gave no reading of its {bolts} bolt(s) under `{where}`: {said}"
+            return
+    # Each row kept with the reading it's from, as it's said by that.
+    joint.bolts = [
+        {**row, "reading": where}
+        for where, rows in found.items()
+        for row in rows or []
+        if isinstance(row, dict)
+    ]
     for row in joint.bolts:
         if row.get("fits") is True:
             continue
-        joint.lacks += _lacks(joint, row, where)
+        joint.lacks += _lacks(joint, row, row["reading"])
     alone = (
         f" This run's side alone, up to the plane the two parts meet at, {joint.alone}: the "
         "other is another run's"
@@ -624,7 +635,7 @@ def _judged(
         joint.why = "; ".join(joint.lacks) + f".{alone} `fit-bed` says: {said}"
     else:
         joint.status = SEATS
-        joint.why = "; ".join(_seated(joint, row, where) for row in joint.bolts) + (
+        joint.why = "; ".join(_seated(row, row["reading"]) for row in joint.bolts) + (
             f".{alone}" if alone else ""
         )
 
@@ -669,6 +680,8 @@ def _lacks(joint: Joint, row: dict[str, Any], where: str) -> list[str]:
                 f"the skeleton gives {stated:g}"
             )
         return found or [f"{at}: the nut {nut}'s pocket in `{part}` doesn't hold it"]
+    if where == "washers":
+        return _washers_lack(at, row) or [f"{at}: `fit-bed` reads its washers as not seated"]
     found = []
     washer = row.get("washer") or joint.given.get("washer")
     for end in row.get("ends") or []:
@@ -706,7 +719,37 @@ def _lacks(joint: Joint, row: dict[str, Any], where: str) -> list[str]:
     return found or [f"{at}: `fit-bed` reads its channel as not fitting"]
 
 
-def _seated(joint: Joint, row: dict[str, Any], where: str) -> str:
+def _washers_lack(at: str, row: dict[str, Any]) -> list[str]:
+    """Each washer of a bolt that isn't whole on its seat, with the area it lacks, in words
+    (mqucifer/print-shop#457)."""
+    found = []
+    washer = row.get("washer")
+    for end in row.get("ends") or []:
+        if end.get("seated") is not False:
+            continue
+        part, under, plane = end.get("part"), end.get("end"), end.get("plane")
+        size = _number(end.get("washer_mm"))
+        across = f", {size:g} mm across," if size is not None else ""
+        recess = f", {end['recess']}" if isinstance(end.get("recess"), str) else ""
+        seat, bears = _number(end.get("seat_mm2")), _number(end.get("bears_mm2"))
+        if seat is None or bears is None:
+            said = f"has nothing to bear on at {plane}: the hole is as wide as the washer"
+        elif bears <= 1e-6:
+            said = (
+                f"has no flat face square to the bolt to sit on, at the hole's end at {plane} or "
+                f"out from it, where it needs {seat:.2f} mm²: its seat isn't flat"
+            )
+        else:
+            said = (
+                f"bears on {bears:.2f} mm² of its seat at {plane}{recess}, where it needs "
+                f"{seat:.2f}: {seat - bears:.2f} mm² short. The {under}'s seat is narrower than "
+                "the washer, or not flat and square to the bolt"
+            )
+        found.append(f"{at}: the washer {washer}{across} under the {under} in `{part}` {said}")
+    return found
+
+
+def _seated(row: dict[str, Any], where: str) -> str:
     """A bolt whose hardware seats, in words."""
     at = f"the bolt at {_spot(row)}"
     if where == "pockets":
@@ -716,6 +759,14 @@ def _seated(joint: Joint, row: dict[str, Any], where: str) -> str:
             f"{across or 0:.3f} mm across its flats, {play or 0:.3f} mm of play a side as the "
             "skeleton gives"
         )
+    if where == "washers":
+        seats = ", and ".join(
+            f"under the {e.get('end')} in `{e.get('part')}` on "
+            f"{_number(e.get('bears_mm2')) or 0:.2f} mm² of its "
+            f"{_number(e.get('seat_mm2')) or 0:.2f}"
+            for e in row.get("ends") or []
+        )
+        return f"{at}: the washer {row.get('washer')} sits {seats}"
     seats = ", ".join(
         f"under the {e.get('wall')} in `{e.get('part')}` on {_number(e.get('bears_mm2')) or 0:.2f} "
         f"mm² of its {_number(e.get('seat_mm2')) or 0:.2f}"
@@ -774,17 +825,6 @@ def said(found: Read | None) -> list[str]:
     if found.unread:
         lines.append(f"- none read: {found.unread}.")
     lines += [_line(one) for one in joints]
-    heads = [
-        one.id
-        for one in joints
-        if one.status in (SEATS, DOESNT) and one.given.get("pocket") is not None
-    ]
-    if heads:
-        lines.append(
-            f"- not read, on {_ids_said(set(heads))}, each with its nut in a pocket: the washer "
-            "under the head, as `fit-bed` reads a washer's seat only on a channel's walls, until "
-            f"{HEAD_WASHER}."
-        )
     if found.skeleton and not found.unread and not found.refused and not found.joints:
         lines.append(
             "- none read: no joint of the skeleton's names a part the run's assembly file "
@@ -806,10 +846,11 @@ def at_stop(found: Read | None) -> list[str]:
         f"## {HEADING}",
         "",
         "The harness wrote each joint's parts, placed as the run's assembly file places them, "
-        "with the joint's hardware as the skeleton gives it, and read them with `fit-bed`: the "
-        "nut in its pocket, or the bolt in its channel with each washer on its wall, as an "
-        "assembly run reads them; this run's side alone, up to where the parts meet, where the "
-        "other part is another run's. It doesn't read the parts under load.",
+        "with the joint's hardware as the skeleton gives it, and read them with `fit-bed`: each "
+        "washer whole on its seat and the nut in its pocket, or the bolt in its channel with "
+        "each washer on its wall, as an assembly run reads them; this run's side alone, up to "
+        "where the parts meet, where the other part is another run's. It doesn't read the parts "
+        "under load.",
         "",
         *said(found),
         "",

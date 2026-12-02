@@ -505,7 +505,7 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "weight_kg",
         "yield_mpa",
     ),
-    "fit-bed": ("bed_mm", "channels", "parts", "pockets"),
+    "fit-bed": ("bed_mm", "channels", "parts", "pockets", "washers"),
 }
 
 
@@ -1300,6 +1300,39 @@ SHAPES: dict[str, dict[str, Any]] = {
                         "play_mm": NUMBER,
                         "stated_play_mm": NUMBER,
                         "turn_deg": NUMBER,
+                    }
+                )
+            )
+        ),
+        # Each bolt of a through joint not in a channel, and each washer on its seat at the far
+        # end of a part's hole (mqucifer/print-shop#457).
+        "washers": Keyed(
+            Rows(
+                Row(
+                    {
+                        "alone": TEXT,
+                        "at": XYZ,
+                        "bolt": TEXT,
+                        "ends": Rows(
+                            Row(
+                                {
+                                    "bears_by_mesh_mm2": NUMBER,
+                                    "bears_mm2": NUMBER,
+                                    "counterbore_mm": NUMBER,
+                                    "end": TEXT,
+                                    "hole_mm": NUMBER,
+                                    "part": TEXT,
+                                    "plane": TEXT,
+                                    "recess": TEXT,
+                                    "ring_mm2": NUMBER,
+                                    "seat_mm2": NUMBER,
+                                    "seated": FLAG,
+                                    "washer_mm": NUMBER,
+                                }
+                            )
+                        ),
+                        "fits": FLAG,
+                        "washer": TEXT,
                     }
                 )
             )

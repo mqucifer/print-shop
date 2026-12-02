@@ -43,6 +43,11 @@ one, `fit_channel.py` reads it in both parts: its round against the shank, each 
 and the nut bear on against the washer, its open side clear for the bolt to drop in, and its
 open side up as the part is laid on the bed. Laid any other way it needs support, and fails; a
 part that could lie either way up is laid with its channels up, where that side fits.
+
+**A washer's seat** (mqucifer/print-shop#457). Every other through joint's washers, under the
+head and under a nut that isn't in a pocket, are read on their seats by `fit_washer.py`: at the
+far end of each part's hole, on a face, in a counterbore or in a nut's slot, the part's flat
+faces there must take the washer's whole ring, flat and square to the bolt.
 """
 
 from __future__ import annotations
@@ -58,6 +63,7 @@ from . import through
 from .assembly import AXES, DIAMETER, Assembly, Joint, read
 from .faces import _flat_by_mesh, _flats, bore_rows, facing
 from .fit_channel import prefers, read_channels
+from .fit_washer import read_washers
 from .footprint import footprint
 from .limits import over, said
 from .report import NoAnswer, Report
@@ -303,7 +309,7 @@ def _pocket(
                 "through-bolt passes right through both parts, in a round or peaked hole in each"
             )
         holes.append(hole)
-    way = _way(joint, holes)
+    way = through.way(holes, joint.meet)
     if isinstance(way, str):
         raise NoAnswer(f"the through joint {joint.name}'s bolt at {spot}: {way}")
     one_side = holes[0] is None
@@ -424,19 +430,6 @@ def _pocket(
         return one
     report.line(f"{what}: {through.walls_said(found['facing'])}")
     return one
-
-
-def _way(joint: Joint, holes: list[dict[str, Any] | None]) -> dict[str, Any] | str:
-    """A bolt's way through both parts' holes, or, where one part isn't there, through the one
-    that is up to the plane the joint says they meet at (mqucifer/print-shop#450)."""
-    first, second = holes
-    if first is not None and second is not None:
-        return through.meet(first, second)
-    assert joint.meet is not None
-    k = 0 if first is not None else 1
-    found = holes[k]
-    assert found is not None
-    return through.alone(found, k, joint.meet)
 
 
 def _bores(
@@ -630,10 +623,11 @@ def run(args: Any, report: Report) -> None:
             )
     report.numbers["bed_mm"] = bed
     report.numbers["parts"] = saved
-    channels = 0
+    channels = washers = 0
     if assembly is not None:
         faces_of = _faces(assembly, Path(args.parts[0]).parent)
         _pockets(assembly, faces_of, report, fails, apart)
+        washers = read_washers(assembly, faces_of, report, fails, apart)
         sides_laid = {n: p.get("side") for n, p in saved.items()}
         channels = read_channels(assembly, faces_of, sides_laid, report, fails, apart)
     if apart:
@@ -647,6 +641,7 @@ def run(args: Any, report: Report) -> None:
             "OK",
             f"every part fits the bed, {size}: {laid}"
             + f"; and each of {pockets} nut's pocket(s) holds its nut by its flats" * bool(pockets)
+            + f"; and each of {washers} washer(s) sits flat and whole on its seat" * bool(washers)
             + (
                 f"; and each of {channels} bolt(s) in a drop-in channel drops in from its open "
                 "side, faces up as it's laid, and has its washers on its walls"

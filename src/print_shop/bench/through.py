@@ -541,6 +541,22 @@ def alone(hole: dict[str, Any], k: int, meet: tuple[str, float]) -> dict[str, An
     return {"axis": way, "meet": meets, "seats": seats, "lengths": lengths, "alone": k}
 
 
+def way(
+    holes: list[dict[str, Any] | None], plane: tuple[str, float] | None
+) -> dict[str, Any] | str:
+    """A bolt's way through both parts' holes, as `meet` gives it, or, where one part isn't
+    there, through the one that is up to `plane`, where the joint says the two meet, as `alone`
+    gives it (mqucifer/print-shop#450). Or why there's none."""
+    first, second = holes
+    if first is not None and second is not None:
+        return meet(first, second)
+    assert plane is not None
+    k = 0 if first is not None else 1
+    found = holes[k]
+    assert found is not None
+    return alone(found, k, plane)
+
+
 def _way(toward: Any) -> str:
     return ", ".join(f"{round(float(c), 6) + 0.0:.3g}" for c in toward)
 

@@ -7,7 +7,9 @@ the head and the nut. The slot is 8.3 mm across, which fits the bare M5 nut, 8 m
 flats, and not the washer, 10 mm across: the part is refused at `done`. Widened to 10.6 mm, it
 passes. And against it: the halves with no seat where the skeleton puts the bolt, the parts named
 otherwise than the skeleton's, a part the request gives the run left out, and `right` made alone,
-`left` another run's, read on its own side up to where the two meet.
+`left` another run's, read on its own side up to where the two meet. A pocket joint's washer under
+the head, and a plain through joint's at both ends, are read too (mqucifer/print-shop#457): a
+counterbore that takes the head and not its washer is refused, and widened, it seats.
 
 No Docker for most: a scripted model drives each run, and a box answers each bench command by its
 name with what the bench image gives on the planted halves (`bench_cases/planted_joint.py`), which
@@ -129,6 +131,56 @@ def fit_bed(bears: float, head: bool = True, name: str = "left+right") -> tuple[
 
 SLOT = fit_bed(34.18)
 WIDENED = fit_bed(40.618)
+#: An M5 washer's ring round a 5.5 mm hole, and what of it the rim of a counterbore 9.0 mm
+#: across holds, where it stops short of the floor.
+RING = 54.7815
+RIM = 14.9226
+SHORT_OF = "short of the floor of a counterbore 9.000 mm across, which it doesn't go into"
+#: The centre join as a pocket joint: the nut in a pocket in `right`, the head's washer on `left`.
+POCKETED = {**{k: v for k, v in CENTRE.items() if k != "channel"}, "pocket": 0.15}
+POCKET_ROW = {"at": [20, 15, 10], "nut": "m5-nut", "part": "right", "fits": True,
+              "across_flats_mm": 8.3, "play_mm": 0.15, "stated_play_mm": 0.15}  # fmt: skip
+
+
+def washer_end(
+    part: str, end: str, plane: str, bears: float, bored: float = 0.0, recess: str = ""
+) -> dict[str, Any]:
+    """One washer on its seat as `fit-bed` gives it (mqucifer/print-shop#457)."""
+    found: dict[str, Any] = {
+        "part": part,
+        "end": end,
+        "plane": plane,
+        "hole_mm": 5.5,
+        "washer_mm": 10.0,
+        "ring_mm2": RING,
+        "seat_mm2": RING,
+        "bears_mm2": bears,
+        "seated": bears >= 0.999 * RING,
+    }
+    found |= {"counterbore_mm": bored} if bored else {}
+    return found | ({"recess": recess} if recess else {})
+
+
+def seats(
+    *ends: dict[str, Any], name: str = "left+right", pocket: dict[str, Any] | None = None
+) -> tuple[str, Any]:
+    """`fit-bed`'s answer on a joint not in a channel: its washers on their seats, and where
+    `pocket` is given, its nut in its pocket."""
+    bolt: dict[str, Any] = {
+        "at": [20.0, 15.0, 10.0],
+        "bolt": "m5-8.8",
+        "washer": "m5-washer",
+        "ends": list(ends),
+    }
+    bolt["fits"] = all(e["seated"] for e in ends)
+    numbers: dict[str, Any] = {
+        "parts": {"left": {"fits": True}, "right": {"fits": True}},
+        "washers": {name: [bolt]},
+    }
+    if pocket is not None:
+        numbers["pockets"] = {name: [pocket]}
+    fits = bolt["fits"] and (pocket is None or pocket["fits"])
+    return ("OK" if fits else "FAIL", numbers)
 
 
 class Bench(Answers):
@@ -475,31 +527,34 @@ def test_a_joint_with_another_run_s_part_is_read_on_this_run_s_side_alone(tmp_pa
     ) in reply
 
 
-def test_another_run_s_joint_with_no_meet_or_only_a_pocket_s_head_is_said_as_not_read(
+def test_another_run_s_joint_with_no_meet_is_said_as_not_read_and_a_pocket_s_head_is_read(
     tmp_path: Path,
 ) -> None:
+    """With no `meet`, another run's joint isn't read. A pocket joint whose nut's part is
+    another run's is read on the head's side alone: the washer under the head
+    (mqucifer/print-shop#457)."""
     no_meet = {**CENTRE, "id": "rail", "between": ["rail", "right"]}
-    head = {
-        **{k: v for k, v in CENTRE.items() if k != "channel"},
-        "id": "post",
-        "between": ["right", "post"],
-        "pocket": 0.15,
-        "meet": "x=40",
-    }
+    head = {**POCKETED, "id": "post", "between": ["right", "post"], "meet": "x=40"}
     skeleton = {"parts": ["left", "right", "rail", "post"], "joints": [CENTRE, no_meet, head]}
-    run = started(tmp_path, skeleton, WIDENED)
-    assert run.drive().name == "met"
-    assert len(run.box.given) == 1  # type: ignore[attr-defined]
-    lines = stop_of(run)
+    alone = seats(washer_end("right", "head", "x=40", RIM, 9.0, SHORT_OF), name="right+post")
+    run = started(tmp_path, skeleton, WIDENED, alone)
+    assert run.drive().name == "blocked"
+    given = run.box.given  # type: ignore[attr-defined]
+    assert len(given) == 2 and given[1]["parts"] == [PARTS[1]]
+    reply = done_reply(run)["reply"]
     assert (
         "- `rail`, between `rail` and `right`, not read: `rail` is another run's, not placed by "
         "the run's assembly file `assembly.json`, and the skeleton gives the joint no `meet`"
-    ) in lines
+    ) in reply
+    assert "- `post`, between `right` and `post`, DOESN'T SEAT: `fit-bed --alone " in reply
     assert (
-        "- `post`, between `right` and `post`, not read: this run's side is the head's, and "
-        "`post`, the nut's, is another run's: `fit-bed` reads a pocket joint's nut, and the "
-        "washer under its head isn't read until mqucifer/print-shop#457."
-    ) in lines
+        "The bolt at (20, 15, 10): the washer m5-washer, 10 mm across, under the head in `right` "
+        "bears on 14.92 mm² of its seat at x=40, short of the floor of a counterbore 9.000 mm "
+        "across, which it doesn't go into, where it needs 54.78: 39.86 mm² short. The head's seat "
+        "is narrower than the washer, or not flat and square to the bolt"
+    ) in reply
+    assert "This run's side alone, up to the plane the two parts meet at, x=40" in reply
+    assert "#457" not in reply
 
 
 # Said as not read, and other runs'
@@ -512,7 +567,6 @@ def test_joints_with_no_hardware_are_said_as_not_read(tmp_path: Path) -> None:
         "joints": [
             CENTRE,
             {"id": "edge", "between": ["left", "right"], "kind": "touching"},
-            {**CENTRE, "id": "plain", "channel": None},
             {"id": "insert", "between": ["left", "right"], "kind": "bolted", "bolt": "m5-8.8",
              "insert": "m5-heat-set", "at": [[20, 15, 10]]},  # fmt: skip
             {**CENTRE, "id": "tile-leg", "between": ["tile", "leg"]},
@@ -527,24 +581,68 @@ def test_joints_with_no_hardware_are_said_as_not_read(tmp_path: Path) -> None:
         "- `edge`, between `left` and `right`, not read: the skeleton gives it no hardware: it's "
         "`touching`, so there's nothing for `fit-bed` to seat."
     ) in lines
-    assert "- `plain`, between `left` and `right`, not read: the skeleton gives this " in lines
     assert "- `insert`, between `left` and `right`, not read: it's a bolt into an insert" in lines
     assert lines.index("seats:") < lines.index("not read:"), "what was read comes first"
     assert "`tile-leg`" in lines.split("other runs' joints")[1]
 
 
-def test_a_pocket_joint_s_head_washer_is_said_as_not_read(tmp_path: Path) -> None:
-    pocket = {**{k: v for k, v in CENTRE.items() if k != "channel"}, "pocket": 0.15}
-    row = {"at": [20, 15, 10], "nut": "m5-nut", "part": "right", "fits": True,
-           "across_flats_mm": 8.3, "play_mm": 0.15, "stated_play_mm": 0.15}  # fmt: skip
-    run = started(tmp_path, {"joints": [pocket]}, ("OK", {"pockets": {"left+right": [row]}}))
+def test_a_pocket_joint_s_head_washer_is_read_with_its_nut(tmp_path: Path) -> None:
+    """mqucifer/print-shop#457: the nut in its pocket fits, and the washer under the head sits in
+    a counterbore 9.0 mm across that takes the head, not the washer: the joint doesn't seat,
+    naming the washer, its end and the area it lacks. Widened, it seats, with both said."""
+    short = seats(washer_end("left", "head", "x=0", RIM, 9.0, SHORT_OF), pocket=POCKET_ROW)
+    run = started(tmp_path / "narrow", {"joints": [POCKETED]}, short)
+    assert run.drive().name == "blocked"
+    done = done_reply(run)
+    assert done["detail"]["joints"]["failing"] == ["centre"]
+    reply = done["reply"]
+    assert reply.startswith(f"Round 1: not met yet. Every need passed, {joints.DIDNT}"), reply
+    assert (
+        "The bolt at (20, 15, 10): the washer m5-washer, 10 mm across, under the head in `left` "
+        "bears on 14.92 mm² of its seat at x=0, short of the floor of a counterbore 9.000 mm "
+        "across, which it doesn't go into, where it needs 54.78: 39.86 mm² short"
+    ) in reply
+    assert "the nut m5-nut" not in reply.split("DOESN'T SEAT")[1], "the nut fits"
+    whole = seats(washer_end("left", "head", "x=0", RING, 10.6), pocket=POCKET_ROW)
+    run = started(tmp_path / "wide", {"joints": [POCKETED]}, whole)
     assert run.drive().name == "met"
     lines = stop_of(run)
-    assert "- `centre`, between `left` and `right`, seats:" in lines
     assert (
-        "- not read, on `centre`, each with its nut in a pocket: the washer under the head, as "
-        "`fit-bed` reads a washer's seat only on a channel's walls, until mqucifer/print-shop#457."
+        "seats: `fit-bed .skeleton-joint-0.json` reads OK, the file it read kept as the round's "
+        "`joints/skeleton-joint-0.json`. The bolt at (20, 15, 10): the nut m5-nut goes into its "
+        "pocket in `right`, 8.300 mm across its flats, 0.150 mm of play a side as the skeleton "
+        "gives; the bolt at (20, 15, 10): the washer m5-washer sits under the head in `left` on "
+        "54.78 mm² of its 54.78."
     ) in lines
+    assert "not read" not in lines and "#457" not in lines
+
+
+def test_a_plain_through_joint_s_washers_are_read_at_both_ends(tmp_path: Path) -> None:
+    """With neither `pocket` nor `channel`, the nut is on a washer too, and both are read: the
+    nut's washer on the floor of a slot narrower than it doesn't seat. A reading that leaves
+    the washers out can't be told."""
+    plain = {k: v for k, v in CENTRE.items() if k != "channel"}
+    head = washer_end("left", "head", "x=0", RING)
+    slot = seats(head, washer_end("right", "nut", "x=40", 8.77))
+    run = started(tmp_path / "slot", {"joints": [plain]}, slot)
+    assert run.drive().name == "blocked"
+    reply = done_reply(run)["reply"]
+    assert (
+        "The bolt at (20, 15, 10): the washer m5-washer, 10 mm across, under the nut in `right` "
+        "bears on 8.77 mm² of its seat at x=40, where it needs 54.78: 46.01 mm² short"
+    ) in reply
+    assert "under the head" not in reply.split("DOESN'T SEAT")[1].split("`fit-bed` says")[0]
+    run = started(tmp_path / "face", {"joints": [plain]}, seats(head, {**head, "part": "right",
+                  "end": "nut", "plane": "x=40"}))  # fmt: skip
+    assert run.drive().name == "met"
+    assert (
+        "the washer m5-washer sits under the head in `left` on 54.78 mm² of its 54.78, and under "
+        "the nut in `right` on 54.78 mm² of its 54.78"
+    ) in stop_of(run)
+    run = started(tmp_path / "none", {"joints": [plain]}, WIDENED)
+    assert run.drive().name == "met"
+    assert "can't tell: `fit-bed .skeleton-joint-0.json` reads OK" in stop_of(run)
+    assert "gave no reading of its 1 bolt(s) under `washers`" in stop_of(run)
 
 
 # Where the skeleton is, and where there's none
@@ -729,12 +827,13 @@ def test_in_the_image_the_slot_for_a_bare_nut_is_refused_and_widened_passes(
 
 
 def read_in(halves: Path, where: Path, right: str, skeleton: dict[str, Any],
-            parts: list[dict[str, Any]]) -> joints.Read:  # fmt: skip
+            parts: list[dict[str, Any]], **made: str) -> joints.Read:  # fmt: skip
     """`joints.read` with the bench in its image, on the planted halves in a folder of their
-    own: `right` as the file `right.step`, placed as `parts` say."""
+    own: `right` as the file `right.step`, placed as `parts` say; or each planted file `made`
+    names as the file it's keyed by, such as `foot="foot-wide"`."""
     shutil.copytree(halves / "references", where / "references")
-    shutil.copy(where / "references" / "left.step", where / "left.step")
-    shutil.copy(where / "references" / f"{right}.step", where / "right.step")
+    for name, planted in (made or {"left": "left", "right": right}).items():
+        shutil.copy(where / "references" / f"{planted}.step", where / f"{name}.step")
     (where / "references" / "skeleton-v1.json").write_text(json.dumps(skeleton))
     (where / "assembly.json").write_text(json.dumps({"parts": parts}))
     files = [str(p["file"]) for p in parts]
@@ -773,6 +872,48 @@ def test_in_the_image_right_alone_is_read_on_its_own_side(halves: Path, tmp_path
     joint = found.joints[0]
     assert joint.status == joints.SEATS, joint.why
     assert "This run's side alone, up to the plane the two parts meet at, x=20" in joint.why
+
+
+#: A pocket joint between two plates (mqucifer/print-shop#457): the head under `foot`, in a
+#: counterbore, and the nut in a hex pocket in the top of `post`, 0.2 mm a side.
+POST = {"id": "post", "between": ["foot", "post"], "kind": "through", "bolt": "m5-8.8",
+        "nut": "m5-nut", "washer": "m5-washer", "at": [[20, 20, 8]], "pocket": 0.2}  # fmt: skip
+PLATES: list[dict[str, Any]] = [
+    {"name": "foot", "file": "foot.step", "layers": "z"},
+    {"name": "post", "file": "post.step", "at": [0, 0, 8], "layers": "z"},
+]
+
+
+@pytest.mark.bench
+def test_in_the_image_a_counterbore_that_takes_the_head_but_not_its_washer_doesn_t_seat(
+    halves: Path, tmp_path: Path
+) -> None:
+    """A counterbore 9.0 mm across takes an M5 hex head and not its 10 mm washer: the joint
+    doesn't seat, naming the washer, the head's end and the area it lacks, though the nut fits
+    its pocket. Widened to 10.6, it seats. `foot` alone, `post` another run's, reads the same
+    on the head's side up to where they meet."""
+    skeleton = {"parts": ["foot", "post"], "joints": [POST]}
+    for foot, status in (("foot-narrow", joints.DOESNT), ("foot-wide", joints.SEATS)):
+        found = read_in(halves, tmp_path / foot, "", skeleton, PLATES, foot=foot, post="post")
+        joint = found.joints[0]
+        assert joint.status == status, joint.why
+        assert [b["reading"] for b in joint.bolts] == ["pockets", "washers"]
+        assert joint.bolts[0]["fits"] is True, "the nut fits its pocket"
+        alone = {"parts": ["foot", "post"], "joints": [{**POST, "meet": "z=8"}]}
+        by_itself = read_in(halves, tmp_path / f"{foot}-alone", "", alone, PLATES[:1], foot=foot)
+        side = by_itself.joints[0]
+        assert side.status == status and side.command.startswith("fit-bed --alone "), side.why
+        assert [b["reading"] for b in side.bolts] == ["washers"]
+        if status == joints.DOESNT:
+            for one in (joint, side):
+                assert (
+                    "the washer m5-washer, 10 mm across, under the head in `foot` bears on 14.92 "
+                    f"mm² of its seat at z=0, {SHORT_OF}, where it needs 54.78: 39.86 mm² short"
+                ) in one.why
+            assert found.failed and by_itself.failed
+        else:
+            assert "under the head in `foot` on 54.78 mm² of its 54.78" in joint.why
+            assert not found.failed and not by_itself.failed
 
 
 @pytest.mark.bench
