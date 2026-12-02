@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -275,3 +276,185 @@ def test_a_core_is_read_at_its_own_nodes_never_averaged_with_its_skin_s() -> Non
     assert shared[1] > 1.9 * shared.mean()
     assert np.allclose(at[:, 4], 0.0), "the corner both share"
     assert len(NODES) == 10
+
+
+# --------------------------------------------------------------------------
+# Below the published tests: provisional rows (mqucifer/print-shop#473)
+# --------------------------------------------------------------------------
+
+#: The rows `BELOW` has, by pattern: rectilinear and grid from 10%, gyroid from 20% (the
+#: operator's call on mqucifer/print-shop#473).
+ROWS = {"rectilinear": [10, 15], "grid": [10, 15], "gyroid": [20, 25, 30, 35]}
+
+
+def _held(rows: tuple[infill.Below, ...]) -> None:
+    """Each row of the table held by its own standing: a provisional one is `lesser`'s,
+    rounded down at four figures, and says so; a measured one names the home test bed and its
+    day. Every pattern's rows are `ROWS`."""
+    for row in rows:
+        if row.standing == "provisional":
+            assert row.provisional and row.source == infill.PROVISIONAL
+            assert row.source == ("provisional: extrapolated below the published tests, to be "
+                                  "tuned by the home test bed")
+            found = infill.lesser(row.pattern, row.density_pct)
+            for figure in ("scale", "strain_share"):
+                assert getattr(row, figure) <= found[figure], (row, figure)
+                assert getattr(row, figure) == pytest.approx(found[figure], rel=1e-3)
+        else:
+            assert row.standing == "measured" and not row.provisional
+            assert re.fullmatch(r"home test bed, \d{4}-\d{2}-\d{2}", row.source), row
+    by = {p: sorted(r.density_pct for r in rows if r.pattern == p)
+          for p in {r.pattern for r in rows}}
+    assert by == ROWS
+
+
+def test_each_row_below_the_tests_is_held_by_its_standing() -> None:
+    _held(infill.BELOW)
+    assert all(r.standing == "provisional" for r in infill.BELOW), "none measured yet"
+
+
+def test_a_provisional_row_is_the_lesser_of_the_model_and_each_way_s_own_slope() -> None:
+    """Rectilinear at 10%: grid's ways, its 0° and 90° from Ben hadj Hassine's 40% on, E^1.99
+    and σ^2.20, and Alabdli's from 20%. Grid at 45° runs 78.0 to 403.0 MPa from 40 to 60%,
+    E^4.05, past ρ³: said, and not taken. The scale binds at 0°, under the model's 0.218, and
+    the strain share at 0°'s strength. Gyroid at 20% binds at 45°, E^2.89."""
+    found = infill.lesser("rectilinear", 10)
+    ways = {(w["source"], w["angle_deg"]): w for w in found["ways"]}
+    flat = ways[("ben-hadj-hassine-2024", 0)]
+    assert flat["modulus_power"] == pytest.approx(math.log(773.5 / 344.5) / math.log(1.5))
+    assert flat["modulus_power"] == pytest.approx(1.99, abs=0.005)
+    assert flat["strength_power"] == pytest.approx(2.20, abs=0.005)
+    steep = ways[("ben-hadj-hassine-2024", 45)]
+    assert steep["modulus_power"] == pytest.approx(math.log(403.0 / 78.0) / math.log(1.5))
+    assert steep["modulus_power"] > infill.STEEPEST and not steep["modulus_taken"]
+    assert steep["strength_taken"], "its strength's slope, 2.03, is taken"
+    assert found["scale"] == pytest.approx(flat["slope_modulus"] / flat["lines_share"])
+    assert found["scale"] < infill.scale("grid")
+    assert found["strain_share"] == pytest.approx(
+        flat["slope_strength"] / (found["scale"] * flat["lines_share"]))
+    assert found["strain_share"] < infill.strain_share("grid")
+    for way in found["ways"]:
+        read = found["scale"] * way["lines_share"]
+        assert read <= way["model_modulus"] + 1e-12
+        assert read * found["strain_share"] <= way["model_strength"] + 1e-12
+        if way["modulus_taken"]:
+            assert read <= way["slope_modulus"] + 1e-12
+        if way["strength_taken"]:
+            assert read * found["strain_share"] <= way["slope_strength"] + 1e-12
+    gyroid = infill.lesser("gyroid", 20)
+    (bound,) = [w for w in gyroid["ways"]
+                if gyroid["scale"] == pytest.approx(w["slope_modulus"] / w["lines_share"])]
+    assert bound["angle_deg"] == 45 and bound["modulus_power"] == pytest.approx(2.89, abs=0.005)
+    assert all(w["modulus_taken"] for w in gyroid["ways"])
+
+
+def test_a_15_percent_rectilinear_core_is_provisional_and_counted() -> None:
+    """Rectilinear at 15%, below the 20% its tests reach: read by its row from 15%, said
+    provisional, and not unchecked, so the study counts its margin. Its stiffness is its lines'
+    at that density at the row's share."""
+    found = core("rectilinear", 15)
+    said = found.said()
+    (row,) = [r for r in infill.BELOW if (r.pattern, r.density_pct) == ("rectilinear", 15)]
+    assert infill.standing("rectilinear", 15) == "provisional"
+    assert said["provisional"] and not said["unchecked"] and said["standing"] == "provisional"
+    assert said["row"] == {"density_pct": 15, "source": infill.PROVISIONAL}
+    assert said["said"].endswith(f"below the 20% the published tests reach, {infill.PROVISIONAL} "
+                                 "(its row from 15%)")
+    assert found.scale == row.scale and found.strain_share == row.strain_share
+    assert found.strain_share < infill.strain_share("grid"), "the lesser, at 0°'s strength"
+    assert np.allclose(found.stiffness(UP, FIRST, SECOND), row.scale * infill.lines_stiffness(
+        "rectilinear", 15, 0.0, PETG.modulus_mpa, PETG.poisson, UP, FIRST, SECOND))
+    # Between rows, the row at or under it: 17.5% reads by 15%'s, 12% by 10%'s.
+    assert infill.below("rectilinear", 17.5).density_pct == 15  # type: ignore[union-attr]
+    assert infill.below("rectilinear", 12).density_pct == 10  # type: ignore[union-attr]
+    assert infill.below("gyroid", 39).density_pct == 35  # type: ignore[union-attr]
+
+
+def test_a_core_under_its_first_row_or_with_no_row_stays_unchecked() -> None:
+    """At 5%, under `LEAST`, no row reads it: unchecked, as before, and `load` refuses it
+    (`test_a_pattern_or_density_no_test_reads_is_refused`). Gyroid's rows start at 20%, so at
+    10 and 15% it's unchecked; triangles and zigzag have no rows, so at 15% they're unchecked
+    too."""
+    low = infill.Core("rectilinear", 5.0, 0.0, PETG.modulus_mpa, PETG.poisson, PETG.across_pct)
+    said = low.said()
+    assert infill.standing("rectilinear", 5) == "unchecked" and infill.below("rectilinear", 5) \
+        is None
+    assert said["unchecked"] and not said["provisional"] and said["row"] is None
+    assert said["said"].endswith("below the 20% the published tests reach, unchecked")
+    assert low.scale == infill.scale("grid")
+    for pattern, density in (("gyroid", 15), ("gyroid", 10), ("triangles", 15), ("zigzag", 15)):
+        assert infill.standing(pattern, density) == "unchecked", (pattern, density)
+        said = core(pattern, density).said()
+        assert said["unchecked"] and not said["provisional"]
+    assert core("gyroid", 15).scale == infill.scale("gyroid")
+
+
+@pytest.mark.parametrize(("pattern", "density"), [("rectilinear", 20), ("grid", 20),
+                                                   ("grid", 40), ("gyroid", 40), ("gyroid", 60)])
+def test_a_core_at_its_published_tests_reads_as_before(pattern: str, density: float) -> None:
+    """From where its tests begin no row is read: its figures are its tests' least share, as
+    they were, and it says neither provisional nor unchecked."""
+    found = core(pattern, density)
+    said = found.said()
+    tested = infill.TESTED_AS[pattern]
+    assert infill.below(pattern, density) is None and said["standing"] == "published"
+    assert found.scale == infill.scale(tested)
+    assert found.strain_share == infill.strain_share(tested)
+    assert not said["unchecked"] and not said["provisional"] and said["row"] is None
+    assert "provisional" not in said["said"] and "unchecked" not in said["said"]
+
+
+def test_a_measured_row_takes_a_provisional_one_s_place_by_one_data_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The home test bed's row in place of 15% rectilinear's, one row of the table changed: the
+    table still holds (`_held`), its figures are read, its source said, and it's neither
+    provisional nor unchecked. The other rows stand."""
+    measured = infill.Below("rectilinear", 15, 0.25, 0.5, "measured",
+                            "home test bed, 2027-01-04")
+    swapped = tuple(measured if (r.pattern, r.density_pct) == ("rectilinear", 15) else r
+                    for r in infill.BELOW)
+    _held(swapped)
+    monkeypatch.setattr(infill, "BELOW", swapped)
+    found = core("rectilinear", 15)
+    said = found.said()
+    assert found.scale == 0.25 and found.strain_share == 0.5
+    assert said["standing"] == "measured" and not said["provisional"] and not said["unchecked"]
+    assert "measured from 15%, home test bed, 2027-01-04" in said["said"]
+    assert "provisional" not in said["said"]
+    assert core("rectilinear", 10).said()["provisional"]
+    assert core("grid", 15).said()["provisional"]
+
+
+@pytest.mark.parametrize(("row", "says"), [
+    (("rectilinear", 15, 0.25, 0.5, "measured", "home testbed, 2027-01-04"), "home test bed"),
+    (("rectilinear", 15, 0.25, 0.5, "measured", "home test bed, 2027-13-04"), "home test bed"),
+    (("rectilinear", 15, 0.25, 0.5, "measured", "home test bed"), "home test bed"),
+    (("rectilinear", 15, 0.25, 0.5, "provisional", "home test bed, 2027-01-04"),
+     "provisional row's source"),
+    (("rectilinear", 15, 0.25, 0.5, "checked", infill.PROVISIONAL), "provisional or measured"),
+    (("rectilinear", 20, 0.25, 0.5, "measured", "home test bed, 2027-01-04"),
+     "published tests begin"),
+    (("gyroid", 5, 0.25, 0.5, "provisional", infill.PROVISIONAL), "from 10%"),
+    (("rectilinear", 15, 1.5, 0.5, "measured", "home test bed, 2027-01-04"), "shares"),
+    (("honeycomb", 15, 0.25, 0.5, "measured", "home test bed, 2027-01-04"), "no pattern"),
+])
+def test_a_row_that_isn_t_provisional_or_measured_as_said_is_refused(
+    row: tuple[Any, ...], says: str,
+) -> None:
+    """A typo in a measured row's source, a standing that's neither, or a row at or past where
+    its tests begin (a measurement there doesn't go in `BELOW`) is refused as the table's
+    read, never taken as checked."""
+    with pytest.raises(ValueError, match=says):
+        infill.Below(*row)
+
+
+def test_docs_bench_md_gives_each_row_as_the_table_has_it() -> None:
+    """`docs/bench.md`'s table of the rows below the tests says each row's figures as `BELOW`
+    has them, so the two can't part."""
+    text = (Path(__file__).parent.parent / "docs" / "bench.md").read_text()
+    for row in infill.BELOW:
+        (line,) = [t for t in text.splitlines()
+                   if t.strip().startswith(f"| {row.pattern} {row.density_pct:g}% |")]
+        assert line.rstrip().endswith(
+            f"| scale {row.scale:.4g}, strain share {row.strain_share:.4g} |"), line

@@ -5818,6 +5818,9 @@ def _as_printed(assembly: Assembly, report: Report, printed: dict[str, list[dict
     reach = "; ".join(
         f"{p} from {infill.checked_from(p):g}%, "
         f"set by {infill.set_by(infill.TESTED_AS[p])['source']}"
+        + (f", and from {min(r.density_pct for r in rows):g}% by rows below it "
+           f"(`infill.BELOW`), {', '.join(sorted({r.source for r in rows}))}"
+           if (rows := [r for r in infill.BELOW if r.pattern == p]) else "")
         for p in patterns
     )
     report.line(
@@ -5829,7 +5832,9 @@ def _as_printed(assembly: Assembly, report: Report, printed: dict[str, list[dict
         "2026, Polymers 18:2299 (PETG grid, 20 to 60%), its strain as a share of the solid's "
         "those tests took, at the least; and under each published test of a skin round a core "
         "as an upper bound (`infill.BOUNDS`, docs/bench.md). Checked by them: "
-        f"{reach}; below that no test checks them, and none goes past {infill.MOST:g}%"
+        f"{reach}; below that no test checks them, and none goes past {infill.MOST:g}%. "
+        "Each core says what it rests on as its `standing`: published, provisional, measured or "
+        "unchecked"
     )
     report.note(
         "the infill's figures are published tests of PLA, ABS and PETG, as shares of their "
