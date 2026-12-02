@@ -34,12 +34,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from print_shop.bench.job import HERE
 from print_shop.env import refused
 from print_shop.study.candidate import DEFAULTS
-from print_shop.study.reading import Figure
+from print_shop.study.reading import NO_HOST, NO_ROOM, Figure
 
-__all__ = ["README", "REVIEW_DIR", "REVIEW_FILE", "Files", "find", "notice", "put_out",
-           "readme", "standing", "to_send"]
+__all__ = ["README", "REVIEW_DIR", "REVIEW_FILE", "Files", "failed_reads", "find", "notice",
+           "put_out", "readme", "standing", "to_send"]
 
 #: Where a finished study is put out for the person to review: under `~/print-shop`, never in a
 #: repository, as it holds the Sponsor's part files.
@@ -290,6 +291,7 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
                 f"{how} Nothing is put out to print; another candidate can still be sent with "
                 f"`uv run python scripts/settings_study.py send {study_id} --candidate NAME`.", ""]
 
+    out += failed_reads(plain)
     out += _choice(plain, study, folder)
     out += ["## Predicted, under each load case", ""]
     cases = (chosen or {}).get("cases") or []
@@ -318,6 +320,74 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
     out += ["", "## What the study couldn't say", ""]
     out += [f"- {line}" for line in _unsaid(plain, chosen)] or ["- Nothing beyond study.md."]
     return "\n".join(out) + "\n"
+
+
+#: The verdict of a read that ran and gave no answer, `load`'s own; and the solid pass's for a
+#: case no host took, never run.
+NO_ANSWER, NOT_READ = "NO ANSWER", "NOT READ"
+#: Where a read's record names no host.
+UNNAMED = "a host it doesn't name"
+#: The most of each kind of failure said, the rest counted.
+FAILURES_SAID = 3
+
+
+def _counted(items: list[str]) -> list[str]:
+    """Each distinct line once, in the order first met, with how many there were where more
+    than one: at most `FAILURES_SAID`, then how many more."""
+    counts: dict[str, int] = {}
+    for item in items:
+        counts[item] = counts.get(item, 0) + 1
+    said = [f"{n} × {item}" if n > 1 else item for item, n in counts.items()]
+    more = len(said) - FAILURES_SAID
+    return said[:FAILURES_SAID] + ([f"and {more} more of other kinds"] if more > 0 else [])
+
+
+def failed_reads(plain: dict[str, Any]) -> list[str]:
+    """Where most of the study's reads under its load cases failed, a section saying so
+    plainly (mqucifer/print-shop#467): how many ran, here and on which host, how each that gave
+    no answer ended, its exit where it saved no reply, and the candidates whose reads found no
+    host; and where its reads went, as the budget line says, any host that took no more with
+    it. A study that recommended none for this has its reads to blame, not its candidates.
+    Nothing where most of them answered."""
+    readings = plain.get("readings") or ()
+    solid = list((plain.get("solid") or {}).get("cases") or ())
+    cases = solid + [c for r in readings for c in r.get("cases") or () if not c.get("reused")]
+    ran = [c for c in cases if c.get("verdict") != NOT_READ]
+    unanswered = [c for c in ran if c.get("verdict") == NO_ANSWER]
+    # Not run: a solid pass's case no host took, and each case of a candidate whose reads none
+    # took, as its reading keeps only the first case's why and none of its cases
+    # (`loop.read_candidate`): counted by the study's cases, else the most any read has.
+    each = len(plain.get("cases") or ()) or max(
+        [len(solid), *(len(r.get("cases") or ()) for r in readings), 1])
+    # Each said once: a solid pass's case, and a candidate's reads with its first case's why.
+    unrun = [f"not run: {c.get('why') or 'no host took it'}" for c in cases
+             if c.get("verdict") == NOT_READ]
+    untaken = [str(r["error"]) for r in readings
+               if str(r.get("error") or "").startswith((NO_HOST, NO_ROOM))]
+    unrun += [f"a candidate's {each} reads not run: {why}" if each > 1 else f"not run: {why}"
+              for why in untaken]
+    unrun_count = len(unrun) - len(untaken) + each * len(untaken)
+    answered = len(ran) - len(unanswered)
+    if len(unanswered) + unrun_count <= answered:
+        return []
+    hosts: dict[str, int] = {}
+    for case in ran:
+        where = str(case.get("host") or UNNAMED)
+        hosts[where] = hosts.get(where, 0) + 1
+    on = ", ".join(f"{n} here" if h == HERE else f"{n} on {h}" for h, n in hosts.items())
+    out = ["## Most of its reads failed", "",
+           f"Of its reads under its load cases, {len(ran)} ran" + (f" ({on})" if on else "")
+           + f": {answered} answered, and {len(unanswered)} gave {NO_ANSWER}."
+           + (f" {unrun_count} more weren't run, as no host took them." if unrun else "")
+           + " What the study ended with rests on reads that failed, not on candidates that "
+           "did.", ""]
+    out += [f"- {line}" for line in _counted(
+        [f"{NO_ANSWER} on {c.get('host') or UNNAMED}: {c.get('why') or 'no why given'}"[:400]
+         for c in unanswered])]
+    out += [f"- {line}" for line in _counted([line[:400] for line in unrun])]
+    if plain.get("budget"):
+        out += ["", f"Where its reads went: {plain['budget']}"]
+    return [*out, ""]
 
 
 def _unsaid(plain: dict[str, Any], chosen: dict[str, Any] | None) -> list[str]:
@@ -358,10 +428,14 @@ def _unsaid(plain: dict[str, Any], chosen: dict[str, Any] | None) -> list[str]:
 # --------------------------------------------------------------------------
 
 
-def notice(part: str, study_id: str, folder: Path, recommended: str | None) -> str:
-    """The one line the person is told."""
+def notice(part: str, study_id: str, folder: Path, recommended: str | None,
+           failed: bool = False) -> str:
+    """The one line the person is told: and, where most of its reads failed (`failed_reads`),
+    that too, as what it recommended rests on them (mqucifer/print-shop#467)."""
     what = (f"{recommended} recommended; `settings_study.py send {study_id}` queues it"
             if recommended else "it recommended none")
+    if failed:
+        what += ", but most of its reads failed: its README says how"
     return f"the settings study {study_id} of {part} is out for review in {folder}: {what}"
 
 
@@ -404,7 +478,7 @@ def put_out(study: Path, study_id: str, notify: Notify, root: Path = REVIEW_DIR)
     said = {"study": study_id, "part": part, "folder": str(study), "recommended": recommended,
             "files": kept, "put_out_at": _now(), "notified_at": None}
     record.write_text(json.dumps(said, indent=1))
-    notify(notice(part, study_id, folder, recommended))
+    notify(notice(part, study_id, folder, recommended, bool(failed_reads(plain))))
     said["notified_at"] = _now()
     record.write_text(json.dumps(said, indent=1))
     return folder

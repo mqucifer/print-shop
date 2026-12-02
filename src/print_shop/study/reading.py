@@ -68,6 +68,8 @@ __all__ = [
     "Case",
     "CaseRead",
     "Figure",
+    "NO_HOST",
+    "NO_ROOM",
     "OrcaSlicing",
     "Reading",
     "Sliced",
@@ -86,6 +88,11 @@ BAND_GAP = 0.5
 #: What the band lies past `load`'s wall thickness, in mm, as read on the bar
 #: (`regions.band`): its middle.
 BAND_PAST = 0.08
+#: How a candidate's error starts where a case's read found no host to take it
+#: (`loop._hosted`): the study's budget or its hosts', never the part's answer. Its README says
+#: so where most of its reads fail (`review`, mqucifer/print-shop#467).
+NO_HOST = "not read: no host could take its"
+NO_ROOM = "not read: NO ROOM for its"
 #: What a figure resting on a provisional row of the infill model says (mqucifer/print-shop#473).
 PROVISIONAL = infill.PROVISIONAL
 
@@ -831,7 +838,11 @@ class BenchLoad:
             # Where it ran, in what memory and how long, as the host knows them: it saved no
             # record to say so (mqucifer/print-shop#423).
             memory = done.memory or job.memory or host.memory_for(list(job.args))
-            return {"verdict": "NO ANSWER", "why": "the bench saved no reply: " + " / ".join(tail),
+            # Its exit and host said, as a command's own crash there, a core dump's 139, is its
+            # own NO ANSWER, never the host's (mqucifer/print-shop#467).
+            how = f"exit {done.returncode} on {done.host}"
+            return {"verdict": "NO ANSWER",
+                    "why": f"the bench saved no reply ({how}): " + " / ".join(tail),
                     "numbers": {}, "seconds": round(time.monotonic() - began, 1),
                     "ran": {"host": done.host,
                             "memory_max": str(megabytes(memory) * 2**20),

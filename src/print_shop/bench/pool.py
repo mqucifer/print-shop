@@ -21,7 +21,10 @@ for its bolt's sheared area, which its processor rounded otherwise in its last b
 `group`'s: the first of them that takes a slot sets it, and only where that host fails them do
 they move, said (`said`). A host that fails a job (`job.HostLost`) takes no more, and the
 study runs that one again elsewhere; one that ran past its limit there (`RanPastThere`) is
-passed over for that job alone.
+passed over for that job alone. Only the host's own failure is one: its connection lost, its
+Docker not answering, or its own limits (`Remote.run`). A job's own exit, a core dump's 139
+included, is that job's result, NO ANSWER where it saved none, and the host takes the study's
+other jobs (mqucifer/print-shop#467).
 
 The pool is the study's slots (`take`) and its runner (`run`): a job runs on the host whose slot
 its thread holds.

@@ -97,6 +97,8 @@ from print_shop.study.known import Known, MemoryKnown
 from print_shop.study.limits import Limits, OutOfLimits
 from print_shop.study.published import published
 from print_shop.study.reading import (
+    NO_HOST,
+    NO_ROOM,
     Case,
     CaseRead,
     Loading,
@@ -401,6 +403,9 @@ class StudyResult:
     #: Each host whose room a read waits for now, and what it needs and has there
     #: (`Pool.waiting`, mqucifer/print-shop#429).
     waiting: list[str] = field(default_factory=list)
+    #: The part's load cases, by name: each candidate's reads, one a case, as its README counts
+    #: them where one found no host (`review.failed_reads`, mqucifer/print-shop#467).
+    cases: list[str] = field(default_factory=list)
 
     @property
     def best(self) -> Reading | None:
@@ -564,7 +569,7 @@ def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kin
         except NoRoomInTime as exc:
             # Waited its bound for a host's own room (mqucifer/print-shop#429): NO ROOM, never
             # read in a smaller memory or on a host that can't hold it in its place.
-            return f"not read: NO ROOM for its {case.name}: {exc}"[:600]
+            return f"{NO_ROOM} {case.name}: {exc}"[:600]
         except NoPlace as exc:
             if (stated or grouped) and isinstance(part.slots, Pool):
                 # No host that states it takes it, down or too slow for it: read in its own
@@ -575,7 +580,7 @@ def _hosted(part: StudyPart, case: Case, read: Callable[[], dict[str, Any]], kin
                 larger, on_stated = None, False
                 continue
             # The study's budget, never the part's answer: it isn't read.
-            return f"not read: no host could take its {case.name}: {exc}"[:400]
+            return f"{NO_HOST} {case.name}: {exc}"[:400]
         except HostLost as exc:
             # The host failed it, or was too slow for its limit: no answer of the part's own,
             # so it runs again on another, which the pool now gives it.
@@ -2064,7 +2069,8 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         # first reading lands is in study.md too (mqucifer/print-shop#429).
         progress(StudyResult("reading", state.readings, state.calls, 0, 0.0, loop.model,
                              budget=part.slots.said(), most_at_once=part.slots.most,
-                             limits=part.limits.said(), waiting=_waiting(part)))
+                             limits=part.limits.said(), waiting=_waiting(part),
+                             cases=[c.name for c in part.cases]))
 
     def solid_read() -> None:
         assert solid is not None
@@ -2117,7 +2123,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                            solid=state.solid.plain() if state.solid is not None else {},
                            disagree=[d.plain() for d in state.disagree.values()],
                            choice=_choice_plain(loop, part, state, aims),
-                           waiting=_waiting(part))
+                           waiting=_waiting(part), cases=[c.name for c in part.cases])
 
     def so_far() -> None:
         assert progress is not None
