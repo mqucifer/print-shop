@@ -265,8 +265,13 @@ def _pockets(
     for joint in assembly.joints:
         if joint.kind != "through" or joint.pocket is None:
             continue
+        here = {p.name for p in assembly.parts}
+        if joint.between[1] not in here:
+            # The nut's part is another run's: its pocket is read there (mqucifer/print-shop#450).
+            continue
+        faces = [faces_of(n) if n in here else None for n in joint.between]
         saved[joint.name] = [
-            _pocket(joint, k, point, [faces_of(n) for n in joint.between], report, fails, apart)
+            _pocket(joint, k, point, faces, report, fails, apart)
             for k, point in enumerate(joint.at)
         ]
     if saved:
@@ -277,7 +282,7 @@ def _pocket(
     joint: Joint,
     index: int,
     point: tuple[float, float, float],
-    faces: list[dict[str, Any]],
+    faces: list[dict[str, Any] | None],
     report: Report,
     fails: list[str],
     apart: list[str],
@@ -286,8 +291,11 @@ def _pocket(
     nut, part = joint.nut, joint.between[1]
     spot = "(" + ", ".join(f"{v:g}" for v in point) + ")"
     what = f"the nut's pocket of the through joint {joint.name}'s bolt at {spot}, in {part}"
-    holes = []
+    holes: list[dict[str, Any] | None] = []
     for name, read_faces in zip(joint.between, faces, strict=True):
+        if read_faces is None:
+            holes.append(None)
+            continue
         hole = through.bore(read_faces["cylinders"], point, read_faces["planes"])
         if isinstance(hole, str):
             raise NoAnswer(
@@ -295,17 +303,21 @@ def _pocket(
                 "through-bolt passes right through both parts, in a round or peaked hole in each"
             )
         holes.append(hole)
-    way = through.meet(holes[0], holes[1])
+    way = _way(joint, holes)
     if isinstance(way, str):
         raise NoAnswer(f"the through joint {joint.name}'s bolt at {spot}: {way}")
+    one_side = holes[0] is None
+    holes_here = [h for h in holes if h is not None]
+    faces_here = faces[1]
+    assert holes[1] is not None and faces_here is not None
     axis, seat = way["axis"], way["seats"][1]
-    planes = faces[1]["planes"]
-    through.along(planes, axis, faces[1]["corners"])
+    planes = faces_here["planes"]
+    through.along(planes, axis, faces_here["corners"])
     # The bolt moves in its hole as far as the narrower of the two holes lets it, and the nut
     # with it (mqucifer/print-shop#183). So its corners reach that far and half its size across
     # them, and a wall's face further along than that isn't at the hole (mqucifer/print-shop#204).
     assert joint.bolt is not None
-    room = max(0.0, min(h["radius"] for h in holes) - DIAMETER[joint.bolt.thread] / 2)
+    room = max(0.0, min(h["radius"] for h in holes_here) - DIAMETER[joint.bolt.thread] / 2)
     found = through.pocket(
         planes, holes[1], seat, axis, 2 * nut.corners_mm, nut.corners_mm / 2 + room
     )
@@ -319,6 +331,8 @@ def _pocket(
         "stated_play_mm": joint.pocket,
         "fits": False,
     }
+    if one_side:
+        one["alone"] = f"{joint.meet[0]}={joint.meet[1]:g}" if joint.meet else ""
     one["bores"] = _bores(joint, faces, holes, what, report, apart)
     if isinstance(found, str):
         fails.append(f"{what}: {found}")
@@ -334,7 +348,7 @@ def _pocket(
     nearest = across / 2 - found["off_middle_mm"]
     origin = np.asarray(holes[1]["origin"], dtype=float)
     centre = origin + (seat + found["depth_mm"] / 2 - float(origin @ axis)) * axis
-    cut = _section(faces[1]["triangles"], centre, axis)
+    cut = _section(faces_here["triangles"], centre, axis)
     by_mesh = _nearest_by_mesh(cut)
     first, second = (np.asarray(b) for b in goes["basis"])
     flat = np.stack([cut @ first, cut @ second], axis=2)
@@ -412,18 +426,34 @@ def _pocket(
     return one
 
 
+def _way(joint: Joint, holes: list[dict[str, Any] | None]) -> dict[str, Any] | str:
+    """A bolt's way through both parts' holes, or, where one part isn't there, through the one
+    that is up to the plane the joint says they meet at (mqucifer/print-shop#450)."""
+    first, second = holes
+    if first is not None and second is not None:
+        return through.meet(first, second)
+    assert joint.meet is not None
+    k = 0 if first is not None else 1
+    found = holes[k]
+    assert found is not None
+    return through.alone(found, k, joint.meet)
+
+
 def _bores(
     joint: Joint,
-    faces: list[dict[str, Any]],
-    holes: list[dict[str, Any]],
+    faces: list[dict[str, Any] | None],
+    holes: list[dict[str, Any] | None],
     what: str,
     report: Report,
     apart: list[str],
 ) -> list[dict[str, Any]]:
     """Each part's bore on the pocket's bolt, and where it's peaked (mqucifer/print-shop#237),
-    its point read again from the fine mesh cut square to the bolt half way along it."""
+    its point read again from the fine mesh cut square to the bolt half way along it. A part
+    that isn't there, another run's, has none."""
     saved = []
     for name, read_faces, hole in zip(joint.between, faces, holes, strict=True):
+        if read_faces is None or hole is None:
+            continue
         bore: dict[str, Any] = {"part": name, "hole_mm": 2 * hole["radius"]}
         saved.append(bore)
         peak = hole["peak"]
@@ -511,7 +541,7 @@ def _parts(args: Any) -> list[tuple[str, str, str | None]]:
     if any(p.lower().endswith(".json") for p in given):
         if len(given) != 1:
             raise NoAnswer("fit-bed reads STEP files, or one assembly file, not both")
-        assembly = read(given[0])
+        assembly = read(given[0], one_sided=True)
         folder = Path(given[0]).parent
         return [(p.name, str(folder / p.file), p.layers) for p in assembly.parts]
     if not all(p.lower().endswith((".step", ".stp")) for p in given):
@@ -532,7 +562,7 @@ def run(args: Any, report: Report) -> None:
     fails: list[str] = []
     apart: list[str] = []
     whole = len(args.parts) == 1 and args.parts[0].lower().endswith(".json")
-    assembly = read(args.parts[0]) if whole else None
+    assembly = read(args.parts[0], one_sided=True) if whole else None
     prefer = prefers(assembly) if assembly is not None else {}
     for name, file, layers in _parts(args):
         part = load(file)

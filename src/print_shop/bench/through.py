@@ -243,6 +243,8 @@ def walls_met(joint: Any, way: dict[str, Any]) -> list[str]:
     wrong = []
     sign = float(way["axis"] @ found.axis_way())
     for k, (wall, part) in enumerate(zip(("head", "nut"), joint.between, strict=True)):
+        if way["seats"][k] is None:
+            continue
         level = found.head_wall if wall == "head" else found.nut_wall
         ends = way["seats"][k] * sign
         if abs(ends - level) > 1e-3:
@@ -505,6 +507,38 @@ def meet(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any] | str:
         }
     gap = min(abs(first["high"] - low), abs(high - first["low"]))
     return f"the two parts' holes there don't meet end to end: they're {gap:.3f} mm apart"
+
+
+def alone(hole: dict[str, Any], k: int, meet: tuple[str, float]) -> dict[str, Any] | str:
+    """One part's hole as its side of a bolt's way through two parts, the other part not there
+    (mqucifer/print-shop#450): as `meet` gives it, with the plane the two parts meet at, `meet`,
+    an axis and its level, standing in for the other part's hole. The part is the first, the
+    head's, for `k` 0, and the second, the nut's, for 1. Its hole ends on that plane at one end,
+    and its seat is the other: the `axis` points from the head's seat to the nut's, and only
+    the part's own `seats` and `lengths` are given, the other's None. Or why it isn't."""
+    on, level = meet
+    unit = np.zeros(3)
+    unit[("x", "y", "z").index(on)] = 1.0
+    axis = np.asarray(hole["axis"], dtype=float)
+    sign = float(axis @ unit)
+    if abs(abs(sign) - 1) > SQUARE:
+        return f"its hole there runs toward ({_way(axis)}), not square to the plane {on}={level:g}"
+    at = level * (1.0 if sign > 0 else -1.0)
+    length = hole["high"] - hole["low"]
+    if abs(hole["high"] - at) <= 1e-3:
+        # Its hole meets the other part at its high end: its seat is at its low end.
+        way, meets, seat = (axis, at, hole["low"]) if k == 0 else (-axis, -at, -hole["low"])
+    elif abs(hole["low"] - at) <= 1e-3:
+        way, meets, seat = (-axis, -at, -hole["high"]) if k == 0 else (axis, at, hole["high"])
+    else:
+        return (
+            f"its hole there doesn't end on the plane the two parts meet at, {on}={level:g}: it "
+            f"runs from {hole['low'] * (1 if sign > 0 else -1):g} to "
+            f"{hole['high'] * (1 if sign > 0 else -1):g} along {on}"
+        )
+    seats = (seat, None) if k == 0 else (None, seat)
+    lengths = (length, None) if k == 0 else (None, length)
+    return {"axis": way, "meet": meets, "seats": seats, "lengths": lengths, "alone": k}
 
 
 def _way(toward: Any) -> str:

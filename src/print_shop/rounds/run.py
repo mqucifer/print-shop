@@ -4345,8 +4345,8 @@ class Run:
                 reply += "\n" + "\n".join(said_steps)
         if steps_failed:
             reply = reply.replace(OWN_CHECKS_DIDNT, assembly_steps.DIDNT)
-        if joints_failed:
-            reply = reply.replace(OWN_CHECKS_DIDNT, joints.DIDNT)
+        if joints_failed and skeleton is not None:
+            reply = reply.replace(OWN_CHECKS_DIDNT, skeleton.didnt)
         if skeleton is not None:
             reply += "\n" + "\n".join([f"{joints.HEADING}:", *joints.said(skeleton)])
         if only_faults:
@@ -4384,6 +4384,7 @@ class Run:
             detail["joints"] = {
                 "skeleton": skeleton.skeleton,
                 "failing": [one.id for one in skeleton.joints if one.status == joints.DOESNT],
+                "unnamed": skeleton.unnamed,
             }
         if held:
             detail["held"] = holding.plain(held)
@@ -4434,7 +4435,16 @@ class Run:
         run was given no skeleton (`joints.py`, mqucifer/print-shop#450)."""
         judged = folder / "judged"
         named = placing.named_assemblies(self._bench_rows())
-        found = joints.read(self.box, judged, folder / "joints", named)
+        request = (self.folder / "request.md").read_text(encoding="utf-8")
+        found = joints.read(
+            self.box,
+            judged,
+            folder / "joints",
+            named,
+            part=list(self.state.part or []),
+            assigned=joints.given_this_run(request, self._breakdown_latest()),
+            expected="fit-bed" in self.toolset.commands,
+        )
         if found is None:
             return None
         for one in joints.standing(found):

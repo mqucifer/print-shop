@@ -7,44 +7,55 @@ with its centre join's head seat and nut slot sized for a bare hex head and nut,
 assembly did `fit-bed` find that the joint's washers, which the skeleton named, fit at neither
 end. The Sponsor: "Tweaks like this are going to come up constantly".
 
-So when a run is given a skeleton, `references/skeleton-*.json`, the harness reads each joint of
-it that the run's own parts make, at `done`, as it reads the way on (`end_checks.py`): nothing
-here is a need the model may leave out, and nothing here measures. It writes a small assembly file
-of the joint's two parts, placed as the run's own assembly file places them, and the joint as the
-skeleton gives it, beside the run's assembly file, and runs `fit-bed` on it: the same reading an
-assembly run does on its assembly file, so the two can't disagree.
+So when a run is given a skeleton, the harness reads each joint of it that the run's own parts
+make, at `done`, as it reads the way on (`end_checks.py`): nothing here is a need the model may
+leave out, and nothing here measures. It writes a small assembly file of the joint's parts, placed
+as the run's own assembly file places them, and the joint as the skeleton gives it, beside the
+run's assembly file, and runs `fit-bed` on it: the same reading an assembly run does on its
+assembly file, so the two can't disagree.
 
-**The skeleton's joints** are its `joints`, each in the assembly file's form (`docs/bench.md`): the
-two parts it's `between`, by the names the run's assembly file gives its parts, its `kind`, and
-for a through-bolt its `bolt`, `nut` and `washer` from the bench's tables, `at`, a point on each
-bolt's axis in the object's frame, and `pocket` or `channel` for how its nut sits. An `id` names
-it; without one it's named by its parts. Nothing else of the skeleton is read: its words aren't
-hardware.
+**The skeleton** is a given JSON file, under `references/`, whose `joints` are each in the
+assembly file's form (`docs/bench.md`): the two parts it's `between`, by the skeleton's part ids,
+its `kind`, and for a through-bolt its `bolt`, `nut` and `washer` from the bench's tables, `at`, a
+point on each bolt's axis in the object's frame, `pocket` or `channel` for how its nut sits, and
+`meet`, the plane its two parts meet at. An `id` names it. Its part ids are its `parts`, by name or
+by instance, and every part a joint names. Nothing else of it is read: its words aren't hardware.
 
-**Which joints are the run's:** those between two parts the run's assembly file places, by name,
-one of them at least from a file of the run's own, not under `references/`. A joint naming one
-part the run places and one it doesn't is said as not read, naming the part, as `fit-bed` reads a
-joint's two sides together. One naming no part of the run's is another run's, and is listed.
+**The run's parts are the skeleton's.** Each part entry of the run's assembly file is the skeleton
+part its `skeleton` names, or else its `name`. Where a skeleton is given, `done` isn't met while a
+file of the run's to print isn't placed by its assembly file, a part of the run's is placed as no
+part of the skeleton's, or a skeleton part the request or the breakdown gives this run is placed
+by none: a part named otherwise would make its joints another run's, and read nothing.
+
+**Which joints are the run's:** those naming a skeleton part the run places from a file of its
+own. Where its other part is placed too, a given file or another of the run's, `fit-bed` reads
+both sides together; where it isn't, another run's not yet made, it reads this run's side alone,
+its seat up to the plane the skeleton says the two meet at. Where a skeleton part is several
+pieces of the run's, the joint is read on each, and the piece it seats in holds it. One naming no
+part of the run's is another run's, and is listed.
 
 **What each comes to:**
 - *seats:* `fit-bed` read every bolt of it, and each fits: the nut in its pocket, or the bolt in
   its channel, with each washer on its wall.
-- *doesn't seat:* a bolt that doesn't fit. `done` isn't met, naming the joint, the hardware and
-  the room it lacks, with `fit-bed`'s own words.
-- *can't tell:* `fit-bed` had no answer for it, or its two methods disagreed there, or the
-  skeleton's joint isn't one the bench can read. Neither a pass nor a fail, as `thin`'s no-answer
-  is, and shown at the stop.
+- *doesn't seat:* a bolt that doesn't fit, or no seat where the skeleton puts it: `fit-bed`'s
+  `NO ANSWER` on the joint, such as no hole or channel through the skeleton's point. `done` isn't
+  met, naming the joint, the hardware and the room it lacks, with `fit-bed`'s own words.
+- *can't tell:* the bench itself failed, a crash or no verdict, or `fit-bed`'s two methods
+  disagreed on the joint, or the skeleton's joint isn't one the bench can read. Neither a pass
+  nor a fail, as `thin`'s no-answer is, and shown at the stop.
 - *not read:* the skeleton gives it no hardware, or hardware `fit-bed` reads nothing of: a bolt
-  into an insert, or a through-bolt with neither `pocket` nor `channel`. Said at the stop.
+  into an insert, a through-bolt with neither `pocket` nor `channel`, or a pocket joint's head
+  side alone. So is the washer under a pocket joint's head, until mqucifer/print-shop#457.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import shlex
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -52,15 +63,16 @@ from print_shop.bench import assembly as bench_assembly
 from print_shop.bench.report import NoAnswer
 from print_shop.rounds import holds, judge, paths, print_sides
 from print_shop.rounds.box import Box
-from print_shop.rounds.needs import Need
+from print_shop.rounds.needs import GEOMETRY, Need
 
 #: The standing check's name, in the ledger's `standing`.
 CHECK = "joints"
 HEADING = "Each joint the skeleton gives hardware for, as this run's parts make it, by `fit-bed`"
-#: How a `done` reply says the round isn't met for a joint.
+#: How a `done` reply says the round isn't met for a joint, and for the parts' names.
 DIDNT = "and a joint's hardware doesn't seat as the skeleton gives it."
-#: A skeleton the orchestrator gives a part run.
-SKELETON = re.compile(r"^references/skeleton-[^/]+\.json$")
+UNNAMED = "and the run's parts aren't placed as the skeleton's parts."
+#: A skeleton the orchestrator gives a part run, by its name: said where it gives no joints.
+SKELETON = re.compile(r"^references/(?:.*/)?skeleton-[^/]+\.json$")
 #: What each joint comes to.
 SEATS, DOESNT, UNSURE, UNREAD = "seats", "doesn't seat", "can't tell", "not read"
 #: The fields of a joint, as the assembly file takes them; anything else of the skeleton's is
@@ -75,16 +87,21 @@ FIELDS = (
     "at",
     "pocket",
     "channel",
+    "meet",
     "pull_n",
     "source",
     "slides",
     "latch",
 )
 #: What of a part's entry the joint's reading takes: where it sits and which way it's printed.
-PART_FIELDS = ("name", "file", "at", "turn", "layers", "material")
+PART_FIELDS = ("file", "at", "turn", "layers", "material")
 WHY_CHARS = 900
 #: The file a joint's reading is written to beside the run's assembly file, numbered.
 WRITTEN = ".skeleton-joint"
+#: The bench's own failure, not a reading: an exception it said as `NO ANSWER`.
+CRASHED = re.compile(r"^[A-Z]\w*(?:Error|Exception|Interrupt|Exit)\b:")
+#: Where the washer under a pocket joint's head will be read.
+HEAD_WASHER = "mqucifer/print-shop#457"
 
 
 @dataclass
@@ -107,6 +124,8 @@ class Joint:
     #: folder: it's written beside the run's assembly file and taken away once read.
     given: dict[str, Any] = field(default_factory=dict)
     kept: str = ""
+    #: The run's side alone, where its other part is another run's: the skeleton's `meet`.
+    alone: str = ""
 
     def plain(self) -> dict[str, Any]:
         return dict(self.__dict__)
@@ -115,16 +134,22 @@ class Joint:
 @dataclass
 class Read:
     """The skeleton read at a `done`: its joints the run's parts make, those that are other
-    runs', and why none was read where none was."""
+    runs', what's wrong with how the run names its parts, and why none was read where none was."""
 
     skeleton: str = ""
     joints: list[Joint] = field(default_factory=list)
     others: list[str] = field(default_factory=list)
     unread: str = ""
+    #: Each way the run's parts aren't placed as the skeleton's: the round isn't met.
+    unnamed: list[str] = field(default_factory=list)
 
     @property
     def failed(self) -> bool:
-        return any(one.status == DOESNT for one in self.joints)
+        return bool(self.unnamed) or any(one.status == DOESNT for one in self.joints)
+
+    @property
+    def didnt(self) -> str:
+        return DIDNT if any(one.status == DOESNT for one in self.joints) else UNNAMED
 
     def plain(self) -> dict[str, Any]:
         return {
@@ -132,15 +157,78 @@ class Read:
             "joints": [one.plain() for one in self.joints],
             "others": self.others,
             "unread": self.unread,
+            "unnamed": self.unnamed,
         }
 
 
-def skeletons(where: Path) -> list[str]:
-    """The skeletons given to the run, as it names them."""
-    found = paths.walk_plain(where / "references") if (where / "references").is_dir() else []
-    return sorted(
-        name for p in found if SKELETON.match(name := f"{holds.REFERENCES}{p.as_posix()}")
+@dataclass(frozen=True)
+class Placed:
+    """A part entry of the run's assembly file: the skeleton part it is, its entry, the files it
+    places as the run names them, and whether it's the run's own or given."""
+
+    id: str
+    assembly: str
+    entry: dict[str, Any]
+    files: tuple[str, ...]
+    own: bool
+
+
+def _loaded(where: Path, name: str) -> Any:
+    try:
+        return json.loads((where / name).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def is_skeleton(data: Any) -> bool:
+    """A skeleton's shape: `joints`, each naming the parts it's `between`; and not an assembly
+    file, whose `parts` are each a file placed."""
+    if not isinstance(data, dict) or not isinstance(data.get("joints"), list):
+        return False
+    parts = data.get("parts")
+    if isinstance(parts, list) and any(isinstance(p, dict) and "file" in p for p in parts):
+        return False
+    return bool(data["joints"]) and all(
+        isinstance(j, dict) and isinstance(j.get("between"), list) for j in data["joints"]
     )
+
+
+def skeletons(where: Path) -> tuple[list[str], list[str]]:
+    """The given JSON files in a skeleton's shape, and those named as one that aren't."""
+    folder = where / "references"
+    found = paths.walk_plain(folder) if folder.is_dir() else []
+    shaped, named = [], []
+    for path in found:
+        name = f"{holds.REFERENCES}{path.as_posix()}"
+        if path.suffix.lower() != ".json":
+            continue
+        if is_skeleton(_loaded(where, name)):
+            shaped.append(name)
+        elif SKELETON.match(name):
+            named.append(name)
+    return sorted(shaped), sorted(named)
+
+
+def part_ids(data: dict[str, Any]) -> set[str]:
+    """A skeleton's part ids: its `parts`, by name or by instance, and each part a joint names."""
+    found: set[str] = set()
+    parts = data.get("parts")
+    if isinstance(parts, dict):
+        for name, one in parts.items():
+            found.add(str(name))
+            instances = one.get("instances") if isinstance(one, dict) else None
+            if isinstance(instances, dict):
+                found |= {str(n) for n in instances}
+    elif isinstance(parts, list):
+        for one in parts:
+            if isinstance(one, str):
+                found.add(one)
+            elif isinstance(one, dict) and isinstance(one.get("id") or one.get("name"), str):
+                found.add(str(one.get("id") or one.get("name")))
+    for joint in data.get("joints") or []:
+        if isinstance(joint, dict) and isinstance(joint.get("between"), list):
+            found |= {str(n) for n in joint["between"]}
+    return found
 
 
 def _id(entry: dict[str, Any], k: int) -> str:
@@ -153,24 +241,78 @@ def _id(entry: dict[str, Any], k: int) -> str:
     return f"joint {k}"
 
 
-def _entries(where: Path, assembly: str) -> dict[str, dict[str, Any]]:
-    """Each part entry of a run's assembly file, by its name."""
-    try:
-        given = json.loads((where / assembly).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return {}
-    parts = given.get("parts") if isinstance(given, dict) else None
-    found: dict[str, dict[str, Any]] = {}
-    for entry in parts if isinstance(parts, list) else []:
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-            found.setdefault(entry["name"], entry)
+def placed(where: Path, assemblies: list[str]) -> list[Placed]:
+    """Each part entry of the run's assembly files, latest first, as the skeleton part it is."""
+    found = []
+    for assembly in assemblies:
+        data = _loaded(where, assembly)
+        parts = data.get("parts") if isinstance(data, dict) else None
+        folder = PurePosixPath(assembly).parent
+        for entry in parts if isinstance(parts, list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
+                continue
+            sid = entry.get("skeleton") or entry.get("name")
+            if not isinstance(sid, str) or not sid:
+                continue
+            given = entry.get("with")
+            others: list[Any] = given if isinstance(given, list) else []
+            files = tuple(
+                print_sides._plain(folder / str(f)) for f in [entry["file"], *others]
+            )
+            found.append(
+                Placed(sid, assembly, entry, files, not files[0].startswith(holds.REFERENCES))
+            )
     return found
 
 
-def _file_of(assembly: str, entry: dict[str, Any]) -> str:
-    """A part's file as the run names it, from beside its assembly file."""
-    folder = PurePosixPath(assembly).parent
-    return print_sides._plain(folder / str(entry.get("file") or ""))
+def _ids_said(ids: set[str]) -> str:
+    return ", ".join(f"`{n}`" for n in sorted(ids))
+
+
+def unnamed(
+    entries: list[Placed], ids: set[str], part: list[str], assigned: set[str]
+) -> list[str]:
+    """Each way the run's parts aren't placed as the skeleton's: a file to print no assembly
+    file places, a part placed as no skeleton part, and a skeleton part given this run placed by
+    none."""
+    found = []
+    every = {f for one in entries for f in one.files}
+    for name in part:
+        plain = print_sides._plain(name)
+        if plain.startswith(holds.REFERENCES) or Path(plain).suffix.lower() not in GEOMETRY:
+            continue
+        if plain not in every:
+            found.append(
+                f"`{plain}` is to be printed, and no assembly file of the run's places it as a "
+                f"part of the skeleton's: give it a part entry named as the skeleton's part it "
+                f"is, or with `skeleton` naming it, among {_ids_said(ids)}"
+            )
+    for one in entries:
+        if one.own and one.id not in ids:
+            found.append(
+                f"`{one.assembly}` places `{one.files[0]}` as `{one.id}`, which is no part of the "
+                f"skeleton's: name it as the skeleton's part it is, or give it `skeleton` naming "
+                f"it, among {_ids_said(ids)}"
+            )
+    mine = {one.id for one in entries if one.own}
+    for sid in sorted(assigned - mine):
+        found.append(
+            f"`{sid}` is the skeleton's part this run makes, as its request or breakdown names "
+            "it, and no assembly file of the run's places a file of its own as it"
+        )
+    return found
+
+
+def given_this_run(request: str, breakdown: dict[str, Any] | None) -> set[str]:
+    """The names that may give a run its skeleton parts: each word of its request in backticks,
+    and each part its latest breakdown names. Plain words aren't: a request's "the leg beside
+    it" gives the run no leg."""
+    found = set(re.findall(r"`([^`\s]+)`", request))
+    parts = (breakdown or {}).get("parts")
+    for one in parts if isinstance(parts, list) else []:
+        if isinstance(one, dict) and isinstance(one.get("name"), str):
+            found.add(one["name"])
+    return found
 
 
 def _hardware(entry: dict[str, Any]) -> str:
@@ -196,111 +338,159 @@ def _hardware(entry: dict[str, Any]) -> str:
     return ""
 
 
-def read(box: Box, where: Path, kept: Path, named: list[str]) -> Read | None:
+def read(
+    box: Box,
+    where: Path,
+    kept: Path,
+    named: list[str],
+    part: list[str] | None = None,
+    assigned: set[str] | None = None,
+    expected: bool = False,
+) -> Read | None:
     """The skeleton's joints the run's parts make, each read by `fit-bed` on the files in
-    `where`, its answers kept under `kept`; None where the run was given no skeleton. `named`
-    are the assembly files the run's bench calls read, oldest first (`placing`)."""
-    given = skeletons(where)
-    if not given:
-        return None
-    if len(given) > 1:
+    `where`, its answers kept under `kept`. `named` are the assembly files the run's bench calls
+    read, oldest first (`placing`); `part` the files `done` delivers to print; `assigned` the
+    names that may give the run a skeleton part: the request's words in backticks and its
+    breakdown's part names (`given_this_run`).
+    None where the run was given no skeleton, unless one is `expected`, a furniture run's: then
+    it's said that none was found."""
+    shaped, misnamed = skeletons(where)
+    if not shaped and not misnamed:
+        if not expected:
+            return None
         return Read(
             unread=(
-                f"the run was given {len(given)} skeletons, "
-                + ", ".join(f"`{one}`" for one in given)
+                "no skeleton was found among the files given to the run: no JSON file under "
+                "`references/` gives `joints`, each naming the parts it's `between`"
+            )
+        )
+    if len(shaped) > 1:
+        return Read(
+            unread=(
+                f"the run was given {len(shaped)} skeletons, "
+                + ", ".join(f"`{one}`" for one in shaped)
                 + ": which its parts are built to isn't said, so no joint was read against one"
             )
         )
-    found = Read(skeleton=given[0])
-    try:
-        data = json.loads((where / given[0]).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        found.unread = f"`{given[0]}` couldn't be read as JSON ({exc}), so no joint was read"
-        return found
-    entries = data.get("joints") if isinstance(data, dict) else None
-    if not isinstance(entries, list) or not entries:
+    if not shaped:
+        found = Read(skeleton=misnamed[0])
+        data = _loaded(where, misnamed[0])
         found.unread = (
-            f"`{given[0]}` gives no `joints`, each in the assembly file's form with its "
+            f"`{misnamed[0]}` couldn't be read as JSON, so no joint was read"
+            if data is None
+            else f"`{misnamed[0]}` gives no `joints`, each in the assembly file's form with its "
             "hardware, so no joint was read against it"
         )
         return found
+    found = Read(skeleton=shaped[0])
+    data = _loaded(where, shaped[0])
+    ids = part_ids(data)
     assemblies = print_sides.assemblies(where, named)
-    placed = {one: _entries(where, one) for one in assemblies}
-    to_read: list[tuple[Joint, dict[str, Any]]] = []
-    for k, entry in enumerate(entries):
-        name = _id(entry, k) if isinstance(entry, dict) else f"joint {k}"
-        between = entry.get("between") if isinstance(entry, dict) else None
-        if (
-            not isinstance(between, list)
-            or len(between) != 2
-            or not all(isinstance(n, str) and n for n in between)
-        ):
-            found.joints.append(
-                Joint(
-                    name,
-                    (),
-                    UNSURE,
-                    "the skeleton's joint doesn't name the two parts it's `between`, so it can't "
-                    "be read",
-                )
-            )
+    entries = placed(where, assemblies)
+    found.unnamed = unnamed(entries, ids, part or [], ids & (assigned or set()))
+    k = 0
+    for n, entry in enumerate(data["joints"]):
+        joint, reads = _planned(entry, n, entries)
+        if joint is None:
+            found.others.append(_id(entry, n))
             continue
-        pair = (str(between[0]), str(between[1]))
-        both = next((a for a in assemblies if all(n in placed[a] for n in pair)), "")
-        if both:
-            files = [_file_of(both, placed[both][n]) for n in pair]
-            if all(f.startswith(holds.REFERENCES) for f in files):
-                found.others.append(name)
-                continue
-        else:
-            mine = [
-                (a, n)
-                for a in assemblies
-                for n in pair
-                if n in placed[a] and not _file_of(a, placed[a][n]).startswith(holds.REFERENCES)
-            ]
-            if not mine:
-                found.others.append(name)
-                continue
-            assembly, part = mine[0]
-            other = next(n for n in pair if n != part)
-            found.joints.append(
-                Joint(
-                    name,
-                    pair,
-                    UNREAD,
-                    f"`{other}` isn't placed by the run's assembly file `{assembly}`, where "
-                    f"`{part}` is, and `fit-bed` reads a joint's two sides together: give "
-                    f"`{other}` a part entry, its file where it sits",
-                    assembly=assembly,
-                )
-            )
-            continue
-        none = _hardware(entry)
-        joint = Joint(name, pair, UNREAD, none, assembly=both)
-        if none:
-            found.joints.append(joint)
-            continue
-        stated = {k: entry[k] for k in FIELDS if k in entry}
-        try:
-            bench_assembly._joint(stated, list(pair))
-        except NoAnswer as exc:
-            joint.status = UNSURE
-            joint.why = f"the skeleton's joint isn't one the bench can read: {exc}"
-            found.joints.append(joint)
-            continue
-        joint.given = stated
         found.joints.append(joint)
-        to_read.append((joint, {n: placed[both][n] for n in pair}))
-    for k, (joint, parts) in enumerate(to_read):
-        _fit_bed(box, where, kept, joint, parts, k)
+        if reads:
+            k = _read_each(box, where, kept, joint, reads, k)
     return found
 
 
+def _planned(
+    entry: dict[str, Any], n: int, entries: list[Placed]
+) -> tuple[Joint | None, list[dict[str, Placed]]]:
+    """A skeleton joint as the run's, and each set of its parts to read it on; None where it's
+    another run's."""
+    name = _id(entry, n)
+    between = entry.get("between")
+    if (
+        not isinstance(between, list)
+        or len(between) != 2
+        or not all(isinstance(p, str) and p for p in between)
+    ):
+        return Joint(
+            name,
+            (),
+            UNSURE,
+            "the skeleton's joint doesn't name the two parts it's `between`, so it can't be read",
+        ), []
+    pair = (str(between[0]), str(between[1]))
+    mine = [one for one in entries if one.own and one.id in pair]
+    if not mine:
+        return None, []
+    assembly = mine[0].assembly
+    sides = {sid: [one for one in entries if one.assembly == assembly and one.id == sid]
+             for sid in pair}  # fmt: skip
+    joint = Joint(name, pair, UNREAD, _hardware(entry), assembly=assembly)
+    if joint.why:
+        return joint, []
+    stated = {key: entry[key] for key in FIELDS if key in entry}
+    absent = [sid for sid in pair if not sides[sid]]
+    if absent:
+        other = absent[0]
+        if entry.get("meet") is None:
+            joint.why = (
+                f"`{other}` is another run's, not placed by the run's assembly file "
+                f"`{assembly}`, and the skeleton gives the joint no `meet`, the plane its two "
+                "parts meet at, so this run's side can't be read alone"
+            )
+            return joint, []
+        if entry.get("pocket") is not None and other == pair[1]:
+            joint.why = (
+                f"this run's side is the head's, and `{other}`, the nut's, is another run's: "
+                "`fit-bed` reads a pocket joint's nut, and the washer under its head isn't read "
+                f"until {HEAD_WASHER}"
+            )
+            return joint, []
+        joint.alone = str(entry["meet"])
+    try:
+        bench_assembly._joint(stated, [sid for sid in pair if sides[sid]], one_sided=True)
+    except NoAnswer as exc:
+        joint.status = UNSURE
+        joint.why = f"the skeleton's joint isn't one the bench can read: {exc}"
+        return joint, []
+    joint.given = stated
+    present = [sid for sid in pair if sides[sid]]
+    reads = [
+        dict(zip(present, chosen, strict=True))
+        for chosen in itertools.product(*(sides[sid] for sid in present))
+    ]
+    return joint, reads
+
+
+def _read_each(
+    box: Box, where: Path, kept: Path, joint: Joint, reads: list[dict[str, Placed]], k: int
+) -> int:
+    """The joint read on each set of its parts' pieces: the first that seats it holds it, else
+    the first that doesn't, else it can't be told. The next file's number."""
+    done: list[Joint] = []
+    for parts in reads:
+        one = replace(joint, bolts=[], lacks=[])
+        _fit_bed(box, where, kept, one, parts, k)
+        k += 1
+        done.append(one)
+    best = next(
+        (one for status in (SEATS, DOESNT, UNSURE) for one in done if one.status == status),
+        done[0],
+    )
+    for key, value in best.__dict__.items():
+        setattr(joint, key, value)
+    if len(done) > 1:
+        pieces = "; ".join(
+            f"`{one.command}` {one.status}" for one in done if one is not best
+        )
+        joint.why += f". Its part is several pieces of the run's, each read: {pieces}"
+    return k
+
+
 def _fit_bed(
-    box: Box, where: Path, kept: Path, joint: Joint, parts: dict[str, dict[str, Any]], k: int
+    box: Box, where: Path, kept: Path, joint: Joint, parts: dict[str, Placed], k: int
 ) -> None:
-    """`fit-bed` on the joint's two parts, placed as the run places them, and the joint as the
+    """`fit-bed` on the joint's parts, placed as the run places them, and the joint as the
     skeleton gives it: written beside the run's assembly file, read, kept, and taken away so no
     later reading takes it for the run's."""
     folder = PurePosixPath(joint.assembly).parent
@@ -309,7 +499,8 @@ def _fit_bed(
         name = folder / f"{WRITTEN}-{k}-{uuid.uuid4().hex[:8]}.json"
     written = {
         "parts": [
-            {f: entry[f] for f in PART_FIELDS if f in entry} for entry in parts.values()
+            {"name": sid, **{f: one.entry[f] for f in PART_FIELDS if f in one.entry}}
+            for sid, one in parts.items()
         ],
         "joints": [joint.given],
     }
@@ -346,8 +537,20 @@ def _judged(joint: Joint, why: str, numbers: dict[str, Any]) -> None:
     where = "channels" if joint.given.get("channel") is not None else "pockets"
     rows = (numbers.get(where) or {}).get("+".join(joint.between))
     bolts = len(joint.given.get("at") or [])
+    if joint.verdict == "NO ANSWER" and not CRASHED.match(why):
+        # The bench read the parts and found no seat where the skeleton puts the joint: no hole
+        # or channel through its point, or not the one it says. That's the part's, not the
+        # bench's (mqucifer/print-shop#450).
+        joint.status = DOESNT
+        joint.lacks = [
+            "`fit-bed` found no seat for its hardware where the skeleton puts it, at "
+            + ", ".join(_spot({"at": p}) for p in joint.given.get("at") or [])
+            + (f", meeting at {joint.alone}" if joint.alone else "")
+        ]
+        joint.why = f"{joint.lacks[0]}. `fit-bed` says: {said}"
+        return
     if joint.verdict not in ("OK", "FAIL", "DISAGREE"):
-        joint.status, joint.why = UNSURE, f"`fit-bed` had no answer for it: {said}"
+        joint.status, joint.why = UNSURE, f"the bench had no reading of it: {said}"
         return
     # Its two methods may disagree on a part against the bed alone, which isn't the joint's.
     if joint.verdict == "DISAGREE" and "+".join(joint.between) in why:
@@ -363,12 +566,20 @@ def _judged(joint: Joint, why: str, numbers: dict[str, Any]) -> None:
         if row.get("fits") is True:
             continue
         joint.lacks += _lacks(joint, row, where)
+    alone = (
+        f" This run's side alone, up to the plane the two parts meet at, {joint.alone}: the "
+        "other is another run's"
+        if joint.alone
+        else ""
+    )
     if any(row.get("fits") is not True for row in joint.bolts):
         joint.status = DOESNT
-        joint.why = "; ".join(joint.lacks) + f". `fit-bed` says: {said}"
+        joint.why = "; ".join(joint.lacks) + f".{alone} `fit-bed` says: {said}"
     else:
         joint.status = SEATS
-        joint.why = "; ".join(_seated(joint, row, where) for row in joint.bolts)
+        joint.why = "; ".join(_seated(joint, row, where) for row in joint.bolts) + (
+            f".{alone}" if alone else ""
+        )
 
 
 def _spot(row: dict[str, Any]) -> str:
@@ -456,8 +667,7 @@ def _seated(joint: Joint, row: dict[str, Any], where: str) -> str:
         return (
             f"{at}: the nut {row.get('nut')} goes into its pocket in `{row.get('part')}`, "
             f"{across or 0:.3f} mm across its flats, {play or 0:.3f} mm of play a side as the "
-            f"skeleton gives; the washer {joint.given.get('washer')} under the head isn't read, "
-            "as `fit-bed` reads a washer's seat only on a channel's walls"
+            "skeleton gives"
         )
     seats = ", ".join(
         f"under the {e.get('wall')} in `{e.get('part')}` on {_number(e.get('bears_mm2')) or 0:.2f} "
@@ -502,29 +712,39 @@ def _line(one: Joint) -> str:
     return f"{named}, {mark}: `{one.command}` reads {one.verdict or 'no verdict'}{kept}. {why}."
 
 
-def said(found: Read | None, only_failing: bool = False) -> list[str]:
-    """Each joint, worst first: what doesn't seat, what can't be told, what seats, and what
-    wasn't read, with the joints that are other runs'."""
+def said(found: Read | None) -> list[str]:
+    """How the run's parts are named against the skeleton's, then each joint, worst first: what
+    doesn't seat, what can't be told, what seats, and what wasn't read, with the joints that are
+    other runs'."""
     if found is None:
         return []
     order = (DOESNT, UNSURE, SEATS, UNREAD)
     joints = sorted(found.joints, key=lambda one: order.index(one.status))
-    if only_failing:
-        return [_line(one) for one in joints if one.status == DOESNT]
     lines = [f"From `{found.skeleton}`:" if found.skeleton else "No skeleton was read:"]
+    lines += [f"- PARTS NOT NAMED AS THE SKELETON'S: {one}." for one in found.unnamed]
     if found.unread:
         lines.append(f"- none read: {found.unread}.")
     lines += [_line(one) for one in joints]
+    heads = [
+        one.id
+        for one in joints
+        if one.status in (SEATS, DOESNT) and one.given.get("pocket") is not None
+    ]
+    if heads:
+        lines.append(
+            f"- not read, on {_ids_said(set(heads))}, each with its nut in a pocket: the washer "
+            "under the head, as `fit-bed` reads a washer's seat only on a channel's walls, until "
+            f"{HEAD_WASHER}."
+        )
     if found.skeleton and not found.unread and not found.joints:
         lines.append(
-            "- none read: no joint of the skeleton's is between parts the run's assembly file "
-            "places by name, one of them its own. Name each part in the assembly file as the "
-            "skeleton names it"
+            "- none read: no joint of the skeleton's names a part the run's assembly file "
+            "places from a file of its own"
         )
     if found.others:
         lines.append(
-            "- other runs' joints, between parts this run's assembly file doesn't place as its "
-            "own: " + ", ".join(f"`{n}`" for n in found.others)
+            "- other runs' joints, naming no part this run's assembly file places as its own: "
+            + ", ".join(f"`{n}`" for n in found.others)
         )
     return lines
 
@@ -536,10 +756,11 @@ def at_stop(found: Read | None) -> list[str]:
     return [
         f"## {HEADING}",
         "",
-        "The harness wrote each joint's two parts, placed as the run's assembly file places them, "
+        "The harness wrote each joint's parts, placed as the run's assembly file places them, "
         "with the joint's hardware as the skeleton gives it, and read them with `fit-bed`: the "
         "nut in its pocket, or the bolt in its channel with each washer on its wall, as an "
-        "assembly run reads them. It doesn't read the parts under load.",
+        "assembly run reads them; this run's side alone, up to where the parts meet, where the "
+        "other part is another run's. It doesn't read the parts under load.",
         "",
         *said(found),
         "",
