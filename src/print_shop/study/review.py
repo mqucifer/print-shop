@@ -176,36 +176,82 @@ def _choice(plain: dict[str, Any], study: Path, folder: Path | None) -> list[str
     options = choice.get("options") or []
     if not options:
         return []
-    out = ["## The choice", "",
+    out = ["## The choice", "", *_regions_first(plain, study, folder),
            "The lightest pass and the pass with the most margin, and any pass between them, side "
            f"by side. The recommendation is {choice.get('rule')}: "
            f"{choice.get('chosen') or 'none'}, as {choice.get('why')}.", "",
            "| | Candidate | Grams | Time | Worst figure | Margin | Modifiers | Orca project |",
            "|---|---|---|---|---|---|---|---|"]
     for option in options:
-        margin = option.get("margin")
-        said = (f"{100 * margin:.0f}%" if isinstance(margin, int | float)
-                else "not known: no figure against a limit")
-        if option.get("thin"):
-            said += f", under the {100 * float(choice.get('thin_margin') or 0):g}% asked"
-        if option.get("unchecked"):
-            said += ", unchecked by any test, so not counted"
-        elif option.get("provisional"):
-            said += ", provisional: extrapolated below the published tests, counted"
-        project = _own(study, option["name"], option.get("project"), 1)
-        link = "-"
-        if project is not None:
-            shown = Path(os.path.relpath(project, folder)) if folder is not None else project
-            link = f"[{project.name}](<{shown.as_posix()}>)"
         role = option["role"] + (" (recommended)" if option["name"] == plain.get("recommended")
                                  else "")
         cells = [role, f"{option['name']} ({option.get('said', '')})",
                  _grams(option.get("grams")), _time(option.get("time_s")),
-                 str(option.get("worst", "")), said,
-                 "; ".join(option.get("modifiers") or ()) or "none", link]
+                 str(option.get("worst", "")), _margin(option, choice),
+                 "; ".join(option.get("modifiers") or ()) or "none",
+                 _link(study, option, folder)]
         out.append("| " + " | ".join(c.replace("|", "/").replace("\n", " ") for c in cells)
                    + " |")
     return [*out, ""]
+
+
+def _margin(option: dict[str, Any], choice: dict[str, Any]) -> str:
+    """A pass's margin in words, and whether the rule counts it."""
+    margin = option.get("margin")
+    said = (f"{100 * margin:.0f}%" if isinstance(margin, int | float)
+            else "not known: no figure against a limit")
+    if option.get("thin"):
+        said += f", under the {100 * float(choice.get('thin_margin') or 0):g}% asked"
+    if option.get("unchecked"):
+        said += ", unchecked by any test, so not counted"
+    elif option.get("provisional"):
+        said += ", provisional: extrapolated below the published tests, counted"
+    return said
+
+
+def _link(study: Path, option: dict[str, Any], folder: Path | None) -> str:
+    """A pass's Orca project, linked from `folder`."""
+    project = _own(study, option["name"], option.get("project"), 1)
+    if project is None:
+        return "-"
+    shown = Path(os.path.relpath(project, folder)) if folder is not None else project
+    return f"[{project.name}](<{shown.as_posix()}>)"
+
+
+def _regions_first(plain: dict[str, Any], study: Path, folder: Path | None) -> list[str]:
+    """Where the defaults pass without the margin (mqucifer/print-shop#469): the defaults plus
+    regions first, each region's place and settings, its grams and time beside the defaults';
+    then the whole part changed, where one was read, as the alternative; and what was tried and
+    why. [] where the defaults weren't given regions first."""
+    choice = plain.get("choice") or {}
+    if "tried" not in choice:
+        return []
+    local, whole = choice.get("local"), choice.get("whole")
+    base = choice.get("defaults") or {}
+    beside = (f", against the defaults' {_grams(base.get('grams'))} and "
+              f"{_time(base.get('time_s'))}")
+    out = ["### Defaults + regions", ""]
+    if local:
+        mark = " (recommended)" if local["name"] == plain.get("recommended") else ""
+        out += [f"**{local['name']}** ({local.get('said', '')}){mark}: "
+                f"{_grams(local.get('grams'))}, "
+                f"{_time(local.get('time_s'))}{beside}. Its worst figure: "
+                f"{local.get('worst', '')}; its margin {_margin(local, choice)}. Its Orca project: "
+                f"{_link(study, local, folder)}.", "",
+                "Each region, where it is and what it asks:", "",
+                *(f"- {m}" for m in local.get("modifiers") or ()), ""]
+    else:
+        out += ["None of the defaults plus regions read passes.", ""]
+    out += ["### The alternative: the whole part changed", ""]
+    if whole:
+        mark = " (recommended)" if whole["name"] == plain.get("recommended") else ""
+        out += [f"**{whole['name']}** ({whole.get('said', '')}){mark}: "
+                f"{_grams(whole.get('grams'))}, {_time(whole.get('time_s'))}{beside}. Its worst "
+                f"figure: {whole.get('worst', '')}; its margin {_margin(whole, choice)}. Its Orca "
+                f"project: {_link(study, whole, folder)}.", ""]
+    else:
+        out += ["None was read that passes.", ""]
+    return [*out, f"What was tried, and why: {choice['tried']}", ""]
 
 
 def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, Any],

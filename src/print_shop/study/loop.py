@@ -35,7 +35,10 @@ read every candidate sliced, the reads go by the model's rank, then the lightest
 before any as-printed read and outside the budget, says where it gives first, near its surface
 or deep (`study.solid`, mqucifer/print-shop#403), and where an as-printed read's worst lies far
 from all of them, that's said and targeted too; a candidate may make stronger only what gives
-first, there; one the reads so far settle isn't read; the gap
+first, there; where the defaults pass without the margin, the defaults plus a region at each
+place that keeps them from it are read first, combined where each gives its own place the
+margin, and the whole part's settings only where no region gives it (mqucifer/print-shop#469);
+one the reads so far settle isn't read; the gap
 between a pass and a fail is halved; a case read before on the same file and settings is taken
 as it was (`study.known`); and the study has a budget of strength reads, ending with its best
 pass and what it didn't try.
@@ -124,10 +127,13 @@ from print_shop.study.strategy import (
     GivesFirst,
     Strategy,
     choose,
+    fixes,
     gives_first,
     has_margin,
     joint_of,
+    limiting,
     moves,
+    on_defaults,
     provisional_margin,
     read_order,
     rests_said,
@@ -211,8 +217,10 @@ _SYSTEM = (
     "margin thin), read a stronger candidate that targets what gives first in it, though it's "
     "heavier, each such candidate, not only the first; and put a modifier region at each place "
     "the solid pass found loaded, the most "
-    "loaded first: the study doesn't end while its budget has reads and one of these is open, "
-    "and builds one itself where you recommend without. Once every candidate you queued has "
+    "loaded first; where the defaults pass without the margin, the defaults plus a region at "
+    "each place that keeps them from it come first, and the whole part's settings only where "
+    "no region gives it: the study doesn't end while its budget has reads and one of these is "
+    "open, and builds one itself where you recommend without. Once every candidate you queued has "
     "landed, `recommend` the pass the rule picks (the lightest with the margin it asks, else "
     "the one with the most margin), with your reason against the defaults, and what "
     f"you found as lessons for later parts like this. Read at least {LEAST_OWN} candidates of "
@@ -818,6 +826,13 @@ class _State:
     #: under `lock`, that a gate or a read's end notifies (mqucifer/print-shop#440).
     asking: dict[str, tuple[float, ...]] = field(default_factory=dict)
     ready: threading.Condition = field(init=False)
+    #: Where the defaults pass without the margin the rule counts (mqucifer/print-shop#469):
+    #: each place that keeps them from it, their worst under each case (`strategy.limiting`),
+    #: which the defaults plus a region there target first; and the study's own candidates so
+    #: queued as it began.
+    regions_first: bool = False
+    limiting: list[GivesFirst] = field(default_factory=list)
+    queued_first: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.ready = threading.Condition(self.lock)
@@ -975,7 +990,10 @@ def _aims(part: StudyPart, state: _State, done: list[Reading] | None = None
                     place, what=first.what, cell=first.cell, printed_as=name))
         else:
             add(first)
-    return [relabelled.get(id(p), p) for p in named] + extra
+    found = [relabelled.get(id(p), p) for p in named] + extra
+    # Each place that keeps passing defaults from the margin, which a region there alone
+    # targets (mqucifer/print-shop#469).
+    return found + [p for p in state.limiting if p not in found]
 
 
 #: What a candidate waiting for its strength read says where the study ends first.
@@ -1111,6 +1129,15 @@ def _strategy_said(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]
               "targets it" for a in aims] or ["- what gives first isn't known yet"]
     lines += [f"- {d.said()}" for d in state.disagree.values()]
     lines += [f"- {s.said()}" for s in strategy.steps(state.done(), part.defaults)]
+    if state.regions_first:
+        lines.append("The defaults pass, but without the margin the rule counts: the study "
+                     "reads the defaults plus a region at each place that keeps them from it "
+                     "first, combining them where each gives its own place the margin, and "
+                     "tries the whole part's settings only where no region gives it "
+                     "(mqucifer/print-shop#469).")
+        if state.queued_first:
+            lines.append("Queued by the study as it began: " + "; ".join(state.queued_first)
+                         + ".")
     targets = _targets(loop, part, state) if state.reads_made < strategy.most_reads else []
     if targets:
         lines.append("Open, and read before the study ends while its budget has reads, each "
@@ -1147,6 +1174,10 @@ JOINT_MARGIN_MM = 3.0
 #: What the study builds: walls +2 near the surface, infill +10 points deep.
 MORE_WALLS = 2
 MORE_INFILL = 10.0
+#: The radii a region the study builds at a place is tried at, where passing defaults are given
+#: regions first, the least first: the least whose section in the part is deep enough for its
+#: infill (`regions.infill_depth`), so it's sized to the part there (mqucifer/print-shop#469).
+RADII_MM = (BOX_MM, 1.5 * BOX_MM, PLACE_MM)
 
 
 class _Spent(ValueError):
@@ -1159,17 +1190,35 @@ class _Target:
 
     key: str
     #: `thin`: a candidate stronger than the lightest pass, whose margin is thin, at what gives
-    #: first in it; `modifier`: a modifier region at a place the solid pass found loaded.
+    #: first in it; `modifier`: a modifier region at a place the solid pass found loaded;
+    #: `local`: the defaults, passing without the margin, plus a region at a place that keeps
+    #: them from it; `combine`: the defaults plus the regions that each gave their place the
+    #: margin, together (mqucifer/print-shop#469).
     kind: str
     share: float
     #: What a candidate targets to take it: at a thin pass, what gives first in it and the
-    #: solid pass's places there; at a place, the place.
+    #: solid pass's places there; at a place, the place; combined, each place.
     aims: tuple[GivesFirst, ...]
     #: The thin pass, where it's one.
     base: Reading | None = None
+    #: A local place's step: 0 its own pattern denser, 1 a stronger pattern, where the first
+    #: didn't give the place the margin.
+    step: int = 0
+    #: Combined, the passes on the defaults whose regions it takes together: the lightest that
+    #: gives each place the margin.
+    parts: tuple[Reading, ...] = ()
 
     def said(self) -> str:
         first = self.aims[0]
+        if self.kind == "local":
+            how = "denser" if self.step == 0 else "a stronger pattern"
+            return (f"the defaults plus a region at {_where(first)}, {how}, where "
+                    f"{first.what_said()} keeps the defaults from the margin under {first.case}, "
+                    f"at {100 * first.share:.0f}% of its limit")
+        if self.kind == "combine":
+            return ("the defaults plus the regions that each gave their place the margin, "
+                    f"together: {', '.join(r.candidate.name for r in self.parts)}'s, at "
+                    + "; ".join(_where(a) for a in self.aims))
         if self.kind == "thin":
             assert self.base is not None
             return (f"a candidate stronger than {self.base.candidate.name}, the lightest pass, "
@@ -1186,11 +1235,23 @@ class _Target:
     def takes(self, part: StudyPart, candidate: Candidate) -> bool:
         """Whether `candidate` takes it: a region at its place asking more than the part round
         it, or stronger than the thin pass at what gives first in it."""
+        if self.kind in ("local", "combine") and not on_defaults(candidate, part.defaults,
+                                                                 part.turn):
+            return False
+        if self.kind == "combine":
+            asked = {_region_said(r) for r in candidate.regions}
+            return all(_region_said(r) in asked for p in self.parts for r in p.candidate.regions)
         holds = _holds(part, candidate)
-        if self.kind == "modifier":
-            return any(m.region is not None and m.stronger
-                       and self.aims[0].at_place(m.region, holds)
-                       for m in moves(candidate, part.defaults, part.turn))
+        if self.kind in ("modifier", "local"):
+            found = [m.region for m in moves(candidate, part.defaults, part.turn)
+                     if m.region is not None and m.stronger
+                     and self.aims[0].at_place(m.region, holds)]
+            if self.kind == "local":
+                # Its own pattern denser, or another pattern: each step is its own target.
+                own = part.defaults.pattern
+                return any((r.settings.pattern in (None, own)) == (self.step == 0)
+                           for r in found)
+            return bool(found)
         assert self.base is not None
         return bool(stronger_at(candidate, self.base.candidate, part.defaults, self.aims, holds,
                                 part.may_turn and len(part.shaper.poses) > 1))
@@ -1216,9 +1277,96 @@ def _all_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Targe
                      a.share, (a,))
              for a in aims if a.solid and a.share >= strategy.modifier_at - NOISE
              and (a.at is not None or bool(a.joint))]
-    if (target := _thin_target(loop, part, state, done, aims)) is not None:
+    if state.regions_first:
+        # Passing defaults are given regions first, and the whole part's settings only where no
+        # region gives the margin (mqucifer/print-shop#469).
+        found += _local_targets(loop, part, state, done)
+        whole = _whole_opens(loop, part, state, done, found)
+    else:
+        whole = True
+    if whole and (target := _thin_target(loop, part, state, done, aims)) is not None:
         found.append(target)
-    return sorted(found, key=lambda t: -t.share)
+    # The most loaded first; a stronger pattern at a place only once every place has had its
+    # first region (mqucifer/print-shop#469).
+    return sorted(found, key=lambda t: (t.step, -t.share))
+
+
+def _where(aim: GivesFirst) -> str:
+    return (f"({', '.join(f'{v:g}' for v in aim.at)})" if aim.at is not None
+            else f"the joint {aim.joint}")
+
+
+def _region_said(region: Any) -> tuple[str, str]:
+    """A region by what it asks, its shape and settings, whatever its name."""
+    return repr(region.shape), repr(region.settings)
+
+
+def _on_defaults(part: StudyPart, reading: Reading) -> bool:
+    return reading.candidate.name != DEFAULTS and on_defaults(reading.candidate, part.defaults,
+                                                              part.turn)
+
+
+def _local_reads(part: StudyPart, done: list[Reading]) -> list[Reading]:
+    """The passes read on the defaults plus regions, the lightest first."""
+    return sorted((r for r in done if _on_defaults(part, r) and _read_through(r) and r.passes
+                   and r.sliced is not None),
+                  key=lambda r: (float(r.sliced.grams or 0),  # type: ignore[union-attr]
+                                 int(r.sliced.time_s or 0)))  # type: ignore[union-attr]
+
+
+def _fixing(loop: StudyLoop, part: StudyPart, state: _State, place: GivesFirst,
+            reads: list[Reading]) -> list[Reading]:
+    """Of `reads`, those that give a place the margin (`strategy.fixes`), in their order."""
+    own, _, others = _placing(part, state)
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    return [r for r in reads if fixes(r, place, own, part.name, others, thin_margin)]
+
+
+def _local_targets(loop: StudyLoop, part: StudyPart, state: _State, done: list[Reading]
+                   ) -> list[_Target]:
+    """The defaults plus a region at each place that keeps them from the margin, its own
+    pattern denser; at a core where that was read and nothing on the defaults gives the place
+    the margin, a stronger pattern there too; and where every place has a pass on the defaults
+    that gives it the margin but none gives the part it, those passes' regions together. None
+    once a pass on the defaults has the margin."""
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    reads = _local_reads(part, done)
+    if any(has_margin(r, thin_margin) for r in reads):
+        return []
+    found = []
+    fixed: list[Reading | None] = []
+    for k, place in enumerate(state.limiting):
+        first = _Target(f"local {k}", "local", place.share, (place,))
+        found.append(first)
+        fixing = _fixing(loop, part, state, place, reads)
+        fixed.append(fixing[0] if fixing else None)
+        if place.what == "core" and not fixing and any(
+                first.takes(part, r.candidate) for r in reads):
+            found.append(_Target(f"local {k} pattern", "local", place.share, (place,), step=1))
+    chosen: list[Reading] = []
+    for reading in fixed:
+        if reading is not None and all(reading is not c for c in chosen):
+            chosen.append(reading)
+    if len(state.limiting) > 1 and all(r is not None for r in fixed) and len(chosen) > 1:
+        found.append(_Target("combine", "combine", max(p.share for p in state.limiting),
+                             tuple(state.limiting), parts=tuple(chosen)))
+    return found
+
+
+def _whole_opens(loop: StudyLoop, part: StudyPart, state: _State, done: list[Reading],
+                 targets: list[_Target]) -> bool:
+    """Whether the whole part's settings are tried, where passing defaults are given regions
+    first (mqucifer/print-shop#469): only where none on the defaults has the margin, none is
+    still reading, and no region is left open to try that the budget spares a read for."""
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    if any(has_margin(r, thin_margin) for r in _local_reads(part, done)):
+        return False
+    by_name = {r.candidate.name: r for r in state.readings}
+    if any(n in by_name and _on_defaults(part, by_name[n]) for n in state.pending):
+        return False
+    regions = _spare(loop, part, state) > 0
+    return not [t for t in _open(part, state, [t for t in targets if t.kind != "thin"])
+                if regions or t.kind not in REGIONS]
 
 
 def _thin_target(loop: StudyLoop, part: StudyPart, state: _State, done: list[Reading],
@@ -1277,11 +1425,89 @@ def _thin_explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: C
 def _targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
     """The targets still open: none taken by a candidate read or reading, nor built by the
     study before."""
-    tried = [r.candidate for r in state.readings[1:]
+    found = _open(part, state, _all_targets(loop, part, state))
+    if state.regions_first and _spare(loop, part, state) <= 0:
+        return [t for t in found if t.kind not in REGIONS]
+    return found
+
+
+#: The targets of a region on passing defaults, one place at a time (mqucifer/print-shop#469):
+#: read only while the budget spares a read past those it keeps (`_spare`).
+REGIONS = ("local", "modifier")
+
+
+def _whole_tried(loop: StudyLoop, part: StudyPart, state: _State) -> bool:
+    """Whether the whole part changed was tried as the fallback the budget keeps a read for
+    (mqucifer/print-shop#469): the study's own built for the thin target, a candidate off the
+    defaults' own settings, read or reading, that's stronger than the thin pass where it gives
+    first (`_thin_explores`), or one read that passes with the margin the rule counts. A lighter
+    or weaker one, as the model's fewer walls, isn't: the read stays kept (the review of
+    mqucifer/print-shop#470)."""
+    if any(key.startswith("thin ") for key in state.built):
+        return True
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    done = state.done()
+    for reading in state.readings:
+        if reading.candidate.name == DEFAULTS or _on_defaults(part, reading):
+            continue
+        read = _read_through(reading)
+        if not read and reading.candidate.name not in state.pending:
+            continue
+        if read and reading.passes and has_margin(reading, thin_margin):
+            return True
+        if _thin_explores(loop, part, state, reading.candidate, done):
+            return True
+    return False
+
+
+def _kept(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
+    """The reads the budget keeps from regions one place at a time, where passing defaults are
+    given regions first (mqucifer/print-shop#469), each in words: one for the regions together,
+    where there's more than one place, until they're read or the whole part is tried; and one
+    for the whole part, until it's tried. None once a pass on the defaults has the margin."""
+    thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
+    if any(has_margin(r, thin_margin) for r in _local_reads(part, state.done())):
+        return []
+    whole = _whole_tried(loop, part, state)
+    kept = []
+    if len(state.limiting) > 1 and "combine" not in state.built and not whole:
+        kept.append("the regions together")
+    if not whole:
+        kept.append("the whole part changed")
+    return kept
+
+
+def _spare(loop: StudyLoop, part: StudyPart, state: _State) -> int:
+    """The strength reads the budget spares for a region one place at a time
+    (mqucifer/print-shop#469): its reads left, less those queued and not yet given one, less
+    those it keeps (`_kept`)."""
+    strategy = loop.strategy
+    if strategy is None:
+        return 0
+    with state.lock:
+        held = len([n for n in state.pending if n not in state.gated])
+        left = strategy.most_reads - state.reads_made - held
+    return left - len(_kept(loop, part, state))
+
+
+def _held_back(loop: StudyLoop, part: StudyPart, state: _State) -> list[_Target]:
+    """The regions one place at a time the budget held no read for, past those it keeps."""
+    if not state.regions_first or _spare(loop, part, state) > 0:
+        return []
+    return [t for t in _open(part, state, _all_targets(loop, part, state)) if t.kind in REGIONS]
+
+
+def _open(part: StudyPart, state: _State, targets: list[_Target]) -> list[_Target]:
+    """Of `targets`, those none read or reading takes, nor built by the study before. Where
+    passing defaults were given regions first, a stronger whole part is what's asked once none
+    gave the margin, so those regions don't take it (mqucifer/print-shop#469)."""
+    tried = [r for r in state.readings[1:]
              if r.candidate.name in state.pending
              or (r.candidate.name in state.finished and _read_through(r))]
-    return [t for t in _all_targets(loop, part, state)
-            if t.key not in state.built and not any(t.takes(part, c) for c in tried)]
+    return [t for t in targets
+            if t.key not in state.built and not any(
+                t.takes(part, r.candidate) for r in tried
+                if not (t.kind == "thin" and state.regions_first and _on_defaults(part, r)))]
 
 
 def _explores(loop: StudyLoop, part: StudyPart, state: _State, candidate: Candidate) -> str:
@@ -1298,24 +1524,45 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
     the part for Orca to build it as asked (`regions.infill_depth`), or isn't made, and the
     walls are asked in its place; a region asking walls asks what its depth holds, where that's
     more than the base's own, as a region too shallow for infill is too shallow for 2 more
-    walls than the part's (mqucifer/print-shop#440)."""
+    walls than the part's (mqucifer/print-shop#440).
+
+    Where passing defaults are given regions first (mqucifer/print-shop#469), each region is on
+    the defaults: at a place that keeps them from the margin, its skin's walls, or its core's
+    own pattern denser, at a density the tests of that pattern check, and at the next step a
+    stronger pattern, gyroid (grid where the defaults are gyroid), at a checked density too;
+    its cylinder sized to the part's section there, the least of `RADII_MM` deep enough for its
+    infill. Combined, the regions of the passes that each gave their place the margin."""
+    if target.kind == "combine":
+        return [_combined(part, state, target)]
     thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
-    base = target.base or choose(state.done(), thin_margin).lightest or state.readings[0]
+    local = state.regions_first and target.kind in ("local", "modifier")
+    base = (state.readings[0] if local
+            else target.base or choose(state.done(), thin_margin).lightest or state.readings[0])
     own = base.candidate.settings.over(part.defaults)
     first = target.aims[0]
-    changes: list[tuple[str, float]] = []
+    changes: list[tuple[str, float, str]] = []
     walls, dense = int(own.walls or 0), float(own.infill or 0)
     width = float(part.defaults.line_width or 0.45)
     height = float(part.defaults.layer_height or 0.2)
+    pattern = str(own.pattern or "")
     # The depth a region of infill needs: the base's own walls on each face, and room for its
     # lines between them.
     room = infill_depth(walls, width, height)
-    if walls < WALLS[1]:
-        changes.append(("walls", min(walls + MORE_WALLS, WALLS[1])))
-    if dense < infill.MOST:
-        changes.append(("infill", min(dense + MORE_INFILL, infill.MOST)))
-    if first.what == "core":
-        changes.reverse()
+    if target.kind == "local" and target.step == 1:
+        stronger = "gyroid" if pattern != "gyroid" else "grid"
+        changes.append(("infill", _checked(stronger, dense), stronger))
+    else:
+        if walls < WALLS[1]:
+            changes.append(("walls", min(walls + MORE_WALLS, WALLS[1]), ""))
+        if dense < infill.MOST:
+            changes.append(("infill", _checked(pattern, dense) if local
+                            else min(dense + MORE_INFILL, infill.MOST), ""))
+        if first.what == "core":
+            changes.reverse()
+    if target.kind == "local" and first.what in ("skin", "core"):
+        # A local place is targeted by what strengthens it alone: its skin's walls, its core's
+        # infill (`GivesFirst.region_settings`).
+        changes = [c for c in changes if c[0] == ("walls" if first.what == "skin" else "infill")]
     on = base.candidate.name
 
     def whole(setting: str, value: float) -> Callable[[str], Candidate]:
@@ -1325,36 +1572,49 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
             return replace(base.candidate, name=name, aim="", explores="", settings=settings)
         return make
 
-    def region(setting: str, value: float, item: dict[str, Any]) -> Callable[[str], Candidate]:
+    def made(name: str, setting: str, value: float, item: dict[str, Any]) -> Candidate:
+        asked: float = int(value) if setting == "walls" else value
+        args: dict[str, Any] = {"settings": base.candidate.settings.given(),
+                                "turn": list(base.candidate.turn),
+                                "regions": [{**item, setting: asked}]}
+        if base.candidate.wall_sequence:
+            args["wall_sequence"] = base.candidate.wall_sequence
+        if setting == "walls":
+            # As many as its depth holds, up to those asked: more than the base's own, or it
+            # isn't stronger there.
+            held = _walls_held(part, part.shaper.candidate(name, {
+                **args, "regions": [{**item, "infill": float(dense or infill.LEAST)}]}))
+            if held is not None and held < asked:
+                if held <= walls:
+                    raise ValueError(f"its region holds {held} wall{'s' if held != 1 else ''}"
+                                     f" of its own, no more than the part's {walls}")
+                args["regions"] = [{**item, setting: held}]
+        candidate = part.shaper.candidate(name, args)
+        if setting == "infill":
+            _infill_room(part, candidate, room, walls)
+        return candidate
+
+    def region(setting: str, value: float, items: list[dict[str, Any]]
+               ) -> Callable[[str], Candidate]:
         def make(name: str) -> Candidate:
-            asked: float = int(value) if setting == "walls" else value
-            args: dict[str, Any] = {"settings": base.candidate.settings.given(),
-                                    "turn": list(base.candidate.turn),
-                                    "regions": [{**item, setting: asked}]}
-            if base.candidate.wall_sequence:
-                args["wall_sequence"] = base.candidate.wall_sequence
-            if setting == "walls":
-                # As many as its depth holds, up to those asked: more than the base's own, or
-                # it isn't stronger there.
-                held = _walls_held(part, part.shaper.candidate(name, {
-                    **args, "regions": [{**item, "infill": float(dense or infill.LEAST)}]}))
-                if held is not None and held < asked:
-                    if held <= walls:
-                        raise ValueError(f"its region holds {held} wall{'s' if held != 1 else ''}"
-                                         f" of its own, no more than the part's {walls}")
-                    args["regions"] = [{**item, setting: held}]
-            made = part.shaper.candidate(name, args)
-            if setting == "infill":
-                _infill_room(part, made, room, walls)
-            return made
+            # The least that's made: a cylinder too shallow for its infill is tried wider.
+            error: ValueError | None = None
+            for item in items:
+                try:
+                    return made(name, setting, value, item)
+                except ValueError as exc:
+                    error = exc
+            assert error is not None
+            raise error
         return make
 
     found: list[tuple[str, Callable[[str], Candidate]]] = []
     joints = _placing(part, state)[1]
     named = [r.name for r in joints if first.joint and r.name == first.joint] or [
         r.name for r in joints if first.joint and joint_of(r.name) == joint_of(first.joint)]
-    for setting, value in changes:
-        said = f"{setting} {value:g}"
+    for setting, value, other in changes:
+        said = f"{setting} {value:g}" + (f", {other}" if other else "")
+        extra = {"pattern": other} if other else {}
         if target.kind == "thin" and first.what != "joint":
             found.append((f"{on} with {said} on the whole part", whole(setting, value)))
             continue
@@ -1362,14 +1622,63 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
             depth = walls_depth(int(value), width, height) if setting == "walls" else room
             margin = min(max(JOINT_MARGIN_MM, math.ceil(10 * depth + 5) / 10), 20.0)
             found.append((f"{on} with a region round {', '.join(named)}, {said}", region(
-                setting, value, {"joints": named, "margin": margin})))
-        if first.at is not None and (
-                cylinder := _round(part, first.at, base.candidate.turn)) is not None:
-            found.append((f"{on} with a cylinder {BOX_MM:g} mm in radius round "
-                          f"({', '.join(f'{v:g}' for v in first.at)}), {said}", region(
-                              setting, value, {"name": f"study-{len(state.built) + 1}",
-                                               "cylinder": cylinder})))
+                setting, value, [{"joints": named, "margin": margin, **extra}])))
+        if first.at is None:
+            continue
+        radii = RADII_MM if local else (BOX_MM,)
+        items = [{"name": f"study-{len(state.built) + 1}", "cylinder": cylinder, **extra}
+                 for radius in radii
+                 if (cylinder := _round(part, first.at, base.candidate.turn, radius)) is not None]
+        if items:
+            size = (f"{BOX_MM:g} mm in radius" if len(radii) == 1 else
+                    f"{BOX_MM:g} to {PLACE_MM:g} mm in radius, the least deep enough,")
+            at = ", ".join(f"{v:g}" for v in first.at)
+            found.append((f"{on} with a cylinder {size} round ({at}), {said}",
+                          region(setting, value, items)))
     return found
+
+
+def _checked(pattern: str, dense: float) -> float:
+    """Infill +10 points, at least the density the published tests of `pattern` check it from
+    (`infill.checked_from`), so a region's margin is one the rule counts
+    (mqucifer/print-shop#469); at most `infill.MOST`."""
+    try:
+        least = infill.checked_from(pattern)
+    except KeyError:
+        least = 0.0
+    return min(max(dense + MORE_INFILL, least), infill.MOST)
+
+
+def _combined(part: StudyPart, state: _State, target: _Target
+              ) -> tuple[str, Callable[[str], Candidate]]:
+    """The defaults plus the regions of the passes that each gave their place the margin,
+    together, each once (mqucifer/print-shop#469): a name two share is told apart by its
+    candidate's."""
+    base = state.readings[0].candidate
+    names = ", ".join(r.candidate.name for r in target.parts)
+
+    def make(name: str) -> Candidate:
+        regions: list[Any] = []
+        meshes: dict[str, Path] = {}
+        notes: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for reading in target.parts:
+            candidate = reading.candidate
+            for region in candidate.regions:
+                if _region_said(region) in seen:
+                    continue
+                seen.add(_region_said(region))
+                called = region.name
+                if any(r.name == called for r in regions):
+                    called = f"{region.name}-{candidate.name}"
+                regions.append(replace(region, name=called))
+                if region.name in candidate.meshes:
+                    meshes[called] = candidate.meshes[region.name]
+            notes += [n for n in candidate.notes if n not in notes]
+        return replace(base, name=name, regions=tuple(regions), meshes=meshes,
+                       notes=tuple(notes), why="", aim="", explores="", rank=None)
+
+    return f"the defaults with {names}'s regions together", make
 
 
 def _walls_held(part: StudyPart, candidate: Candidate) -> int | None:
@@ -1417,8 +1726,8 @@ def _infill_room(part: StudyPart, candidate: Candidate, room: float, walls: int)
 
 
 def _round(part: StudyPart, at: tuple[float, float, float],
-           turn: tuple[float, float, float]) -> dict[str, Any] | None:
-    """A cylinder `BOX_MM` in radius round a place, along the layers' axis of the pose `turn`
+           turn: tuple[float, float, float], radius: float = BOX_MM) -> dict[str, Any] | None:
+    """A cylinder `radius` round a place, along the layers' axis of the pose `turn`
     (the candidate's it's built on, which may not be the part's own) and `BOX_MM` each way
     along it, within the part's own bounds: that place's region. A cylinder, not a box: the
     reader of a region's depth (`regions.walls_held`) reads the circles on its section's ridge,
@@ -1435,10 +1744,11 @@ def _round(part: StudyPart, at: tuple[float, float, float],
         return None
     centre = [float(v) for v in at]
     centre[k] = start
-    return {"at": centre, "axis": axis, "radius": BOX_MM, "length": round(end - start, 3)}
+    return {"at": centre, "axis": axis, "radius": radius, "length": round(end - start, 3)}
 
 
-def _build(loop: StudyLoop, part: StudyPart, state: _State, target: _Target) -> str:
+def _build(loop: StudyLoop, part: StudyPart, state: _State, target: _Target,
+           why: str = "as the model ended without") -> str:
     """The study's own candidate for an open target the model ended without, queued: its
     name, or "" where none could be, which is kept with why. Raises `_Spent` where the budget
     has no read for it."""
@@ -1454,7 +1764,7 @@ def _build(loop: StudyLoop, part: StudyPart, state: _State, target: _Target) -> 
                 errors.append(f"{said} doesn't take it")
                 continue
             candidate = replace(candidate, why=(
-                f"the study's own, as the model ended without {target.said()}: {said}")[:600])
+                f"the study's own, {why} {target.said()}: {said}")[:600])
             _queue(loop, part, state, candidate)
         except _Spent:
             raise
@@ -1468,6 +1778,38 @@ def _build(loop: StudyLoop, part: StudyPart, state: _State, target: _Target) -> 
     return ""
 
 
+def _start_local(loop: StudyLoop, part: StudyPart, state: _State, base: Reading) -> list[str]:
+    """Where the defaults pass without the margin the rule counts (mqucifer/print-shop#469):
+    the places that keep them from it, their worst under each case (`strategy.limiting`), and
+    the study's own candidates of the defaults plus a region at each, with the solid pass's
+    places, the most loaded first, queued before the model's first turn, as many as the budget
+    spares past the reads it keeps for their regions together and for the whole part
+    (`_spare`): each in words. [] where the defaults fail, or have the margin."""
+    strategy = loop.strategy
+    if strategy is None or not part.cases or not base.passes \
+            or has_margin(base, strategy.thin_margin):
+        return []
+    own, joints, others = _placing(part, state)
+    state.limiting = limiting(base, own, joints, part.name, others, strategy.thin_margin)
+    state.regions_first = True
+    queued: list[str] = []
+    while state.own < loop.max_candidates:
+        # Only what the budget spares: `_targets` holds back a region past it.
+        target = next((t for t in _targets(loop, part, state)
+                       if t.kind in ("local", "modifier")), None)
+        if target is None:
+            break
+        try:
+            name = _build(loop, part, state, target,
+                          "read first as the defaults pass without the margin:")
+        except _Spent:
+            break
+        if name:
+            queued.append(f"{name}, {state.built[target.key][0]}")
+    state.queued_first = queued
+    return queued
+
+
 def _untried_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[str]:
     """Each target the study ended with open, and why: the budget, or what the study's own
     candidate for it came to."""
@@ -1478,6 +1820,9 @@ def _untried_targets(loop: StudyLoop, part: StudyPart, state: _State) -> list[st
            else f"its limit of {loop.max_candidates} candidates was reached first"
            if state.own >= loop.max_candidates else "the study ended first")
     said = [f"{t.said()}: {why}" for t in _targets(loop, part, state)]
+    kept = " and ".join(_kept(loop, part, state))
+    held = f"not read, as the budget kept its last reads for {kept}" if kept else why
+    said += [f"{t.said()}: {held}" for t in _held_back(loop, part, state)]
     by_name = {r.candidate.name: r for r in state.readings}
     for target, outcome in state.built.values():
         reading = by_name.get(outcome)
@@ -1513,45 +1858,119 @@ def _modifiers_said(part: StudyPart, candidate: Candidate, aims: list[GivesFirst
     said = []
     for region in candidate.regions:
         at = [a for a in aims if (a.at is not None or a.joint) and a.at_place(region, holds)]
-        where = "; ".join(
+        # Each place once: a local place is the as-printed worst it was read from too.
+        where = "; ".join(dict.fromkeys(
             (f"({', '.join(f'{v:g}' for v in a.at)})" if a.at is not None
              else f"the joint {a.joint}")
             + f", {a.what_said()} at {100 * a.share:.0f}% of its limit"
-            + (" read solid" if a.solid else f" in {a.of}") + f" under {a.case}" for a in at)
+            + (" read solid" if a.solid else f" in {a.of}") + f" under {a.case}" for a in at))
         said.append(f"region {region.name}, {region.settings.said()}: "
                     + (f"at {where}" if where else "at no place the study named"))
     return said
 
 
+def _option(part: StudyPart, reading: Reading, role: str, aims: list[GivesFirst],
+            strategy: Strategy) -> dict[str, Any]:
+    """A pass as the person chooses it: its grams, time, worst figure and margin, each region
+    and the place it changed, and its Orca project."""
+    said, worst = _worst_said(reading)
+    sliced = reading.sliced
+    assert sliced is not None
+    try:
+        modifiers = _modifiers_said(part, reading.candidate, aims)
+    except Exception:  # noqa: BLE001 - a region that can't be placed is said as it is
+        modifiers = [f"region {r.said()}" for r in reading.candidate.regions]
+    return {
+        "name": reading.candidate.name, "role": role, "said": reading.candidate.said(),
+        "grams": sliced.grams, "time_s": sliced.time_s, "worst": said,
+        "share": worst.share if worst is not None and math.isfinite(worst.share) else None,
+        "margin": worst.margin if worst is not None and math.isfinite(worst.share) else None,
+        "thin": thin(reading, strategy.thin_margin),
+        "unchecked": unchecked_margin(reading),
+        "provisional": provisional_margin(reading), "modifiers": modifiers,
+        "has_margin": has_margin(reading, strategy.thin_margin),
+        "project": str(sliced.project) if sliced.project else None}
+
+
 def _choice_plain(loop: StudyLoop, part: StudyPart, state: _State,
                   aims: list[GivesFirst]) -> dict[str, Any]:
     """The passes the person chooses between, side by side, and the one the rule recommends,
-    for the table and the review (mqucifer/print-shop#433): {} with no load cases."""
+    for the table and the review (mqucifer/print-shop#433): {} with no load cases. Where
+    passing defaults were given regions first (mqucifer/print-shop#469), the best pass of the
+    defaults plus regions, and of the whole part changed, the alternative, each the lightest
+    with the margin else the one with the most, beside the defaults' grams and time, and what
+    was tried and why."""
     if not part.cases:
         return {}
     strategy = loop.strategy or Strategy()
     choice: Choice = choose(state.done(), strategy.thin_margin)
-    options = []
-    for role, reading in choice.options():
-        said, worst = _worst_said(reading)
-        sliced = reading.sliced
-        assert sliced is not None
-        try:
-            modifiers = _modifiers_said(part, reading.candidate, aims)
-        except Exception:  # noqa: BLE001 - a region that can't be placed is said as it is
-            modifiers = [f"region {r.said()}" for r in reading.candidate.regions]
-        options.append({
-            "name": reading.candidate.name, "role": role, "said": reading.candidate.said(),
-            "grams": sliced.grams, "time_s": sliced.time_s, "worst": said,
-            "share": worst.share if worst is not None and math.isfinite(worst.share) else None,
-            "margin": worst.margin if worst is not None and math.isfinite(worst.share) else None,
-            "thin": thin(reading, strategy.thin_margin),
-            "unchecked": unchecked_margin(reading),
-            "provisional": provisional_margin(reading), "modifiers": modifiers,
-            "project": str(sliced.project) if sliced.project else None})
-    return {"thin_margin": strategy.thin_margin, "modifier_at": strategy.modifier_at,
-            "rule": strategy.rule(), "chosen": choice.chosen.candidate.name
-            if choice.chosen is not None else None, "why": choice.why, "options": options}
+    options = [_option(part, reading, role, aims, strategy)
+               for role, reading in choice.options()]
+    plain: dict[str, Any] = {
+        "thin_margin": strategy.thin_margin, "modifier_at": strategy.modifier_at,
+        "rule": strategy.rule(), "chosen": choice.chosen.candidate.name
+        if choice.chosen is not None else None, "why": choice.why, "options": options}
+    if state.regions_first:
+        local = _best_of([r for r in choice.passes if _on_defaults(part, r)],
+                         strategy.thin_margin)
+        whole = _best_of([r for r in choice.passes if r.candidate.name != DEFAULTS
+                          and not _on_defaults(part, r)], strategy.thin_margin)
+        base = state.readings[0].sliced
+        plain.update(
+            local=_option(part, local, "defaults + regions", aims, strategy)
+            if local is not None else None,
+            whole=_option(part, whole, "the whole part changed", aims, strategy)
+            if whole is not None else None,
+            defaults={"grams": base.grams if base else None,
+                      "time_s": base.time_s if base else None},
+            tried=_tried_said(loop, part, state))
+    return plain
+
+
+def _best_of(passes: list[Reading], thin_margin: float) -> Reading | None:
+    """Of passes, the lightest first, the lightest with the margin the rule counts, else the
+    one with the most margin: the rule, among them."""
+    if not passes:
+        return None
+    return choose(passes, thin_margin).chosen
+
+
+def _tried_said(loop: StudyLoop, part: StudyPart, state: _State) -> str:
+    """What was tried where passing defaults were given regions first, and why
+    (mqucifer/print-shop#469): the places, the reads on the defaults, and whether whole-part
+    changes were tried, and why."""
+    strategy = loop.strategy or Strategy()
+    done = state.done()
+    reads = [r.candidate.name for r in done if _on_defaults(part, r) and _read_through(r)]
+    places = "; ".join(f"{_where(p)}, {p.what_said()} under {p.case} at "
+                       f"{100 * p.share:.0f}% of its limit" for p in state.limiting)
+    said = (f"The defaults pass without the {100 * strategy.thin_margin:g}% margin the rule "
+            "counts, so the defaults plus a region at each place that keeps them from it were "
+            "tried first" + (f", at {places}" if places else ", but none of them has a place a "
+                             "region can take")
+            + f"; read on the defaults: {', '.join(reads) or 'none'}.")
+    held = [t.said() for t in _held_back(loop, part, state)]
+    if held:
+        kept = " and ".join(_kept(loop, part, state))
+        said += (f" Not tried, as the budget kept its last reads for {kept}: " if kept
+                 else " Not tried, as the budget was spent first: ") + "; ".join(held) + "."
+    whole = [r.candidate.name for r in done if r.candidate.name != DEFAULTS
+             and not _on_defaults(part, r) and _read_through(r)]
+    also = f" Read with the whole part changed: {', '.join(whole)}." if whole else ""
+    wide = [r for r in _local_reads(part, done) if has_margin(r, strategy.thin_margin)]
+    if wide:
+        return (said + f" {wide[0].candidate.name} gives the margin, so the study tried no "
+                "whole-part change of its own." + also)
+    names = {r.candidate.name for r in state.readings}
+    own = [name for key, (_, name) in state.built.items()
+           if key.startswith("thin ") and name in names]
+    if own:
+        return (said + " None gave the margin, so the study tried the whole part's settings: "
+                f"{', '.join(own)}." + also)
+    why = ("its budget was spent first" if state.reads_made >= strategy.most_reads
+           else "the study ended first")
+    return said + f" None gave the margin; the study tried no whole-part change of its own, as " \
+        f"{why}." + also
 
 
 def _explore_first(loop: StudyLoop, part: StudyPart, state: _State) -> str:
@@ -1724,6 +2143,15 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         part.limits.check(Candidate(DEFAULTS, part.defaults), part.defaults, part.wall_sequence)
     except OutOfLimits as exc:
         base.ruled_out = "; ".join(w for w in (base.ruled_out, f"the profile's own: {exc}") if w)
+    if not base.error and not base.ruled_out:
+        try:
+            # Passing defaults are given regions first (mqucifer/print-shop#469).
+            if _start_local(loop, part, state, base):
+                messages[1]["content"] = _user(part, loop, base,
+                                               _strategy_said(loop, part, state))
+        except BaseException:
+            _stop_all(part, state)
+            raise
     if base.error:
         # The part and the profiles are every candidate's: what refuses the defaults, such as a
         # plate that won't take the filament, refuses them all. One no host could take, as one

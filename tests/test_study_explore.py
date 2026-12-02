@@ -483,9 +483,9 @@ def test_the_studys_own_modifier_lies_along_the_layers_of_the_pose_it_builds_on(
 
 
 def _thin_core(strategy: Strategy | None = None) -> StudyLoop:
-    """The defaults' core at 90% of its limit, thin. c1, denser at 16%, takes the thin target
-    and reads thin too; then c2 asks grid at 20%, heavier and slower than the defaults, a pass,
-    and targets the core that gives first in them."""
+    """The defaults' core at 90% of its limit. c1 asks it denser at 16%; then c2 asks grid at
+    20%, heavier and slower than the defaults, a pass, and targets the core that gives first in
+    them."""
     return StudyLoop(strategy=strategy or Strategy(), least_own=1, chat=Script(
         ("read", {"why": "denser", "settings": {"infill": 16}}), ("wait", {}),
         ("read", {"why": "across the layers, grid", "settings": {"pattern": "grid",
@@ -500,25 +500,38 @@ def test_under_a_thin_margin_a_heavier_grid_at_the_core_is_read_after_another_to
 ) -> None:
     """mqucifer/print-shop#440: a real part's study read one stronger candidate, then dropped
     the model's grid candidates at its core as heavier and slower than the defaults, a pass.
-    Here c1 takes the thin target first; c2, grid at 20%, is read though it's heavier than the
-    defaults, whose margin is thin, and gives the margin the rule recommends."""
+    Here the defaults' core is thin at one place, so the study reads the defaults plus a region
+    there first, c1 (mqucifer/print-shop#469), which this made-up `load` reads as the part
+    round it, thin. The model's c2, denser at 16%, is read and thin too; c3, grid at 20%, is read
+    though it's heavier than the defaults, whose margin is thin; and once the study's stronger
+    pattern there, c4, is read thin as well, c3's margin is what the rule recommends."""
     loading = _with(part, skin=0.6, core=13.5)
-    result = run(_thin_core(), part)
-    base, c1, c2 = (_named(result, n) for n in (DEFAULTS, "c1", "c2"))
-    assert thin(base) and base.passes and c1.candidate.explores and thin(c1)
-    assert c2.candidate.explores == "", "the thin target was taken by c1"
-    heavier, lighter = c2.sliced, base.sliced
+    result = run(StudyLoop(least_own=1, chat=Script(
+        ("read", {"why": "denser", "settings": {"infill": 16}}), ("wait", {}),
+        ("read", {"why": "across the layers, grid", "settings": {"pattern": "grid",
+                                                                 "infill": 20}}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": "c3", "reason": "the margin"}),
+        ("wait", {}),
+        ("recommend", {"candidate": "c3", "reason": "the margin"}))), part)
+    base, c1, c2, c3, c4 = (_named(result, n) for n in (DEFAULTS, "c1", "c2", "c3", "c4"))
+    assert thin(base) and base.passes
+    assert c1.candidate.why.startswith("the study's own, read first") and thin(c1)
+    assert c4.candidate.why.startswith("the study's own") and thin(c4)
+    assert c2.passes and thin(c2) and "c2" in _read(loading)
+    assert c3.candidate.explores == "", "no target open: it's read as stronger than a thin pass"
+    heavier, lighter = c3.sliced, base.sliced
     assert heavier is not None and lighter is not None
     assert heavier.grams is not None and lighter.grams is not None
     assert heavier.time_s is not None and lighter.time_s is not None
     assert heavier.grams > lighter.grams and heavier.time_s > lighter.time_s
-    assert not c2.skipped and "c2" in _read(loading), "read though it's heavier"
-    assert c2.passes and not thin(c2)
-    queued = next(c.result for c in result.calls if c.result.startswith("queued c2"))
+    assert not c3.skipped and "c3" in _read(loading), "read though it's heavier"
+    assert c3.passes and not thin(c3)
+    queued = next(c.result for c in result.calls if c.result.startswith("queued c3"))
     assert "it's stronger than defaults, the lightest pass, its worst at 90% of its limit, " \
         "where it gives first: infill 15 to 20; pattern rectilinear to grid, so it's read " \
         "though it's heavier than a pass without the margin" in queued
-    assert result.recommended == "c2"
+    assert result.recommended == "c3"
 
 
 def test_with_a_wide_margin_the_same_grid_is_dropped_as_before(part: StudyPart) -> None:
@@ -539,26 +552,32 @@ def test_with_a_wide_margin_the_same_grid_is_dropped_as_before(part: StudyPart) 
 def test_under_a_thin_margin_a_pass_with_the_margin_still_drops_a_heavier_one(
     part: StudyPart,
 ) -> None:
-    """Grid at 20% passes with the margin. After it, stronger at the core than the thin defaults
-    too: grid at 30%, no lighter than it, is settled by it before it's sliced; and grid at 30%
-    at another angle, which it doesn't settle, is heavier and slower than it, so dropped. The
-    rule would recommend the 20% first."""
+    """Grid at 20%, c2, passes with the margin (c1 is the study's own region at the thin core,
+    mqucifer/print-shop#469). After it, stronger at the core than the thin defaults too: grid at
+    30%, no lighter than it, is settled by it before it's sliced; and grid at 30% at another
+    angle, which it doesn't settle, is heavier and slower than it, so dropped. The rule would
+    recommend the 20% first."""
     loading = _with(part, skin=0.6, core=13.5)
     result = run(StudyLoop(least_own=1, chat=Script(
         ("read", {"why": "grid", "settings": {"pattern": "grid", "infill": 20}}), ("wait", {}),
+        ("wait", {}),
         ("read", {"why": "grid, denser", "settings": {"pattern": "grid", "infill": 30}}),
         ("read", {"why": "grid, denser, turned", "settings": {
             "pattern": "grid", "infill": 30, "infill_angle": 0}}),
         ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the margin"}))), part)
-    (settled,) = _refused(result)
-    assert settled.startswith("refused: not read, as it's settled by c1: it's no lighter than "
-                              "c1 on any setting, and c1 passes")
-    c1, c2 = _named(result, "c1"), _named(result, "c2")
-    assert c1.passes and not thin(c1)
-    assert c2.candidate.settings.infill_angle == 0
-    assert c2.skipped.startswith("heavier and slower than c1, which passes")
-    assert "c2" not in _read(loading)
+        ("recommend", {"candidate": "c2", "reason": "the margin"}),
+        ("wait", {}),
+        ("recommend", {"candidate": "c2", "reason": "the margin"}))), part)
+    settled, own = _refused(result)
+    assert settled.startswith("refused: not read, as it's settled by c2: it's no lighter than "
+                              "c2 on any setting, and c2 passes")
+    assert own.startswith("refused: the study isn't done") and "a stronger pattern" in own
+    c2, c3 = _named(result, "c2"), _named(result, "c3")
+    assert c2.passes and not thin(c2)
+    assert c3.candidate.settings.infill_angle == 0
+    assert c3.skipped.startswith("heavier and slower than c2, which passes")
+    assert "c3" not in _read(loading)
+    assert result.recommended == "c2"
 
 
 def test_reads_go_by_the_models_rank_then_the_lightest_where_the_budget_cant_take_every_one(
@@ -664,24 +683,29 @@ def test_a_wide_margin_no_test_checks_doesnt_drop_a_stronger_checked_candidate(
     part: StudyPart,
 ) -> None:
     """The defaults' core at 60% of its limit, a margin of 40%, but at 15%, below every test of
-    rectilinear: the margin isn't counted (`strategy.has_margin`). Grid at 20%, heavier and slower
-    than the defaults, is read, and its checked margin is what the rule recommends, not the
-    defaults with no checked figure."""
+    rectilinear: the margin isn't counted (`strategy.has_margin`). The study's own regions at
+    that core, c1 and c3 (mqucifer/print-shop#469), leave the part's own core round them at 15%,
+    unchecked still. Grid at 20%, c2, heavier and slower than the defaults, is read, and its
+    checked margin is what the rule recommends, not the defaults with no checked figure."""
     _with(part, skin=0.6, core=9.0)
     loading = Unchecked(part, skin=0.6, core=9.0)
     part.loading = loading
     result = run(StudyLoop(least_own=1, chat=Script(
         ("read", {"why": "checked", "settings": {"pattern": "grid", "infill": 20}}),
+        ("wait", {}), ("wait", {}),
+        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
         ("wait", {}),
         ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
-        ("recommend", {"candidate": "c1", "reason": "a checked margin"}))), part)
-    base, c1 = _named(result, DEFAULTS), _named(result, "c1")
+        ("recommend", {"candidate": "c2", "reason": "a checked margin"}))), part)
+    base, c1, c2, c3 = (_named(result, n) for n in (DEFAULTS, "c1", "c2", "c3"))
     assert base.passes and not thin(base) and base.worst is not None and base.worst.unchecked
-    assert c1.candidate.explores.startswith(
-        "a candidate stronger than defaults, the lightest pass, its worst at 60% of its limit, "
-        "unchecked: below its tests' densities")
-    assert not c1.skipped and "c1" in _read(loading) and c1.passes
-    assert result.recommended == "c1"
+    for own in (c1, c3):
+        assert own.passes and own.worst is not None and own.worst.unchecked
+    queued = next(c.result for c in result.calls if c.result.startswith("queued c2"))
+    assert "it's stronger than defaults, the lightest pass, its worst at 60% of its limit, " \
+        "unchecked: below its tests' densities" in queued
+    assert not c2.skipped and "c2" in _read(loading) and c2.passes
+    assert result.recommended == "c2"
 
 
 # --------------------------------------------------------------------------
@@ -773,7 +797,8 @@ def test_the_defaults_plus_a_region_resting_on_a_provisional_figure_can_be_recom
     """The defaults' core at 90% of its limit at 15%, a thin margin. A region of 25% infill at
     its worst halves it: 45%, a margin of 55% still resting on the provisional row the part's
     15% is in, so it counts and the rule recommends the defaults plus that region, said
-    provisional."""
+    provisional. The study's own region there is c1, read first as the defaults pass thin
+    (mqucifer/print-shop#469); the model's like one, c2, ties it, so the rule takes c1."""
     _with(part, skin=0.6, core=13.5)
     _patterned(part)
     loading = Provisional(part, skin=0.6, core=13.5)
@@ -782,10 +807,11 @@ def test_the_defaults_plus_a_region_resting_on_a_provisional_figure_can_be_recom
     result = run(StudyLoop(least_own=1, chat=Script(
         ("read", {"why": "denser at the core's worst", "regions": [{"cylinder": deep,
                                                                     "infill": 25}]}),
-        ("wait", {}),
+        ("wait", {}), ("wait", {}),
         ("recommend", {"candidate": "c1", "reason": "the lightest with margin"}))), part)
     base, c1 = _named(result, DEFAULTS), _named(result, "c1")
     assert thin(base) and base.worst is not None and base.worst.provisional
+    assert c1.candidate.why.startswith("the study's own, read first")
     assert c1.candidate.regions and c1.candidate.settings.over(OWN) == OWN
     assert c1.worst is not None and c1.worst.provisional and has_margin(c1)
     assert result.recommended == "c1"
