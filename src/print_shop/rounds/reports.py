@@ -51,6 +51,7 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "limit",
         "pairs",
         "pairs_s",
+        "pairs_with",
         "placed",
         "places",
         "plan",
@@ -867,6 +868,9 @@ SHAPES: dict[str, dict[str, Any]] = {
         ),
         # How long reading the pairs took, in s.
         "pairs_s": NUMBER,
+        # The files `--pairs-with` named: only the pairs with a part from one were read
+        # (mqucifer/print-shop#452).
+        "pairs_with": Rows(TEXT),
         # What each place named is: a box's two corners, or the way its faces face.
         "places": Keyed(Row({"box": CORNERS, "facing": TEXT})),
         # What holds the last file named, slid along its way out (mqucifer/print-shop#76): the

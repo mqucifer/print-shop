@@ -838,6 +838,30 @@ CREATE TABLE IF NOT EXISTS tweaks (
     new_hashes TEXT,
     PRIMARY KEY (run, n)
 );
+CREATE TABLE IF NOT EXISTS approved_parts (
+    -- A given file an assembly run took by its approval (mqucifer/print-shop#452): as the request
+    -- or a given assembly file named it, `approved: <run>` or `<run>#<n>`, the approval and its
+    -- decision, the file as approved and its sha256. Its first row is the start's; each later one
+    -- a re-approval taken at a resume or a send-back, with the approval and hash it replaced and
+    -- what changed, a tweak's change and regions or the decision's note.
+    run TEXT NOT NULL REFERENCES runs(run),
+    file TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    named TEXT NOT NULL,
+    source TEXT NOT NULL,
+    approved_run TEXT NOT NULL,
+    approval INTEGER NOT NULL,
+    decision INTEGER,
+    round INTEGER NOT NULL,
+    approved_file TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    was_approval INTEGER,
+    was_sha TEXT,
+    changed TEXT,
+    at_call INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (run, file, seq)
+);
 CREATE VIEW IF NOT EXISTS round_kinds AS
 SELECT r.run, r.round, c.phase,
        CASE WHEN p.round IS NULL THEN 'first'
@@ -1428,6 +1452,39 @@ class DesignLedger:
         """Each reference as the run was given it, by its hash (mqucifer/print-shop#310)."""
         for file, sha in given.items():
             self.add("given_files", run=run, file=file, sha=sha, at=now())
+
+    def approved_part(
+        self,
+        run: str,
+        file: str,
+        held: dict[str, Any],
+        was: dict[str, Any] | None = None,
+        changed: str | None = None,
+    ) -> None:
+        """A given file taken by its approval, at the start or a re-approval
+        (mqucifer/print-shop#452): each its own row, in order."""
+        found = self.rows(
+            "SELECT COUNT(*) AS n FROM approved_parts WHERE run=? AND file=?", run, file
+        )
+        self.add(
+            "approved_parts",
+            run=run,
+            file=file,
+            seq=int(found[0]["n"]) + 1,
+            named=held["named"],
+            source=held["source"],
+            approved_run=held["run"],
+            approval=held["approval"],
+            decision=held.get("decision"),
+            round=held["round"],
+            approved_file=held["approved_file"],
+            sha=held["sha"],
+            was_approval=was["approval"] if was else None,
+            was_sha=was["sha"] if was else None,
+            changed=changed,
+            at_call=held["at_call"],
+            at=now(),
+        )
 
     def assembly_read(self, run: str, round_n: int, **facts: Any) -> None:
         """An assembly run's result at `done`: its assembly file and the given parts it places

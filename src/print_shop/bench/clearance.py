@@ -1041,6 +1041,45 @@ def lifted(part: Part, along: str, mm: float) -> Part:
     return Part(part.name, mesh=part._mesh.copy().apply_translation(step), notes=part.notes)
 
 
+def _pairs_with(
+    report: Report,
+    args: Any,
+    copies: list[tuple[str, Any]],
+    split: list[tuple[Part, list[Part]]],
+    pairs: list[tuple[Part, Part]],
+) -> list[tuple[Part, Part]]:
+    """With `--pairs-with`, only the pairs one of whose parts is from a file it names. With
+    `--slide`, a file's own bodies' pairs are read too, whichever file: the slide tells a hold by a
+    separate body by them (`_separate`), so its verdict is as with every pair."""
+    wanted = list(getattr(args, "pairs_with", None) or [])
+    if not wanted:
+        return pairs
+    unknown = [f for f in wanted if f not in args.files]
+    if unknown:
+        raise NoAnswer(f"--pairs-with names {', '.join(unknown)}, which isn't a file named")
+    owner = {
+        id(piece): path for (path, _), (_, pieces) in zip(copies, split, strict=True)
+        for piece in pieces
+    }  # fmt: skip
+    sliding = bool(getattr(args, "slide", None))
+    kept = [
+        (a, b)
+        for a, b in pairs
+        if owner[id(a)] in wanted
+        or owner[id(b)] in wanted
+        or (sliding and owner[id(a)] == owner[id(b)])
+    ]
+    if not kept:
+        raise NoAnswer(f"no pair has a part from {', '.join(wanted)}")
+    report.numbers["pairs_with"] = wanted
+    own = " and each file's own bodies', for the slide" if sliding else ""
+    report.line(
+        f"pairs read: the {len(kept)} of {len(pairs)} with a part from {', '.join(wanted)}{own}; "
+        "the others aren't read here"
+    )
+    return kept
+
+
 def run(args: Any, report: Report) -> None:
     set_threads()
     # A part built flat is read where it sits among the others (mqucifer/print-shop#201).
@@ -1095,6 +1134,10 @@ def run(args: Any, report: Report) -> None:
     if len(items) < 2:
         raise NoAnswer(f"needs two parts or a file of several solids: found {len(items)}")
     pairs = [(items[i], items[j]) for i in range(len(items)) for j in range(i + 1, len(items))]
+    # Every pair's count, which decides which are read by their bounds, before `--pairs-with`
+    # leaves out those with no changed part (mqucifer/print-shop#452).
+    every = len(pairs)
+    pairs = _pairs_with(report, args, copies, split, pairs)
     max_gap = args.max_gap
     named = places(args)
     # With --slide a box names where a contact lies, and reads no gap (mqucifer/print-shop#76).
@@ -1113,7 +1156,7 @@ def run(args: Any, report: Report) -> None:
     took["meshes_s"] = time.monotonic() - clock
     # A pair farther apart than any gap judged is read by its bounds (mqucifer/print-shop#354).
     started = time.monotonic()
-    beyond = boxes_judge(args, named, len(pairs))
+    beyond = boxes_judge(args, named, every)
     found: list[dict[str, Any] | None] = [None] * len(pairs)
     if beyond is not None:
         with progress.step(f"clearance: {len(pairs)} pairs, ruling out by their bounds"):

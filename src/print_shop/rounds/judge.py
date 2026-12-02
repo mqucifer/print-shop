@@ -280,6 +280,14 @@ class Tweaking(Protocol):
     def held(self, pick: dict[str, Any], left: dict[str, str]) -> dict[str, ByGeometry]: ...
 
 
+class Keeping(Protocol):
+    """An assembly run's first `done`s after a given part was approved again
+    (`by_approval.Reread`, mqucifer/print-shop#452): a bench need that touches no part changed
+    since keeps its reading from the round read before."""
+
+    def kept(self, need: Need, judged: Path, left: dict[str, str]) -> Reading | None: ...
+
+
 #: Each need's reading where the part changed outside a tweak's regions: nothing else is read.
 NOT_READ_OUTSIDE = (
     "not read: the part changed outside the tweak's regions, so nothing else was read this round"
@@ -488,12 +496,15 @@ def check(
     on_bed: dict[str, str] | None = None,
     asks: Path | None = None,
     tweak: Tweaking | None = None,
+    keep: Keeping | None = None,
 ) -> Judgement:
     """`done`, as the harness runs it. A script that fails leaves every bench need unread, and a
     part a clean run didn't leave isn't met, whatever the needs read. A bed need is read against
     `done`'s `on_bed` (mqucifer/print-shop#73). In a tweak round the part is first held to the
     approved one outside the tweak's regions, and where it changed there nothing else is read;
-    a bench need whose files didn't change keeps its reading (mqucifer/print-shop#451)."""
+    a bench need whose files didn't change keeps its reading (mqucifer/print-shop#451). After a
+    given part's re-approval, a need that doesn't touch it keeps its reading too
+    (mqucifer/print-shop#452)."""
     judged = round_dir / "judged"
     judgement = run_clean(box, work, script, judged)
     judgement.part_missing = [
@@ -530,7 +541,13 @@ def check(
             why = f"the script didn't finish from a clean start: exit {judgement.code}"
             judgement.readings.append(Reading(need.id, "bench", False, why))
         else:
-            kept = tweak.kept(need, judged, judgement.left) if tweak is not None else None
+            kept = (
+                tweak.kept(need, judged, judgement.left)
+                if tweak is not None
+                else keep.kept(need, judged, judgement.left)
+                if keep is not None
+                else None
+            )
             judgement.readings.append(
                 kept if kept is not None else read_need(box, need, judged, round_dir / "readings")
             )

@@ -60,6 +60,10 @@ HEX = re.compile(r"(?<![0-9A-Za-z])(?P<hex>[0-9a-fA-F]{12,64})(?![0-9A-Za-z])")
 #: The run that approved it, as a line names it.
 APPROVED_IN = re.compile(r"approved in (?:the run )?`?(?P<run>[A-Za-z0-9][A-Za-z0-9._-]*)`?")
 NOT_NAMED = "approved run not named"
+#: A part named by its approval (`by_approval.NAMED`): its words aren't a stated hash.
+BY_APPROVAL = re.compile(r"approved:\s*\S+")
+#: Where a re-approval's hash is from, as a change says it (mqucifer/print-shop#452).
+REAPPROVAL = "re-approval"
 REQUEST = "request"
 START = "start"
 
@@ -107,7 +111,9 @@ def stated_in(text: str, source: str, note: str | None = None) -> list[Stated]:
             for m in NAMED.finditer(raw)
             if m.group("name").lower().endswith(GEOMETRY)
         ]
-        hexes = [m.group("hex") for m in HEX.finditer(NAMED.sub(" ", raw))]
+        # A run named by its approval, `approved: <run>`, isn't a hash (mqucifer/print-shop#452).
+        plain = BY_APPROVAL.sub(" ", NAMED.sub(" ", raw))
+        hexes = [m.group("hex") for m in HEX.finditer(plain)]
         if len(set(names)) != 1 or len(hexes) != 1:
             continue
         approved = APPROVED_IN.search(raw)
@@ -124,12 +130,17 @@ def stated_in(text: str, source: str, note: str | None = None) -> list[Stated]:
     return found
 
 
-def stated(request: str, notes: list[str]) -> dict[str, list[Stated]]:
-    """Each given file's stated hashes, oldest first: the request's, then each note's."""
+def stated(
+    request: str, notes: list[str], taken: list[tuple[int, Stated]] | None = None
+) -> dict[str, list[Stated]]:
+    """Each given file's stated hashes, oldest first: the request's, then each note's, and each
+    re-approval taken (mqucifer/print-shop#452) after the notes kept before it, by their count."""
     found: dict[str, list[Stated]] = {}
-    every = stated_in(request, REQUEST)
+    keyed = [(0.0, one) for one in stated_in(request, REQUEST)]
     for k, note in enumerate(notes, 1):
-        every += stated_in(note, f"note {k}", note)
+        keyed += [(float(k), one) for one in stated_in(note, f"note {k}", note)]
+    keyed += [(after + 0.5, one) for after, one in taken or []]
+    every = [one for _, one in sorted(keyed, key=lambda pair: pair[0])]
     for one in every:
         found.setdefault(one.file, []).append(one)
     return found
@@ -145,13 +156,16 @@ class Given:
     source: str
     approved_in: str | None
     changes: list[dict[str, Any]] = field(default_factory=list)
+    #: The approval it was taken by, where it's named by one (mqucifer/print-shop#452).
+    approval: int | None = None
+    named: str | None = None
 
     @property
     def same(self) -> bool:
         return bool(self.sha and self.expected and self.sha.startswith(self.expected))
 
     def approved_said(self) -> str:
-        return f"approved in `{self.approved_in}`" if self.approved_in else NOT_NAMED
+        return _approved_said(self.plain())
 
     def plain(self) -> dict[str, Any]:
         return asdict(self)
@@ -243,7 +257,10 @@ def _expected(
     source = START if expected else ""
     changes: list[dict[str, Any]] = []
     for one in said:
-        changes.append({"sha": one.sha, "source": one.source, "line": one.line, "note": one.note})
+        changes.append(
+            {"sha": one.sha, "source": one.source, "line": one.line, "note": one.note,
+             "was": expected}  # fmt: skip
+        )
         expected, source = one.sha, one.source
     return expected, source, changes
 
@@ -263,9 +280,11 @@ def check(
     start: dict[str, str] | None,
     said: dict[str, list[Stated]],
     facts: dict[str, dict[str, Any]],
+    approved: dict[str, dict[str, Any]] | None = None,
 ) -> Checked:
     """The assembly file in `where`, read for what it places: every file a given reference, each
-    the same, by its hash, as it was given."""
+    the same, by its hash, as it was given. A file taken by its approval says which
+    (`approved`, mqucifer/print-shop#452)."""
     checked = Checked(assembly)
     try:
         raw = paths.read_bytes_inside(where, assembly)
@@ -302,6 +321,11 @@ def check(
             _approved_in(name, said.get(name, []), facts),
             changes,
         )
+        taken = (approved or {}).get(name)
+        if taken is not None:
+            given.approved_in = str(taken["run"])
+            given.approval = int(taken["approval"])
+            given.named = str(taken["named"])
         checked.given.append(given)
         if not given.same:
             checked.changed.append(given)
@@ -458,15 +482,30 @@ def _placing(assembly: str, assembly_sha: str | None, files: list[dict[str, Any]
         "It places:"
     ]
     for one in files:
-        run = f"approved in `{one['approved_in']}`" if one.get("approved_in") else NOT_NAMED
+        run = _approved_said(one)
         lines.append(f"- `{one['file']}`, sha256 {one['sha']}, as given ({one['source']}), {run}")
         for change in one.get("changes") or []:
-            if change.get("note"):
+            if str(change.get("source") or "").startswith(REAPPROVAL):
+                lines.append(
+                    f"  - its hash, {change['sha']}, taken from {change['source']}, where it "
+                    f"was {change.get('was')}: \"{change['line']}\""
+                )
+            elif change.get("note"):
                 lines.append(
                     f"  - its hash, {change['sha']}, stated in {change['source']}: "
                     f"\"{change['line']}\""
                 )
     return lines
+
+
+def _approved_said(one: dict[str, Any]) -> str:
+    """The run that approved a given part: its approval too, where it was named by one."""
+    if not one.get("approved_in"):
+        return NOT_NAMED
+    said = f"approved in `{one['approved_in']}`"
+    if one.get("approval") is not None:
+        said += f", approval {one['approval']}, named `approved: {one.get('named')}`"
+    return said
 
 
 #: The colours a given part is drawn in where the run gave it none: each its own.

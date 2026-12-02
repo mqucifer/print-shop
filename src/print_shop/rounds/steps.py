@@ -149,6 +149,9 @@ class Read:
     #: one doesn't take it; and whether every place's did, a snap, which goes on.
     bends: list[dict[str, Any]] = field(default_factory=list)
     snaps: bool = False
+    #: The round it was read at where it's kept from one before a part's re-approval, as
+    #: neither the part going on nor any in place changed since (mqucifer/print-shop#452).
+    kept_from: int = 0
 
     @property
     def clear(self) -> bool:
@@ -202,6 +205,8 @@ class Order:
     pictures: dict[int, str] = field(default_factory=dict)
     #: The assembly file as the steps read it.
     found: Shape | None = None
+    #: How many readings it took kept from a round before a part's re-approval.
+    kept: int = 0
 
     @property
     def same_as_proposed(self) -> bool:
@@ -337,6 +342,30 @@ class Steps:
         self.most = max(MOST_READS, PER_PART * len(found.files))
         self.taken: list[Read] = []
         self.dead: set[tuple[frozenset[str], frozenset[Step]]] = set()
+        #: Each reading kept from a round before a re-approval that answered one here.
+        self.kept_used: set[int] = set()
+
+    def seed(self, before: list[dict[str, Any]]) -> None:
+        """The readings of a round before a part's re-approval, each where neither the parts it
+        moved nor those in place are a changed part's (mqucifer/print-shop#452): each answers
+        this search as one read here would."""
+        files = self.shape.files
+        for one in before:
+            names = [*(one.get("parts") or []), *(one.get("onto") or [])]
+            changed = set(one.get("changed") or [])
+            if not one.get("command") or not one.get("verdict") or not names:
+                continue
+            if any(name not in files or files[name] in changed for name in names):
+                continue
+            keys = (
+                "parts", "way", "onto", "way_from", "command", "verdict", "why", "places",
+                "bends", "snaps",
+            )  # fmt: skip
+            read = Read(**{k: one[k] for k in keys if k in one})
+            read.kept_from = int(one.get("kept_from") or 0)
+            read.numbers = {"places": list(read.places)}
+            key = (tuple(read.parts), read.way)
+            self.read.setdefault(key, []).append((frozenset(read.onto), read))
 
     # Ways
 
@@ -408,6 +437,8 @@ class Steps:
             )
         known = self.known(parts, way, in_place)
         if known is not None:
+            if known.kept_from:
+                self.kept_used.add(id(known))
             return known
         if self.readings >= self.most:
             raise Spent
@@ -636,9 +667,12 @@ def find(
     kept: Path,
     assembly: str,
     poses: dict[str, tuple[str, str]] | None = None,
+    before: list[dict[str, Any]] | None = None,
 ) -> Order:
     """The order the assembly's parts go together in, read in `where`, every reading kept under
-    `kept`: the proposal; else the proposal mended where it's blocked; else every order."""
+    `kept`: the proposal; else the proposal mended where it's blocked; else every order. After a
+    part's re-approval, `before` is the readings of the round read before it, each kept where it
+    touches no changed part (mqucifer/print-shop#452)."""
     order = Order(assembly)
     try:
         found = shape(where, assembly)
@@ -648,6 +682,7 @@ def find(
     order.found = found
     order.proposed, order.proposed_from = found.proposed, found.proposed_from
     steps = Steps(box, where, kept, found, poses)
+    steps.seed(before or [])
     order.most = steps.most
     done: Walked | None = None
     try:
@@ -660,6 +695,7 @@ def find(
     except Spent:
         order.spent = True
     order.readings, order.reads = steps.readings, steps.taken
+    order.kept = len(steps.kept_used)
     if done is not None:
         order.works = True
         order.steps = [
@@ -755,6 +791,11 @@ def _read_said(read: Read) -> str:
     if not read.command:
         return f"can't tell: {read.why}"
     said = f"`{read.command}` reads {read.verdict or 'no verdict'}: {read.why}"
+    if read.kept_from:
+        said += (
+            f" (kept as read at round {read.kept_from}: neither it nor what's in place was "
+            "approved again since)"
+        )
     if read.snaps:
         said += (
             ". It's a snap: at every place it passes, an arm gives way and `bend` reads it OK, as "

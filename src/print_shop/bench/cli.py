@@ -359,6 +359,17 @@ def parser() -> Parser:
     )
     _placed_options(clearance)
     clearance.add_argument(
+        "--pairs-with",
+        dest="pairs_with",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="FILE",
+        help="read only the pairs one of whose parts is from FILE, a file named, and none other: "
+        "an assembly run's placed reading after a part's re-approval (mqucifer/print-shop#452). "
+        "Which pairs are read by their bounds is as it would be with every pair",
+    )
+    clearance.add_argument(
         "--exact",
         action="store_true",
         help="read every pair by its exact distance. Without it, past 3 pairs, a pair whose "
