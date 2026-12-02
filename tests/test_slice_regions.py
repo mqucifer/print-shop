@@ -665,6 +665,55 @@ def test_a_mesh_region_round_the_hole_rings_it_with_walls(
     assert result.time_added_s is not None and result.time_added_s > 0
 
 
+def _slab(folder: Path, thick: float) -> Path:
+    """A slab 80 mm long, `thick` across and 20 mm tall: made up."""
+    body = trimesh.creation.box((80.0, thick, 20.0))
+    body.apply_translation((40.0, thick / 2, 10.0))
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "slab.stl"
+    body.export(path)
+    return path
+
+
+@pytest.mark.slicer
+@needs_orca
+@pytest.mark.parametrize("infill", [25.0, 60.0])
+def test_a_region_as_deep_as_infill_needs_lays_it_as_asked_and_a_shallower_one_fails(
+    tmp_path: Path, infill: float
+) -> None:
+    """mqucifer/print-shop#440: a region asking infill of its own and no walls, `infill_depth`
+    deep, lays what it asks: a ring round the bar's hole, with the part's walls on one face of
+    it, and the study's cylinder through a slab, with them on both. Shallower, through a slab 3
+    mm thick or a ring 1.5 mm deep, Orca lays the part's walls through it and no infill: that
+    isn't taken as asked, as `load` would read infill that isn't printed."""
+    from print_shop.ingest.orientation import read_part as read_mesh  # noqa: PLC0415
+    from print_shop.slicer.regions import infill_depth, walls_held  # noqa: PLC0415
+
+    deep = infill_depth(2, 0.45, 0.2)
+    assert deep == 3.43
+    tries = [("ring", deep, True), ("ring", 1.5, False), ("slab", deep, True),
+             ("slab", 3.0, False)]
+    for kind, depth, asked in tries:
+        folder = tmp_path / f"{kind}-{depth:g}"
+        if kind == "ring":
+            stl = bar(folder)
+            shape = {"name": "r", "cylinder": {"at": [*HOLE, -1], "axis": "z",
+                                               "radius": 3 + depth, "length": 12}}
+        else:
+            stl = _slab(folder, depth)
+            shape = {"name": "r", "cylinder": {"at": [40, depth / 2, 5], "axis": "z",
+                                               "radius": 5, "length": 10}}
+        printed = read({"regions": [{**shape, "infill": infill}]})
+        held = walls_held(read_mesh(stl), printed.regions[0], "z", folder, 0.45, 0.2)
+        assert held is not None and held.depth_mm == pytest.approx(depth, abs=0.12)
+        result = slice_regions(stl, printed, STORE_PROFILES, folder / "out")
+        said = next(s for s in result.regions[0].said if s.name == "infill")
+        assert (said.verdict == "as asked") is asked, (kind, depth, said.read, said.verdict)
+        if not asked:
+            assert said.verdict == "not as asked" and "no sparse infill" in said.why
+            assert not result.regions[0].built
+
+
 def _script() -> Any:
     import importlib.util  # noqa: PLC0415
 

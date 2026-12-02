@@ -21,6 +21,11 @@ from tests.test_slice_regions import _assembly, bar, needs_orca
 
 pytestmark = [pytest.mark.slicer, needs_orca]
 
+#: What the ring round the hole says of its infill, which its walls leave no room for.
+_NO_INFILL = ("bar+post-bolt-1's infill: asked 50, read -: not as asked (no sparse infill of it is "
+              "in Orca's layers: the walls or solid layers take the region, so the infill asked "
+              "isn't printed)")
+
 
 @pytest.fixture(scope="module")
 def read(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Sliced]:
@@ -92,26 +97,31 @@ def test_walls_orca_couldnt_fit_in_a_region_are_said_as_not_built(
     read: dict[str, Sliced],
 ) -> None:
     """mqucifer/print-shop#345's cold review: 5 walls asked in a 2 mm band round the hole and
-    the latch, where Orca laid 2. `load` would read 5, so the study fails it as not as sliced."""
+    the latch, where Orca laid 2. `load` would read 5, so the study fails it as not as sliced.
+    And the ring round the hole lays none of the 50% infill it asks: that isn't taken as asked
+    either (mqucifer/print-shop#440's review)."""
     joints = read["joints"]
     names = [r["name"] for r in joints.printed["regions"]]
     assert names == ["bar+post-bolt-1", "bar+lid-latch"]
     assert joints.printed["regions"][1]["mesh"].startswith("bar+lid-latch-faces-")
-    assert joints.unbuilt == [
+    assert joints.unbuilt == [_NO_INFILL] + [
         f"{name}'s walls: asked 5, read 2, without the regions 3: not as asked (the walls fill "
         "it: only 2 fit in its width, and nothing is left inside them)"
         for name in names]
-    assert joints.unread == ["bar+post-bolt-1's infill: asked 50, read -: not read (nothing of "
-                             "it inside the region)"]
+    assert joints.unread == []
 
 
 def test_regions_whose_depth_holds_their_walls_are_built_as_asked(
     read: dict[str, Sliced],
 ) -> None:
     """The same 2 mm regions round the hole and the latch with the 2 walls their depth holds
-    (mqucifer/print-shop#357): Orca builds what's asked, and load reads what's printed."""
+    (mqucifer/print-shop#357): Orca builds the walls asked. The ring round the hole, which its 2
+    walls fill, lays none of the 50% infill it asks, so that alone isn't built, as `load` would
+    read infill that isn't printed (mqucifer/print-shop#440's review); the latch's face mesh
+    lays it."""
     fitting = read["fitting"]
     said = "\n".join(fitting.regions)
-    assert fitting.unbuilt == [], said
+    assert fitting.unbuilt == [_NO_INFILL], said
+    assert "infill: asked 50, read 50" in said.split("bar+lid-latch: ")[1], said
     for name in ("bar+post-bolt-1", "bar+lid-latch"):
         assert f"{name}: " in said and "walls: asked 2, read 2" in said, said

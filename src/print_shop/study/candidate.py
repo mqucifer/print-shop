@@ -127,6 +127,11 @@ class Candidate:
     #: stronger read where the lightest pass's margin is thin, or a modifier at a place the
     #: solid pass found loaded. Such a candidate is read though it's heavier than a pass.
     explores: str = ""
+    #: The model's rank for its strength read, 1 first, where the budget can't read every
+    #: candidate sliced (mqucifer/print-shop#440): those it ranks go first, by rank, then the
+    #: rest the lightest first (`strategy.read_order`). None where it gave none. It isn't what
+    #: the candidate asks, so it isn't in its key.
+    rank: int | None = None
 
     def key(self) -> str:
         """What it asks, as one string: two candidates that ask the same are read once."""
@@ -152,7 +157,7 @@ class Candidate:
         return {"name": self.name, "why": self.why, "said": self.said(),
                 "print": as_json(self.printed()), "turn": list(self.turn),
                 "wall_sequence": self.wall_sequence, "notes": list(self.notes),
-                "aim": self.aim, "explores": self.explores}
+                "aim": self.aim, "explores": self.explores, "rank": self.rank}
 
 
 def _number(raw: Any, where: str, low: float, high: float, whole: bool = False) -> float:
@@ -292,9 +297,12 @@ class Shaper:
                 regions.append(self._region(item, k))
         # Read again whole, so the names are each a region's own and the bands don't overlap.
         whole = read(as_json(Printed(Settings(), tuple(regions))), f"{name}'s regions")
+        rank = args.get("rank")
+        if rank is not None:
+            rank = int(_number(rank, f"{name}'s rank", 1, 1000, whole=True))
         notes = self._depths(whole.regions, (turn[0], turn[1], turn[2]))
         return Candidate(name, settings, whole.regions, (turn[0], turn[1], turn[2]),
-                         sequence, str(args.get("why", "")), meshes, notes)
+                         sequence, str(args.get("why", "")), meshes, notes, rank=rank)
 
     def _depths(self, regions: Sequence[Region], turn: tuple[float, float, float]
                 ) -> tuple[str, ...]:
