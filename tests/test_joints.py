@@ -873,7 +873,7 @@ def test_in_the_image_right_alone_is_read_on_its_own_side(halves: Path, tmp_path
 #: counterbore, and the nut in a hex pocket in the top of `post`, 0.2 mm a side.
 POST = {"id": "post", "between": ["foot", "post"], "kind": "through", "bolt": "m5-8.8",
         "nut": "m5-nut", "washer": "m5-washer", "at": [[20, 20, 8]], "pocket": 0.2}  # fmt: skip
-PLATES = [
+PLATES: list[dict[str, Any]] = [
     {"name": "foot", "file": "foot.step", "layers": "z"},
     {"name": "post", "file": "post.step", "at": [0, 0, 8], "layers": "z"},
 ]
