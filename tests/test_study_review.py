@@ -241,6 +241,56 @@ def test_the_model_recommending_none_is_said_plainly(tmp_path: Path) -> None:
                     "recommended none"]
 
 
+def test_a_study_whose_reads_mostly_failed_says_so_plainly(tmp_path: Path) -> None:
+    """mqucifer/print-shop#467: a study whose first read as printed dumped core on a remote
+    host, whose other candidates' reads found no host, said only "recommended none". Its README
+    says most of its reads failed: how many ran and where, which host and exit each that gave
+    no answer had, and why the rest weren't run; and the person is told so in the one line."""
+    study = planted(tmp_path, recommended=None)
+    plain = json.loads((study / "study.json").read_text())
+    crashed = {"case": "standing", "verdict": "NO ANSWER", "host": "spark", "figures": [],
+               "why": "the bench saved no reply (exit 139 on spark): timeout: the monitored "
+                      "command dumped core"}
+    plain["readings"][0]["cases"] = [crashed]
+    for reading in plain["readings"][1:]:
+        reading["cases"] = []
+        reading["error"] = ("not read: no host could take its standing: no host that states "
+                            "a load's memory of 12288 MiB takes it: each is down")
+    plain["solid"] = {"cases": [{"case": "standing", "verdict": "OK", "host": "here",
+                                 "why": "", "figures": []}]}
+    plain["budget"] = "here, one job at a time. spark took no more jobs: it failed one"
+    plain.update(ended="recommended", reason="no candidate was read")
+    (study / "study.json").write_text(json.dumps(plain))
+    told: list[str] = []
+    folder = review.put_out(study, STUDY, told.append, tmp_path / "review")
+    readme = (folder / "README.md").read_text()
+    assert ("## Most of its reads failed\n\nOf its reads under its load cases, 2 ran (1 here, 1 on "
+            "spark): 1 answered, and 1 gave NO ANSWER. 2 more weren't run, as no host took "
+            "them. What the study ended with rests on reads that failed, not on candidates that "
+            "did.") in readme, readme
+    assert ("- NO ANSWER on spark: the bench saved no reply (exit 139 on spark): timeout: the "
+            "monitored command dumped core\n") in readme
+    assert ("- 2 × not run: not read: no host could take its standing: no host that states a "
+            "load's memory of 12288 MiB takes it: each is down\n") in readme
+    assert "Where its reads went: here, one job at a time. spark took no more jobs" in readme
+    assert readme.index("## Most of its reads failed") < readme.index("## Predicted")
+    assert told == [f"the settings study {STUDY} of {PART} is out for review in {folder}: it "
+                    "recommended none, but most of its reads failed: its README says how"]
+
+
+def test_a_study_whose_reads_mostly_answered_says_nothing_of_failing(tmp_path: Path) -> None:
+    """One read of three with no answer isn't most: nothing's said beyond its own case."""
+    study = planted(tmp_path)
+    plain = json.loads((study / "study.json").read_text())
+    plain["readings"][2]["cases"][0].update(verdict="NO ANSWER", why="it met its memory")
+    (study / "study.json").write_text(json.dumps(plain))
+    assert not review.failed_reads(plain)
+    told: list[str] = []
+    folder = review.put_out(study, STUDY, told.append, tmp_path / "review")
+    assert "Most of its reads failed" not in (folder / "README.md").read_text()
+    assert "failed" not in told[0]
+
+
 def test_a_notices_file_that_cant_be_written_is_said_once_and_the_person_told_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

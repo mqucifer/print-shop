@@ -31,8 +31,9 @@ it's killed, as a read that goes on to a slower way and runs past its time limit
 plants `stalls_capped` instead says nothing of meeting it, only its memory at its container's
 limit, and runs until it's killed, as a solve that slows at the cap (mqucifer/print-shop#423).
 `ROOT/capped` makes a command `ROOT/kill` kills say its memory at its container's limit first,
-with no `oom` event. An assembly that plants `elements` gives its record that many
-(`numbers.elements`), as a mesh's.
+with no `oom` event. `ROOT/crash` makes the next bench command dump core, as `timeout` says of
+it, and exit 139, the host still answering (mqucifer/print-shop#467). An assembly that plants
+`elements` gives its record that many (`numbers.elements`), as a mesh's.
 
 Standard library only, and nothing of the tests' own: it runs as a program of its own.
 """
@@ -289,6 +290,11 @@ def _run(argv: list[str], root: Path) -> int:
                 with (root / "oom").open("a") as events:
                     events.write(f"{stopped.replace('NAME', name)} {_clock()}\n")
             return 137
+        if (root / "crash").exists():
+            # Its own process dumped core, as `timeout` inside says of it: exit 139, no reply.
+            (root / "crash").unlink()
+            print("timeout: the monitored command dumped core", file=sys.stderr)
+            return 139
         raw = json.loads((mounts["/work"] / args[1]).read_text())
         on_the_way = met(args, mounts["/work"], memory, final=False)
         if raw.get("stalls_capped") and on_the_way is not None:

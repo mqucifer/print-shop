@@ -707,13 +707,15 @@ class Remote:
             name: str | None = None) -> JobResult:
         """Run a job there, under `name` (`reserve`'s), pinned to `cores`: its files and the
         bench's code sent into volumes of its own, the same `docker run` as here, and what it
-        saved brought back into its folder. Its volumes are removed as it ends.
+        saved brought back into its folder. Its volumes are removed as it ends. A command's own
+        exit, a core dump's included, is its result, as here (mqucifer/print-shop#467).
 
         Raises:
             FileNotFoundError: If its files aren't in its folder.
             NotPlain: If one is a link, or under one, or isn't a regular file.
-            HostLost: If the host failed it, Docker's own or SSH's failure, or gave no reply:
-                never the part's answer. `RanPastThere` where it stopped at its limit.
+            HostLost: If the host failed it, Docker's own or SSH's failure, gave no reply with
+                no exit of the command's own, or stopped answering: never the part's answer.
+                `RanPastThere` where it stopped at its limit.
             Stopped: If the study was stopped before it started.
         """
         if self._stopped.is_set():
@@ -776,7 +778,11 @@ class Remote:
                 lost = HostLost(f"{self.name} killed {said}: {killed}")
                 lost.kind = "running it: killed as its Docker disk fell under its floor"
                 raise lost
-            if done.returncode in DOCKER_CODES or not done.stdout.strip():
+            if done.returncode in DOCKER_CODES or not (done.returncode or done.stdout.strip()):
+                # Docker's or SSH's own exit, or none at all with nothing said: the host's. A
+                # command's own exit past those, a core dump's 139 as much as its 1, is its own
+                # answer, NO ANSWER where it saved none, once Docker still answers below
+                # (mqucifer/print-shop#467): the host stays up for the study's other reads.
                 why = (done.stderr or "").strip().splitlines()[-1:] or ["no reply"]
                 lost = HostLost(f"{self.name} failed {said} (exit {done.returncode}): "
                                 f"{why[0][:300]}")

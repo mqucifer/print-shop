@@ -618,6 +618,59 @@ def test_no_reply_at_all_is_the_hosts_failure(tmp_path: Path) -> None:
         there.run(_job(tmp_path / "job"), (0, 1))
 
 
+def test_a_commands_own_core_dump_there_is_its_result_and_the_host_runs_the_next(
+    tmp_path: Path,
+) -> None:
+    """A command whose own process dumped core there, exit 139 as `timeout` says of it, is that
+    job's result, with nothing saved: never the host's failure while its Docker answers. The
+    next job runs there (mqucifer/print-shop#467)."""
+    root = tmp_path / "spark"
+    there = _remote(root)
+    (root / "crash").write_text("")
+    done = there.run(_job(tmp_path / "crashed"), (0, 1))
+    assert done.returncode == 139 and done.saved == () and done.host == "spark"
+    assert "dumped core" in done.stderr
+    assert not list((root / "volumes").iterdir())
+    again = there.run(_job(tmp_path / "next"), (0, 1))
+    assert again.returncode == 0 and again.saved and again.host == "spark"
+
+
+def test_a_core_dump_there_with_docker_gone_is_the_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where its Docker no longer answers as a command ends with no reply, the host is lost,
+    however the command ended."""
+    root = tmp_path / "spark"
+    there = _remote(root)
+    (root / "crash").write_text("")
+    monkeypatch.setattr(there, "answers", lambda: False)
+    with pytest.raises(HostLost, match="stopped answering"):
+        there.run(_job(tmp_path / "job"), (0, 1))
+
+
+def test_a_reads_own_core_dump_is_its_no_answer_and_the_host_reads_the_rest(
+    part: StudyPart, tmp_path: Path,  # noqa: F811
+) -> None:
+    """A study's first read there dumps core: that read is NO ANSWER, said with its exit and
+    host, and every other read is still read there, where here holds none. The host never
+    goes down for it (mqucifer/print-shop#467)."""
+    root = tmp_path / "spark"
+    pool = Pool(Slots(Budget(2 * 1024, 4)), [_remote(root)], here_runner=_here)
+    (root / "crash").write_text("")
+    part.slots = pool
+    part.loading = BenchLoad(tmp_path / "assembly.json", "bar", pool.run)
+    part.workdir = tmp_path / "study"
+    part.known = MemoryKnown()
+    result = run(StudyLoop(strategy=None, chat=_script()), part)
+    cases = [c for r in result.readings for c in r.cases]
+    crashed = [c for c in cases if c.verdict == "NO ANSWER"]
+    assert len(crashed) == 1, [c.why for c in cases]
+    assert "exit 139 on spark" in crashed[0].why and "dumped core" in crashed[0].why
+    assert len(cases) > 1 and {c.host for c in cases} == {"spark"}
+    assert not [r.error for r in result.readings if r.error]
+    assert not pool.places[1].down and "took no more jobs" not in pool.said()
+
+
 def test_a_case_docker_refused_there_is_read_here_and_the_host_takes_no_more(
     part: StudyPart, tmp_path: Path,  # noqa: F811
 ) -> None:
