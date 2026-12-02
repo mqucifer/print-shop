@@ -476,10 +476,11 @@ An orchestrated object's parts are designed one run each, against a skeleton tha
 - **A joint is the run's** where it names a skeleton part the run places from a file of its own. The run's assembly file is `print_sides.assemblies`' first one that places it: those its `fit-bed`, `load` and `--placed` readings named, latest first, then any other in its folder.
   - **Its other part is placed too,** a given file or the run's own: `fit-bed` reads both sides together.
   - **Its other part isn't placed,** another run's not yet made: `fit-bed --alone` reads this run's side alone, up to the skeleton's `meet` (`through.alone`). The joint check alone passes `--alone`; every other `fit-bed`, an assembly run's among them, reads an assembly file with a part left out as before, with no answer. That is:
-    - the nut in its pocket;
+    - the nut in its pocket, or with no pocket, the washer under it on its seat;
+    - the washer under the head on its seat (mqucifer/print-shop#457);
     - for a channel, the round, the run's own wall with its washer, the way in and which way it faces.
 
-    Its hole must end on that plane, and its seat is its other end. A joint with no `meet` can't be read so, and is said as not read. So is a pocket joint where the run has only the head's side: `fit-bed` reads a pocket joint's nut.
+    Its hole must end on that plane, and its seat is its other end. A joint with no `meet` can't be read so, and is said as not read.
   - **Its part is several pieces:** the joint is read on each, and the piece it seats in holds it.
 
   A joint naming no part of the run's is another run's, and is listed.
@@ -491,14 +492,14 @@ An orchestrated object's parts are designed one run each, against a skeleton tha
 - **A joint whose hardware doesn't seat isn't met.** That's any of these:
   - a nut's pocket narrower than its flats, as wide as its corners, that its corners don't go into, or at a play other than the skeleton's;
   - a washer that doesn't sit wholly on its channel's wall;
+  - a washer that doesn't sit wholly on its seat at a joint not in a channel (mqucifer/print-shop#457): under the head, or under a nut that isn't in a pocket, on a face, in a counterbore or on a slot's floor. A counterbore that takes the head and not its washer is one;
   - a channel too narrow for the shank, with the part in the bolt's way in, or not open up as the part is laid;
   - no seat where the skeleton puts the bolt. `fit-bed` answers `NO ANSWER` naming the joint when there's no hole or channel with its axis through the skeleton's point, or the halves are placed elsewhere. A `NO ANSWER` that doesn't name it is the run's parts that can't be read, such as a part of two solids, and says that. Either way it's about the part, and it fails.
 
   The reply leads "Every need passed, and a joint's hardware doesn't seat as the skeleton gives it". It names the joint, the hardware and the room it lacks, such as the washer, how far across, which end, the part, and the area it bears on against what it needs, then gives `fit-bed`'s own words. The stop for approval isn't asked, and the next round begins. `fit-bed`'s reading of a part against the bed isn't the joint's, and doesn't fail it.
 - **Said, not refused:**
   - "Can't tell", as `thin`'s no-answer is: the bench's own failure, told by how it ran and never by its words. That's a container stopped past its time limit, killed or at its memory (`judge.stopped`); an exception the bench said as `NO ANSWER`, which its record names as `numbers.exception`, OCCT's `Standard_Failure` among them; or no answer saved at all. So are `fit-bed`'s two methods disagreeing on the joint, and a skeleton joint the bench can't read.
-  - "Not read", with why: a joint the skeleton gives no hardware, such as `touching` or a dovetail; hardware `fit-bed` reads nothing of, a bolt into an insert or a through-bolt with neither `pocket` nor `channel`.
-  - The washer under a pocket joint's head is said as not read on each such joint, as `fit-bed` reads a washer's seat only on a channel's walls, until mqucifer/print-shop#457.
+  - "Not read", with why: a joint the skeleton gives no hardware, such as `touching` or a dovetail; hardware `fit-bed` reads nothing of, a bolt into an insert. A through-bolt with neither `pocket` nor `channel` is read, each washer on its seat (mqucifer/print-shop#457).
 
   Each is in `done`'s reply and at the stop for approval, under "Each joint the skeleton gives hardware for, as this run's parts make it, by `fit-bed`", worst first. Nothing is read under load: `load` does that.
 - **Where the model learns it:** `designing-furniture`'s last step says three things: size every seat for the skeleton's hardware, washers included; name the parts as the skeleton does; and `done` reads them. An assembly run reads none, as its parts are each read in their own run, and so does a run from before toolsets.
@@ -988,17 +989,18 @@ mqucifer/print-shop#19 then took what else it lacked: close-ups, sheets of the p
 
 `tests/test_end_checks.py` needs no Docker (mqucifer/print-shop#150): a held part's way on from a need's slide, the latest slide run or its fact; a run whose needs all pass sent back for a clip that bends too far, with its lesson, its decision by `harness` and the readings in the note; the send-back's new conversation, with the request, the needs, the facts and the files and none of the earlier turns; the same run stopped for approval where the clip takes it; a place with no arm standing as `BLOCKED`; a given strip named for a person; a person's pick at an ask letting a failing place by; `resume --send-back --fresh`; and `bend`'s "what would pass" against ε = 1.5·t·y/L². `tests/test_end_checks_cae.py` (`-m cae`, which needs both images) reads the same on the planted parts in both images: the arm found from the place, `--from clear`, the push `bend` says would pass run again, and a scripted run sent back for the short clip and stopped for the long one.
 
-`tests/test_joints.py` needs no Docker but for its four `bench` tests (mqucifer/print-shop#450). Without Docker:
+`tests/test_joints.py` needs no Docker but for its five `bench` tests (mqucifer/print-shop#450). Without Docker:
 - **The slot:** a part whose nut slot fits a bare nut and not the skeleton's washer isn't met at `done`. The reply names the joint, the washer and the area it lacks, and `fit-bed` is given the skeleton's joint, not the run's own word. Widened, it stops for approval.
 - **No seat:** no seat where the skeleton puts the bolt isn't met, and only the bench's own crash is can't tell.
 - **Names:** parts named otherwise than the skeleton's, a file to print no assembly file places, and a part the request gives the run left out, each aren't met.
 - **Pieces:** a part of several pieces is read on each.
-- **One side:** a joint with another run's part is read on this run's side alone, and with no `meet`, or only a pocket's head, isn't read.
-- **Not read:** joints with no hardware, or hardware `fit-bed` doesn't read, are said as not read, as is a pocket joint's head washer.
+- **One side:** a joint with another run's part is read on this run's side alone, a pocket joint's head side among them, and with no `meet` isn't read.
+- **Washers** (mqucifer/print-shop#457): a pocket joint's head washer in a counterbore that takes the head and not the washer isn't met, naming the washer, its end and the area it lacks; widened, it seats, with the nut and the washer both said. A plain through joint's washers are read at both ends, and a reading that leaves them out is can't tell.
+- **Not read:** joints with no hardware, or hardware `fit-bed` doesn't read, are said as not read.
 - **Where the skeleton is:** a skeleton is any JSON given at the start in its shape, and one written later isn't; one changed since, or two given, aren't met; no skeleton reads none, and a furniture run says so; a skeleton with no `joints`, or not JSON, reads none and says why; a skeleton joint the bench can't read is can't tell.
 - **The bench's own failure:** an exception its record names, and a container stopped at its limit, are can't tell; a `NO ANSWER` on the parts isn't.
 
-Its `bench` tests, in the image on `bench_cases/planted_joint.py`'s halves: two scripted runs, the bare slot and the widened one; the halves placed off the skeleton's point; `right` read alone; and `fit-bed` on an assembly file leaving a part out, with no answer unless `--alone`.
+Its `bench` tests, in the image on `bench_cases/planted_joint.py`'s halves: two scripted runs, the bare slot and the widened one; the halves placed off the skeleton's point; `right` read alone; `fit-bed` on an assembly file leaving a part out, with no answer unless `--alone`; and a pocket joint between two plates whose head's counterbore is 9.0 mm across, which doesn't seat its washer, and 10.6, which does, read whole and on the head's side alone (mqucifer/print-shop#457).
 
 `tests/test_lock_stage.py` and `tests/test_print_sides.py` need no Docker (mqucifer/print-shop#192): a run locked at intake, scripted as the leg-joint eval went, reading its kept note, having its one build, its `ask` refused for no breakdown and then no needs, writing both and reaching its plan stop, with the locks it hit in the stop's record; one that can't ask ending `blocked` with what its `ask` lacked; `done` open under a lock in the rounds; the side each file's downward faces are read on, in order; a leg piece with `layers: x` read lying on -x, its inset tail flagged and its slot not, and the same piece with nothing naming a side read on -z and saying so; `load`'s line where `layers` disagree with `fit-bed`; and `done` refusing a printed file with no side, unless the request leaves it to the refinement pass.
 
