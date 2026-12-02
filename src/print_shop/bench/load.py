@@ -105,8 +105,9 @@ figure within `corners.CORNER_REACH_MM` of a sharp concave edge, a slot's, a ste
 notch's inside corner with no fillet, is judged by the corner rule (mqucifer/print-shop#407):
 against its limit times `limits.CORNER_FACTOR`, on both meshes, never `DISAGREE` for its two
 meshes straddling its own limit there; and the reply advises rounding it. A core's figure, under
-its skin, is the corner's within the skin's local thickness there and the reach past it
-(mqucifer/print-shop#468). Every other figure keeps its limit.
+its skin, is the corner's within the same reach of the edge or of the skin's inner corner
+line, where the read's wedges take the edge in (mqucifer/print-shop#468). Every other figure
+keeps its limit.
 
 **What it can't read:** a part's walls and infill where it has no `print` (it's solid, so a
 sparse part is less stiff and less strong than this), a part read solid's stiffness the other
@@ -149,7 +150,7 @@ from . import (
 )
 from .assembly import AXES, DIAMETER, Assembly, Held, Joint, PartAt, read
 from .cae import ccx_one_thread, freecad, give_back, gmsh, tidy_mesh, tidy_solve
-from .corners import CORNER_REACH_MM, ROUND_MM, Corner, JointRegion, inside_corners, skin_depths
+from .corners import CORNER_REACH_MM, ROUND_MM, Corner, JointRegion, inner_lines, inside_corners
 from .corners import nearest as nearest_corner
 from .corners import within as within_corners
 from .limits import CORNER_FACTOR, CORNER_RADIUS_MM, over, said, under
@@ -3256,8 +3257,8 @@ class _Model:
             strains, places_at = strains[~inside], places_at[~inside]
             whose_point = whose_point[~inside]
         # Its points within reach of a sharp concave edge, judged by the corner rule, apart
-        # (mqucifer/print-shop#407): under its skin, within the skin's local thickness there and
-        # the reach past it, as the core lies at least that deep (mqucifer/print-shop#468). Each
+        # (mqucifer/print-shop#407): under its skin, within the reach of the edge or of the
+        # skin's inner corner line, as the core meets the corner (mqucifer/print-shop#468). Each
         # place it reads near its limit listed as before, the corner's too, for refinement and
         # a study's strategy.
         judged = (strains, places_at, whose_point)
@@ -3488,8 +3489,8 @@ class _Model:
         mqucifer/print-shop#449), each with its own reach; none for a part read solid, which
         keeps every limit as it was. One in a through-bolt's region (`_joint_regions`), a
         counterbore's or a nut's pocket's, is left to the joint's own check, and counted
-        (`joint_corners`). Each with its skin's local thickness, the deepest its wedges lay
-        on the faces meeting there (`corners.skin_depths`, mqucifer/print-shop#468)."""
+        (`joint_corners`). Each with its skin's inner corner line and how deep it lies, where
+        its wedges take the edge in (`corners.inner_lines`, mqucifer/print-shop#468)."""
         found: dict[str, list[Corner]] = self.__dict__.setdefault("_corners", {})
         left: dict[str, int] = self.__dict__.setdefault("_joint_corners", {})
         if part.name not in found:
@@ -3499,9 +3500,9 @@ class _Model:
                 region.holds(c.line[len(c.line) // 2]) for region in _joint_regions)]
             layer = getattr(self, "skin_layers", {}).get(part.name)
             if layer is not None and len(layer.places):
-                for corner, deep in zip(kept, skin_depths(kept, layer.places[:, :3],
-                                                          layer.depth), strict=True):
-                    corner.skin_mm = deep
+                for corner, (inner, deep) in zip(kept, inner_lines(kept, layer.places,
+                                                                   layer.normals), strict=True):
+                    corner.inner, corner.skin_mm = inner, deep
             found[part.name], left[part.name] = kept, len(every) - len(kept)
         return found[part.name]
 
@@ -3509,8 +3510,8 @@ class _Model:
                    ) -> np.ndarray:
         """Which of `places` lie within reach of one of the part's inside corners, each its own
         (`corners.reach_of`), where the corner rule judges them (mqucifer/print-shop#407); a
-        core's, `under_skin`, within its skin's local thickness there and its reach past it
-        (mqucifer/print-shop#468)."""
+        core's, `under_skin`, within that reach of the corner or of its skin's inner corner
+        line there (mqucifer/print-shop#468)."""
         found = self.corners_of(part)
         if not found or not len(places):
             return np.zeros(len(places), dtype=bool)
@@ -4720,8 +4721,8 @@ def _corner_read(read: dict[str, Any], edges: list[Corner],
     rule judges them (mqucifer/print-shop#407): its limits times `CORNER_FACTOR`, its own beside
     them (`own_across_limit_pct`, `own_stretch_limit_pct`), the factor, how far the rule reaches,
     the radius the reply advises, and the most the faces turn at the edges its worst places are
-    nearest. A core's, `under_skin`, marked with the skin's local thickness it reaches past
-    there (`skin_mm`, mqucifer/print-shop#468)."""
+    nearest. A core's, `under_skin`, marked with how deep the skin lies there, its reach
+    taken from the skin's inner corner line too (`skin_mm`, mqucifer/print-shop#468)."""
     found = {key: read[key] for key in CORNER_KEYS if key in read}
     for key in ("across_limit_pct", "stretch_limit_pct"):
         found[f"own_{key}"] = float(read[key])
@@ -6077,8 +6078,9 @@ def _corner_judged(report: Report, where: str, name: str, one: dict[str, Any],
         for way, what in ((True, f"pulled across its layers{mesh}"),
                           (False, f"stretched{mesh}")))
     skin = first.get("skin_mm")
-    reached = (f"within its skin's {skin:g} mm there and {first['reach_mm']:g} mm past it, as a "
-               "core lies under its skin (mqucifer/print-shop#468)" if skin
+    reached = (f"within {first['reach_mm']:g} mm of it or of its skin's inner corner, the "
+               f"skin {skin:g} mm deep there, as a core lies under its skin "
+               "(mqucifer/print-shop#468)" if skin
                else f"within {first['reach_mm']:g} mm of it")
     report.line(
         f"{where} at {_corner_said(first)}, its faces turning {first['turn_deg']:.0f}° there, "
