@@ -579,6 +579,8 @@ class Daemon:
     # -- context manager ----------------------------------------------------
 
     def __enter__(self) -> Daemon:
+        # Before anything is served: a job a restart caught after its Start reads as started.
+        self._started_before()
         # The daemon owns the lifecycle, so it alone sets the Last Will and
         # publishes availability.
         self._bridge = self._make_bridge(self._cfg)
@@ -621,6 +623,28 @@ class Daemon:
                 )
                 self._watcher.start()
         return self
+
+    def _started_before(self) -> None:
+        """The start record rebuilt from the ledger: each waiting job with a row there had its
+        start asked of the printer before the restart, so it's started, never moved, made ready
+        or offered again (mqucifer/print-shop#459). `_resume_job` reads the same row."""
+        if self._ledger is None:
+            return
+        for job in self._waiting.all():
+            try:
+                row = self._ledger.get(job.job_id)
+            except Exception:  # noqa: BLE001 - said; its offer reads the row again
+                logger.exception("whether job %s was started couldn't be read", job.job_id)
+                continue
+            if row is not None:
+                with self._job_lock:
+                    self._started.add(job.job_id)
+
+    def started(self, job_id: str) -> bool:
+        """Whether the daemon's start record has the job: its Start taken, here or before a
+        restart, so the printer is told to start it, or was (mqucifer/print-shop#459)."""
+        with self._job_lock:
+            return job_id in self._started
 
     def __exit__(self, *exc: object) -> None:
         # A job cut short from here on still waits, to be taken up again.

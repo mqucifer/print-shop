@@ -717,6 +717,9 @@ class PrintQueue:
             job = self._jobs.get(job_id)
             if job is None or self._stale(job_id, generation):
                 return
+            if self._daemon.started(job_id):
+                self._sent_before(job)
+                return
             graph = self._graph(job, generation)
             config: dict[str, Any] = {"configurable": {"thread_id": job_id}}
             snapshot = graph.get_state(config)
@@ -760,6 +763,18 @@ class PrintQueue:
                 self._ended(job_id, f"{exc}")
         finally:
             self._slot.release()
+
+    def _sent_before(self, job: WaitingJob) -> None:
+        """A job a restart caught after its Start: the printer has it, as the ledger does. It
+        leaves the queue, never made ready or offered again, and the card asks its outcome as any
+        print's (mqucifer/print-shop#459)."""
+        self._jobs.remove(job.job_id)
+        with self._lock:
+            self._runs.pop(job.job_id, None)
+        self._say(f"Sent to the printer before the restart: {job.part}, job {job.job_id[:8]}. "
+                  "The ledger has it, and its outcome is asked on the card when it ends.",
+                  job.job_id)
+        self._wake.set()
 
     def _looked(self, job_id: str, generation: int, graph: Any) -> bool:
         """A file sliced by hand that someone else sent needs the person once before it's ready:
@@ -940,7 +955,7 @@ class PrintQueue:
     def _remove(self, job_id: str) -> str:
         job = self._jobs.get(job_id)
         if job is None:
-            return "not in the queue"
+            return self._not_in(job_id)
         if why := self._withdrawn(job_id):
             return why
         self._stop(job_id)
@@ -961,10 +976,9 @@ class PrintQueue:
 
     def _withdrawn(self, job_id: str) -> str:
         """The job, if it's offered, put back to wait before it's changed: "", or why it can't
-        be. Started only as the daemon's start record has it (mqucifer/print-shop#459)."""
-        if self._daemon.active() != job_id:
-            return ""
-        came = self._daemon.withdraw(job_id)
+        be. Started as the daemon's start record has it, offered or not: one a restart caught
+        after its Start is never changed (mqucifer/print-shop#459)."""
+        came = self._daemon.withdraw(job_id)  # at once for a job that isn't offered
         if came is Withdrawn.STARTED:
             return "it was started, and is being sent"
         if came is Withdrawn.ENDED:
@@ -973,6 +987,13 @@ class PrintQueue:
             return ("it's being offered to print just now, and nothing has started: try again "
                     "in a moment")
         return ""
+
+    def _not_in(self, job_id: str) -> str:
+        """Why a job not in the queue can't be changed: started, as the daemon's start record has
+        it, for a page shown before it left (mqucifer/print-shop#459)."""
+        if self._daemon.started(job_id):
+            return "it was started, and is being sent"
+        return "not in the queue"
 
     def _stop(self, job_id: str) -> threading.Thread | None:
         """Its preparing in this process stops at the next thing it asks of the person, and
@@ -995,7 +1016,7 @@ class PrintQueue:
     def _move(self, job_id: str, spool_id: int) -> list[str] | str:
         job = self._jobs.get(job_id)
         if job is None:
-            return "not in the queue"
+            return self._not_in(job_id)
         if job.spool_id == spool_id:
             return f"it's for spool #{spool_id} already"
         try:

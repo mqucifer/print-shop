@@ -707,6 +707,69 @@ def test_a_job_whose_start_was_taken_is_told_started_and_never_moved_or_removed(
     assert shop.printer.verbs.count("start") == 1
 
 
+@pytest.mark.parametrize("ends", ["in_the_print_step", "as_the_job_ends"])
+def test_a_job_a_restart_caught_printing_is_told_started_and_never_moved_or_made_ready(
+    shop: Shop, monkeypatch: pytest.MonkeyPatch, ends: str,
+) -> None:
+    """The process ends once the printer has started the job: in the print step, its checkpoint
+    still at the print, or as the job ends, before the daemon takes it off the waiting jobs.
+    The ledger has it printing, and the job still waits in the jobs folder. After the restart,
+    the daemon's start record is rebuilt from the ledger before the queue serves anything: a
+    move or a remove is told it started, and the job is never made ready or offered
+    (mqucifer/print-shop#459)."""
+    held, let_go = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        held.set()
+        assert let_go.wait(WAIT_S * 4), "the old process was never let go on"
+
+    with shop.daemon() as before, shop.queue(before) as queue:
+        if ends == "in_the_print_step":
+            record_started = shop.ledger.record_started
+
+            def started_then_held(job_id: str) -> None:
+                record_started(job_id)
+                hold()
+
+            monkeypatch.setattr(shop.ledger, "record_started", started_then_held)
+        else:
+            finish = before._finish_job
+
+            def held_finish(job_id: str, **kwargs: Any) -> None:
+                hold()
+                finish(job_id, **kwargs)
+
+            monkeypatch.setattr(before, "_finish_job", held_finish)
+        job_id = queue.add([Adding(shop.part("caught"))])[0][0]
+        shop.ready(queue, job_id)
+        wait_until(lambda: shop.offered() == job_id)
+        assert before.start(job_id, bed_clear=True) == ""
+        assert held.wait(WAIT_S), "the printer never started the job"
+        printing = before._worker
+    monkeypatch.undo()  # the restart's ledger and daemon are as they are in use
+    # What the process ending there leaves: the ledger's row, open, and the job waiting.
+    assert [row.job_id for row in shop.ledger.running()] == [job_id]
+    assert shop.waits(job_id) is Waits.PREPARING
+    try:
+        with shop.daemon() as daemon, shop.queue(daemon) as queue:
+            assert daemon.started(job_id), "the start record is rebuilt as the daemon starts"
+            assert queue.move(job_id, GREY) == "it was started, and is being sent"
+            assert queue.remove(job_id) == "it was started, and is being sent"
+            wait_until(lambda: any("Sent to the printer before the restart: caught.stl" in said
+                                   for said in queue.said()))
+            assert shop.waits(job_id) is None, "it's out of the queue, never made ready"
+            assert queue.move(job_id, GREY) == "it was started, and is being sent"
+            assert not any(said.startswith(("Ready:", "Offered to print:"))
+                           for said in queue.said())
+            assert shop.offered() == ""
+            assert [row.job_id for row in shop.ledger.running()] == [job_id], "it still prints"
+    finally:
+        let_go.set()
+        if printing is not None:
+            printing.join(WAIT_S)
+    assert shop.printer.verbs.count("start") == 1, "started once, before the restart"
+
+
 def test_a_gate_that_doesnt_reopen_in_time_is_still_offered_and_nothing_started(
     shop: Shop, running: tuple[Daemon, PrintQueue], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
