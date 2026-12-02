@@ -75,7 +75,7 @@ from print_shop.expert.client import LLMConfig
 from print_shop.inventory import Inventory, InventoryError, Material, Spool
 from print_shop.joblog import JobLog, JobLogs
 from print_shop.ledger import Ledger
-from print_shop.orchestrator.daemon import Daemon
+from print_shop.orchestrator.daemon import Daemon, Withdrawn
 from print_shop.orchestrator.graph import build_graph
 from print_shop.orchestrator.kept import Kept, Sent, WaitingJob, WaitingJobs, Waits
 from print_shop.orchestrator.sending import Adding, material_for, queue_one
@@ -941,8 +941,8 @@ class PrintQueue:
         job = self._jobs.get(job_id)
         if job is None:
             return "not in the queue"
-        if self._daemon.active() == job_id and not self._daemon.withdraw(job_id):
-            return "it was started, and is being sent"
+        if why := self._withdrawn(job_id):
+            return why
         self._stop(job_id)
         self._jobs.remove(job_id)
         copies = [j for j in self._jobs.all() if j.copy_of == job_id
@@ -957,6 +957,21 @@ class PrintQueue:
         self._say(f"Removed: {job.part}" + (f" ({job.copied})" if job.copied else "")
                   + f", job {job_id[:8]}. Nothing printed.", job_id)
         self._wake.set()
+        return ""
+
+    def _withdrawn(self, job_id: str) -> str:
+        """The job, if it's offered, put back to wait before it's changed: "", or why it can't
+        be. Started only as the daemon's start record has it (mqucifer/print-shop#459)."""
+        if self._daemon.active() != job_id:
+            return ""
+        came = self._daemon.withdraw(job_id)
+        if came is Withdrawn.STARTED:
+            return "it was started, and is being sent"
+        if came is Withdrawn.ENDED:
+            return "it ended at its gate just now, and nothing printed"
+        if came is Withdrawn.STILL_OFFERED:
+            return ("it's being offered to print just now, and nothing has started: try again "
+                    "in a moment")
         return ""
 
     def _stop(self, job_id: str) -> threading.Thread | None:
@@ -991,8 +1006,8 @@ class PrintQueue:
         if job.by_hand and was is not None and now is not None and not was.same_filament(now):
             return ("a file sliced by hand prints with the filament it was sliced for: slice "
                     "it again in Orca for the other, and add that")
-        if self._daemon.active() == job_id and not self._daemon.withdraw(job_id):
-            return "it was started, and is being sent"
+        if why := self._withdrawn(job_id):
+            return why
         if was is not None and now is not None and was.same_filament(now):
             return self._recoloured(job, now)
         thread = self._stop(job_id)

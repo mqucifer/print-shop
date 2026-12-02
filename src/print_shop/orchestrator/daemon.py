@@ -213,6 +213,21 @@ class Command(BaseModel):
     phone: Armed | None = None
 
 
+class Withdrawn(StrEnum):
+    """What came of `Daemon.withdraw`: where the job is once its gate has settled
+    (mqucifer/print-shop#459)."""
+
+    #: Back to wait, ready and undecided, or never offered: it's the queue's again.
+    WAITS = "waits"
+    #: Its Start was taken, as the daemon's own start record has it: the printer is told to
+    #: start it, or being told. The only one of these that says a print started.
+    STARTED = "started"
+    #: It ended at its gate without a start: rejected, or it failed. Nothing printed.
+    ENDED = "ended"
+    #: Its gate didn't settle in time to be put back: nothing started, and it's still offered.
+    STILL_OFFERED = "still offered"
+
+
 class JobRejected(Exception):
     """Raised when a job is submitted while another job is already running."""
 
@@ -495,8 +510,9 @@ class Daemon:
         self._closing = False
         #: Each job's part, by name, for the ledger's row if it ends unprinted.
         self._parts: dict[str, str] = {}
-        #: Jobs put back by `withdraw`, until it's told so.
-        self._put_back_ids: set[str] = set()
+        #: The daemon's own start record: each job whose Start was taken, this time it was offered,
+        #: so the printer is told to start it or being told (mqucifer/print-shop#459).
+        self._started: set[str] = set()
 
         # Compiled graph.
         self._graph = build_graph(
@@ -529,6 +545,9 @@ class Daemon:
 
         # Job tracking.
         self._job_lock = threading.Lock()
+        #: Told, under the job's lock, as a gate opens, a Start is taken, or the job stops being
+        #: active: what `withdraw` waits on while a gate reopens (mqucifer/print-shop#459).
+        self._settled = threading.Condition(self._job_lock)
         self._active_job_id: str | None = None
         self._worker: threading.Thread | None = None
         self._worker_alive = False
@@ -693,6 +712,7 @@ class Daemon:
                     f"job {self._active_job_id} is already running"
                 )
             self._active_job_id = job_id
+            self._started.discard(job_id)  # a start record is this offer's
             self._parts[job_id] = part
             self._back_at = time.monotonic()
         return job_id
@@ -730,23 +750,38 @@ class Daemon:
         """The job this daemon has, at its gate or being sent, or None."""
         return self._active_job_id
 
-    def withdraw(self, job_id: str) -> bool:
-        """Put the job whose gate is open back to wait, ready and undecided, for the queue to
-        offer another first (mqucifer/print-shop#210). Nothing is approved or rejected, and its
-        checkpoint stays at its gate. Returns once it's back, whether it was put back: not if
-        its gate wasn't open, or a Start being checked took it first."""
-        with self._job_lock:
-            if self._active_job_id != job_id or self._gate_inbox is None:
-                return False
-            self._gate_inbox.put(Command(decision=Decision.REJECT, job_id=job_id, withdraw=True))
-        # Back once it's put back, or once a Start being checked has taken it.
+    def withdraw(self, job_id: str) -> Withdrawn:
+        """Put the offered job back to wait, ready and undecided, for the queue to offer another
+        first (mqucifer/print-shop#210). Nothing is approved or rejected, and its checkpoint
+        stays at its gate. Returns where the job is once its gate has settled.
+
+        An offered job is active before its gate opens: its worker reads its checkpoint back
+        first. Withdrawn then, it waits for the gate to open, and puts it back as it does
+        (mqucifer/print-shop#459). A Start being checked as it's put back may take it first.
+
+        `Withdrawn.STARTED` is said only from the daemon's own start record, never from a gate
+        that wasn't open. `STILL_OFFERED` if the gate didn't settle within the bound: nothing
+        started then, and a put back already asked of an open gate stands, for it to take."""
         end = time.monotonic() + _CHECKED_WITHIN_S
-        while self._active_job_id == job_id and time.monotonic() < end:
-            time.sleep(0.02)
-        with self._job_lock:
-            put_back = job_id in self._put_back_ids
-            self._put_back_ids.discard(job_id)
-        return put_back
+        asked: Queue[Command] | None = None
+        with self._settled:
+            while True:
+                if job_id in self._started:
+                    return Withdrawn.STARTED
+                if self._active_job_id != job_id:
+                    ended = job_id in self._outcomes
+                    return Withdrawn.ENDED if ended else Withdrawn.WAITS
+                inbox = self._gate_inbox
+                if inbox is not None and inbox is not asked:
+                    # Asked of each inbox once. A Start being checked spends this one with the
+                    # put back in it standing (`_spend`); one left over in a gate that closes is
+                    # spent with it, unweighed.
+                    inbox.put(Command(decision=Decision.REJECT, job_id=job_id, withdraw=True))
+                    asked = inbox
+                left = end - time.monotonic()
+                if left <= 0:
+                    return Withdrawn.STILL_OFFERED
+                self._settled.wait(left)
 
     def waiting(self) -> list[WaitingJob]:
         """The jobs that wait for the person, the oldest first (mqucifer/print-shop#209)."""
@@ -1148,6 +1183,7 @@ class Daemon:
             self._gate_inbox = Queue()
             # A new word for the next press, too: one sent again names a word that's gone.
             self._press = uuid.uuid4().hex
+            self._settled.notify_all()  # a withdraw waiting for the gate puts it back now
             return self._gate_inbox
 
     def _close_gate(self) -> None:
@@ -1272,6 +1308,8 @@ class Daemon:
             return
         if row is not None:
             # Its start was asked of the printer: a print, which the ledger and the watcher have.
+            with self._job_lock:
+                self._started.add(job_id)  # started, before the restart
             self._finish_job(job_id, approved=True, printed=False,
                              error="it had been sent to the printer before the restart: its "
                                    "row in the ledger says what came of it")
@@ -1416,6 +1454,9 @@ class Daemon:
                 note = f"{note}; {kept}" if note else kept
                 self._held.setdefault(job_id, []).append(f"Start taken, {told}.")
                 self._decided[job_id] = f"started {by}"
+                # The start record, before the gate closes: from here the printer is told.
+                self._started.add(job_id)
+                self._settled.notify_all()
             elif approved:
                 self._decided[job_id] = f"approved {by}"
             else:
@@ -1514,9 +1555,9 @@ class Daemon:
         self._results[job_id] = JobResult(job_id=job_id, approved=False, printed=False,
                                           withdrawn=True)
         with self._job_lock:
-            self._put_back_ids.add(job_id)
             if self._active_job_id == job_id:
                 self._active_job_id = None
+            self._settled.notify_all()
         self._worker_alive = False
         self._at_gate.clear()
 
@@ -1638,6 +1679,7 @@ class Daemon:
         with self._job_lock:
             if self._active_job_id == job_id:
                 self._active_job_id = None
+            self._settled.notify_all()
         self._worker_alive = False
         self._at_gate.clear()
         # Idempotent: a gate that already closed (or never opened) is a no-op.

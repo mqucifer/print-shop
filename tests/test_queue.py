@@ -614,6 +614,127 @@ def test_a_queue_put_by_as_a_moved_job_is_prepared_again_joins_only_what_started
     assert len(moved) == 1 and isinstance(moved[0], list), moved
 
 
+class Reopening:
+    """An offered job's gate held as it reopens: the daemon has the job, and its worker waits to
+    read its checkpoint back until let (mqucifer/print-shop#459). Only its first offer is held.
+    `waiting` is set as `withdraw` waits for the gate to settle."""
+
+    def __init__(self, daemon: Daemon, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.held, self.may_open, self.waiting = (threading.Event(), threading.Event(),
+                                                  threading.Event())
+        resume = daemon._resume_job
+        once: list[str] = []
+
+        def held(job_id: str, kept: Any) -> None:
+            if not once:
+                once.append(job_id)
+                self.held.set()
+                assert self.may_open.wait(WAIT_S), "the gate was never let reopen"
+            resume(job_id, kept)
+
+        waiting = self.waiting
+
+        class Seen(threading.Condition):
+            def wait(self, timeout: float | None = None) -> bool:
+                waiting.set()
+                return super().wait(timeout)
+
+        monkeypatch.setattr(daemon, "_resume_job", held)
+        monkeypatch.setattr(daemon, "_settled", Seen(daemon._job_lock))
+
+
+def on_thread(call: Callable[[], list[str] | str]) -> tuple[threading.Thread, list[Any]]:
+    came: list[Any] = []
+    thread = threading.Thread(target=lambda: came.append(call()), name="mover", daemon=True)
+    thread.start()
+    return thread, came
+
+
+def test_a_job_moved_while_its_gate_reopens_is_moved_and_never_told_it_started(
+    shop: Shop, running: tuple[Daemon, PrintQueue], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The move lands while the offered job's gate reopens: the daemon has the job, and no gate
+    is open yet. It waits for the gate, puts the job back, and moves it. Nothing started, and
+    it isn't said to have (mqucifer/print-shop#459)."""
+    daemon, queue = running
+    gate = Reopening(daemon, monkeypatch)
+    job_id = queue.add([Adding(shop.part("reopening"))])[0][0]
+    shop.ready(queue, job_id)
+    assert gate.held.wait(WAIT_S), "the job was never offered"
+    assert daemon.active() == job_id and daemon.pending_gate() is None, "its gate is reopening"
+    mover, moved = on_thread(lambda: queue.move(job_id, GREY))
+    assert gate.waiting.wait(WAIT_S), "the move never waited for the gate"
+    assert moved == [], "the move waits while the gate reopens"
+    gate.may_open.set()
+    mover.join(WAIT_S)
+    assert not mover.is_alive(), "the move never ended"
+    assert len(moved) == 1 and isinstance(moved[0], list), moved
+    assert moved[0][0].startswith("reopening.stl: moved to spool #3"), moved
+    job = WaitingJobs(shop.work / "jobs.sqlite").get(job_id)
+    assert job is not None and job.spool_id == GREY
+    shop.need(queue, job_id, Need.REVIEW)
+    assert shop.printer.verbs.count("start") == 0, "nothing started"
+    assert not any("Started:" in said or "was started" in said for said in queue.said())
+
+
+def test_a_job_whose_start_was_taken_is_told_started_and_never_moved_or_removed(
+    shop: Shop, running: tuple[Daemon, PrintQueue], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real Start, the printer being told to start: a move or a remove is told it started,
+    from the daemon's own start record, and the job isn't changed (mqucifer/print-shop#459)."""
+    daemon, queue = running
+    sending, may_send = threading.Event(), threading.Event()
+    start = shop.printer.start
+
+    def held_start(remote_name: str) -> Any:
+        sending.set()
+        assert may_send.wait(WAIT_S), "the printer was never let start"
+        return start(remote_name)
+
+    monkeypatch.setattr(shop.printer, "start", held_start)
+    job_id = queue.add([Adding(shop.part("started"))])[0][0]
+    shop.ready(queue, job_id)
+    wait_until(lambda: shop.offered() == job_id)
+    assert daemon.start(job_id, bed_clear=True) == ""
+    assert sending.wait(WAIT_S), "the printer was never told to start"
+    assert daemon.active() == job_id
+    assert queue.move(job_id, GREY) == "it was started, and is being sent"
+    assert queue.remove(job_id) == "it was started, and is being sent"
+    job = WaitingJobs(shop.work / "jobs.sqlite").get(job_id)
+    assert job is not None and job.spool_id != GREY, "it isn't moved"
+    may_send.set()
+    wait_until(lambda: any("Started: started.stl" in s for s in queue.said()))
+    assert shop.printer.verbs.count("start") == 1
+
+
+def test_a_gate_that_doesnt_reopen_in_time_is_still_offered_and_nothing_started(
+    shop: Shop, running: tuple[Daemon, PrintQueue], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wait for a reopening gate is bounded: past it, the move says the job is still being
+    offered and nothing started, and changes nothing. Asked again once it's offered, it moves
+    (mqucifer/print-shop#459)."""
+    from print_shop.orchestrator import daemon as daemon_module  # noqa: PLC0415
+
+    daemon, queue = running
+    gate = Reopening(daemon, monkeypatch)
+    job_id = queue.add([Adding(shop.part("slow"))])[0][0]
+    shop.ready(queue, job_id)
+    assert gate.held.wait(WAIT_S), "the job was never offered"
+    # Held until let, however long the bound: it runs out, never the gate.
+    monkeypatch.setattr(daemon_module, "_CHECKED_WITHIN_S", 0.05)
+    assert queue.move(job_id, GREY) == ("it's being offered to print just now, and nothing has "
+                                        "started: try again in a moment")
+    job = WaitingJobs(shop.work / "jobs.sqlite").get(job_id)
+    assert job is not None and job.spool_id != GREY and job.waits is Waits.READY
+    monkeypatch.setattr(daemon_module, "_CHECKED_WITHIN_S", WAIT_S)
+    gate.may_open.set()
+    wait_until(lambda: shop.offered() == job_id)
+    said = queue.move(job_id, GREY)
+    assert isinstance(said, list), said
+    shop.need(queue, job_id, Need.REVIEW)
+    assert shop.printer.verbs.count("start") == 0, "nothing started"
+
+
 def test_moved_to_another_variety_a_temperature_or_fan_comes_back_unticked(
     shop: Shop, running: tuple[Daemon, PrintQueue],
 ) -> None:
