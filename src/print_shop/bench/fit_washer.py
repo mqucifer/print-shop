@@ -5,19 +5,23 @@ in the second, unless the nut sits in a pocket that holds it by its flats. A dro
 washers are read on its walls (`fit_channel.py`); every other through joint's are read here, at
 each bolt, in each part that's there, from that part's own faces where the assembly puts it:
 
-- **its seat** is the far end of the part's hole along the bolt (`through.way`): the face it ends
-  on, the floor of a counterbore over it, or the floor of a nut's slot it opens into. The washer
-  bears on the ring from the hole, or the washer's own hole where that's wider, to the washer's
-  outside, less a peaked bore's cut, by arithmetic (`seat_mm2`); and the part's flat faces in
-  that plane, facing out, cut to the ring by OpenCascade, must hold that (`bears_mm2`), or the
-  washer overhangs its seat: a counterbore or a slot narrower than the washer, a seat too near
-  an edge, or one that isn't flat and square to the bolt. Second method: the fine mesh's
-  triangles in that plane cut to the ring with Shapely (`bears_by_mesh_mm2`). A round recess over
-  the seat, coaxial and wider than the hole, is said as a counterbore (`counterbore_mm`).
+- **its seat** is where the washer stops, coming in along the bolt from outside the part toward
+  the far end of its hole (`through.way`): the first flat face square to the bolt and facing out,
+  at the hole's end or out from it, that meets the washer's ring (`stops`). That's the face the
+  hole ends on, or round a chamfer at its mouth; the floor of a counterbore or a nut's slot wide
+  enough for the washer; or the rim of one too narrow for it.
+- **It must take the whole ring:** the washer bears on the ring from the hole, or the washer's
+  own hole where that's wider, to its outside, less a peaked bore's cut, by arithmetic
+  (`seat_mm2`); and the part's flat faces in the seat's plane, facing out, cut to the ring by
+  OpenCascade, must hold that (`bears_mm2`), or the washer overhangs its seat: a counterbore or a
+  slot narrower than it, a chamfer, a seat too near an edge, or one that isn't flat and square to
+  the bolt. Second method: the fine mesh's triangles in that plane cut to the ring with Shapely
+  (`bears_by_mesh_mm2`). A round recess over the hole's end, about its axis and wider than it, is
+  said as a counterbore (`counterbore_mm`), and whether the washer goes into it (`recess`).
 
-What it leaves out: what's over the seat, as only the seat's own plane is read, so a recess
-that's wider at its floor than at its mouth isn't failed for the washer's way in; and the head
-and the nut themselves, which a seat that takes their washer takes.
+What it leaves out: only flat faces stop the washer, so a curved or sloped face in its way, such
+as a dome round the hole, isn't read as where it stops; and the head and the nut themselves,
+which a seat that takes their washer takes.
 """
 
 from __future__ import annotations
@@ -126,29 +130,25 @@ def _end(
     apart: list[str],
     what: str,
 ) -> dict[str, Any]:
-    """One washer on its seat, at the far end of the part's hole."""
+    """One washer on its seat: where it stops, coming in along the bolt to the part's hole."""
     assert joint.washer is not None
     washer, end = joint.washer, "nut" if k else "head"
     axis = np.asarray(way["axis"], dtype=float)
     out = -axis if k == 0 else axis
     origin = np.asarray(hole["origin"], dtype=float)
-    centre = origin + (way["seats"][k] - float(origin @ axis)) * axis
+    # The hole's far end: a seat there, or anywhere out from it, is the washer's.
+    mouth = origin + (way["seats"][k] - float(origin @ axis)) * axis
     radius = float(hole["radius"])
     inner, outer = max(radius, washer.hole_mm / 2), washer.outer_mm / 2
-    plane = plane_said(centre, axis)
     under = f"the washer {washer.name}, {washer.outer_mm:g} mm across, under the {end}"
     at = f"{what}, in {name}"
     row: dict[str, Any] = {
         "part": name,
         "end": end,
-        "plane": plane,
+        "plane": plane_said(mouth, axis),
         "hole_mm": 2 * radius,
         "washer_mm": washer.outer_mm,
     }
-    bored = counterbore(found["cylinders"], hole, way, k)
-    if bored is not None:
-        row["counterbore_mm"] = bored
-    recess = f", in a counterbore {bored:.3f} mm across" if bored is not None else ""
     if inner >= outer - through.SAME:
         row["seated"] = False
         wrong.append(
@@ -157,9 +157,22 @@ def _end(
         )
         report.line(f"{at}: {under} has nothing to bear on round its {2 * radius:.3f} mm hole")
         return row
+    centre, exact = stops(found, mouth, out, inner, outer)
+    plane = row["plane"] = plane_said(centre, axis)
+    short_of = float((centre - mouth) @ out) > 1e-3
+    bored = counterbore(found["cylinders"], hole, way, k)
+    recess = ""
+    if bored is not None:
+        row["counterbore_mm"] = bored
+        recess = (
+            f"short of the floor of a counterbore {bored:.3f} mm across, which it doesn't go into"
+            if short_of
+            else f"in a counterbore {bored:.3f} mm across"
+        )
+        row["recess"] = recess
+        recess = f", {recess}"
     ring = math.pi * (outer**2 - inner**2)
     seat = ring - through.seat_cut(hole, inner, outer)
-    exact = seat_exact(found, centre, out, inner, outer)
     by_mesh = seat_by_mesh(found["triangles"], centre, out, inner, outer)
     seated = exact >= SEATED * seat
     row.update(ring_mm2=ring, seat_mm2=seat, bears_mm2=exact, bears_by_mesh_mm2=by_mesh,
@@ -190,11 +203,38 @@ def _end(
             else "Make the seat wider round the hole, or move the bolt"
         )
         wrong.append(
-            f"in {name}, {under} sits on {exact:.2f} mm² of its seat at {plane}{recess}, where it "
-            f"needs {seat:.2f}: {seat - exact:.2f} mm² short. The seat is narrower than the "
-            f"washer, or isn't flat and square to the bolt there. {widen}"
+            f"in {name}, {under} has no flat face square to the bolt to sit on, at the hole's end "
+            f"at {plane} or out from it: its seat isn't flat. Give the hole's end a flat seat "
+            f"{washer.outer_mm:g} mm across or more"
+            if exact <= 1e-6
+            else f"in {name}, {under} sits on {exact:.2f} mm² of its seat at {plane}{recess}, "
+            f"where it needs {seat:.2f}: {seat - exact:.2f} mm² short. The seat is narrower than "
+            f"the washer, or isn't flat and square to the bolt there. {widen}"
         )
     return row
+
+
+def stops(
+    found: dict[str, Any], mouth: np.ndarray, out: np.ndarray, inner: float, outer: float
+) -> tuple[np.ndarray, float]:
+    """Where a washer stops, coming in along the bolt from outside the part toward its hole's
+    end at `mouth`: the first flat face square to the bolt, facing `out`, at the hole's end or
+    further out, that meets its ring, as the plane's middle on the axis and what of the ring it
+    bears on there, by OpenCascade. So a chamfered mouth seats it on the face round the chamfer,
+    and a counterbore or a slot narrower than it on its rim. Where no such face meets the ring,
+    the hole's end, bearing on nothing."""
+    levels = set()
+    for plane in found["planes"]:
+        normal = np.asarray(plane["normal"], dtype=float)
+        level = float((np.asarray(plane["at"], dtype=float) - mouth) @ out)
+        if float(normal @ out) > 1 - through.SQUARE and level >= -1e-3:
+            levels.add(round(max(level, 0.0), 6))
+    for level in sorted(levels, reverse=True):
+        centre = mouth + level * out
+        bears = seat_exact(found, centre, out, inner, outer)
+        if bears > 1e-6:
+            return centre, bears
+    return mouth, 0.0
 
 
 def counterbore(

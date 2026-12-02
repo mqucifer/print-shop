@@ -730,19 +730,22 @@ def _washers_lack(at: str, row: dict[str, Any]) -> list[str]:
         part, under, plane = end.get("part"), end.get("end"), end.get("plane")
         size = _number(end.get("washer_mm"))
         across = f", {size:g} mm across," if size is not None else ""
-        bored = _number(end.get("counterbore_mm"))
-        recess = f", in a counterbore {bored:.3f} mm across" if bored is not None else ""
+        recess = f", {end['recess']}" if isinstance(end.get("recess"), str) else ""
         seat, bears = _number(end.get("seat_mm2")), _number(end.get("bears_mm2"))
-        found.append(
-            f"{at}: the washer {washer}{across} under the {under} in `{part}` "
-            + (
+        if seat is None or bears is None:
+            said = f"has nothing to bear on at {plane}: the hole is as wide as the washer"
+        elif bears <= 1e-6:
+            said = (
+                f"has no flat face square to the bolt to sit on, at the hole's end at {plane} or "
+                f"out from it, where it needs {seat:.2f} mm²: its seat isn't flat"
+            )
+        else:
+            said = (
                 f"bears on {bears:.2f} mm² of its seat at {plane}{recess}, where it needs "
                 f"{seat:.2f}: {seat - bears:.2f} mm² short. The {under}'s seat is narrower than "
                 "the washer, or not flat and square to the bolt"
-                if seat is not None and bears is not None
-                else f"has nothing to bear on at {plane}: the hole is as wide as the washer"
             )
-        )
+        found.append(f"{at}: the washer {washer}{across} under the {under} in `{part}` {said}")
     return found
 
 

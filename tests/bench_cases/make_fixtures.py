@@ -1269,10 +1269,15 @@ def washer_seats(holed: Any, joint: dict[str, Any]) -> None:
     lower plate with a counterbore 3 mm deep on its underside: 9.0 mm across, which takes an M5
     hex head, 8 mm across its flats and at most 8.79 across its corners, and not its 10 mm
     washer; and widened to 10.6. With no `pocket`, a washer under the nut too: on the upper
-    plate's top face, or on the floor of the 8.4 mm slot of `pocket-slot`."""
-    for name, across in (("counterbore-narrow", 9.0), ("counterbore-wide", 10.6)):
-        recess = cq.Workplane("XY").center(20, 20).circle(across / 2).extrude(3)
-        save(holed(8).cut(recess), f"bed/{name}")
+    plate's top face, or over the 8.4 mm slot of `pocket-slot`. And the lower plate with its
+    hole's mouth under the head chamfered 0.5 mm, 6.5 mm across at the face."""
+    made = {
+        name: holed(8).cut(cq.Workplane("XY").center(20, 20).circle(across / 2).extrude(3))
+        for name, across in (("counterbore-narrow", 9.0), ("counterbore-wide", 10.6))
+    }
+    made["chamfered"] = holed(8).faces("<Z").edges("%CIRCLE").chamfer(0.5)
+    for name, shape in made.items():
+        save(shape, f"bed/{name}")
         parts = [
             {"name": "lower", "file": f"{name}.step", "layers": "z"},
             {"name": "upper", "file": "pocket.step", "at": [0, 0, 8], "layers": "z"},

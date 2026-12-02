@@ -3475,45 +3475,68 @@ def chord_cut(radius: float, off: float) -> float:
 
 def test_fit_bed_refuses_a_counterbore_that_takes_the_head_but_not_its_washer(bench: Any) -> None:
     """A pocket joint whose head is in a counterbore 3 mm deep: 9.0 mm across takes an M5 hex
-    head, at most 8.79 across its corners, and the washer under it, 10 mm across, sits on only
-    π/4 · (9² − 5.5²) = 39.86 mm² of its 54.78, by its faces and by the mesh: `FAIL`, naming the
-    joint, the end and the area it lacks, where the nut's pocket still fits. Widened to 10.6, the
-    washer sits on its whole ring: `OK`."""
+    head, at most 8.79 across its corners, and the washer under it, 10 mm across, doesn't go in.
+    Coming in along the bolt it stops on the counterbore's rim, the plate's face at z=0, and sits
+    on π/4 · (10² − 9²) = 14.92 mm² of its 54.78, by its faces and by the mesh: `FAIL`, naming the
+    joint, the end, the plane and the area it lacks, where the nut's pocket still fits. Widened to
+    10.6, the washer goes in and sits on its whole ring on the counterbore's floor: `OK`."""
     narrow = bench("fit-bed", "bed/counterbore-narrow.json")
     assert narrow.verdict == "FAIL" and narrow.code == 1, narrow.text
     why = narrow.record["why"]
+    rim = math.pi / 4 * (10**2 - 9**2)
     assert why.startswith(
         "the washers of the through joint lower+upper's bolt at (20, 20, 8): in lower, the washer "
-        "m5-washer, 10 mm across, under the head sits on 39.86 mm² of its seat at z=3, in a "
-        "counterbore 9.000 mm across, where it needs 54.78: 14.92 mm² short"
+        "m5-washer, 10 mm across, under the head sits on 14.92 mm² of its seat at z=0, short of "
+        "the floor of a counterbore 9.000 mm across, which it doesn't go into, where it needs "
+        "54.78: 39.86 mm² short"
     ), why
     assert "Widen the counterbore to at least 10 mm" in why and "; and " not in why, why
     assert narrow.numbers["pockets"]["lower+upper"][0]["fits"] is True, "the nut still fits"
     (bolt,) = narrow.numbers["washers"]["lower+upper"]
     (head,) = bolt["ends"]
     assert bolt["fits"] is False and bolt["washer"] == "m5-washer"
-    assert (head["part"], head["end"], head["plane"]) == ("lower", "head", "z=3")
+    assert (head["part"], head["end"], head["plane"]) == ("lower", "head", "z=0")
     assert head["counterbore_mm"] == pytest.approx(9.0) and head["hole_mm"] == pytest.approx(5.5)
     assert head["ring_mm2"] == pytest.approx(WASHER_RING) and head["seated"] is False
     assert head["seat_mm2"] == pytest.approx(WASHER_RING)
-    assert head["bears_mm2"] == pytest.approx(math.pi / 4 * (9**2 - 5.5**2), rel=1e-6)
-    assert head["bears_by_mesh_mm2"] == pytest.approx(head["bears_mm2"], rel=1e-3)
+    assert head["bears_mm2"] == pytest.approx(rim, rel=1e-6)
+    assert head["bears_by_mesh_mm2"] == pytest.approx(rim, rel=1e-3)
     assert reports.unlike("fit-bed", narrow.numbers) == []
     wide = bench("fit-bed", "bed/counterbore-wide.json")
     assert wide.verdict == "OK" and wide.code == 0, wide.text
     assert "each of 1 washer(s) sits flat and whole on its seat" in wide.record["why"]
     (head,) = wide.numbers["washers"]["lower+upper"][0]["ends"]
     assert head["counterbore_mm"] == pytest.approx(10.6) and head["seated"] is True
+    assert head["plane"] == "z=3" and head["recess"] == "in a counterbore 10.600 mm across"
     assert head["bears_mm2"] == pytest.approx(WASHER_RING, rel=1e-6)
     assert head["bears_by_mesh_mm2"] == pytest.approx(WASHER_RING, rel=1e-3)
     assert reports.unlike("fit-bed", wide.numbers) == []
 
 
+def test_fit_bed_seats_a_washer_on_the_face_round_a_chamfered_mouth(bench: Any) -> None:
+    """The hole's mouth under the head chamfered 0.5 mm, 6.5 mm across at the face: the washer
+    stops on the face at z=0, not at the chamfer's bottom where the round hole ends, and sits on
+    π/4 · (10² − 6.5²) = 45.36 mm² of its 54.78, by its faces and the mesh: `FAIL`, 9.42 short."""
+    answer = bench("fit-bed", "bed/chamfered.json")
+    assert answer.verdict == "FAIL" and answer.code == 1, answer.text
+    (head,) = answer.numbers["washers"]["lower+upper"][0]["ends"]
+    bears = math.pi / 4 * (10**2 - 6.5**2)
+    assert (head["plane"], head["seated"]) == ("z=0", False) and "counterbore_mm" not in head
+    assert head["bears_mm2"] == pytest.approx(bears, rel=1e-6)
+    assert head["bears_by_mesh_mm2"] == pytest.approx(bears, rel=1e-3)
+    assert (
+        "in lower, the washer m5-washer, 10 mm across, under the head sits on 45.36 mm² of its "
+        "seat at z=0, where it needs 54.78: 9.42 mm² short"
+    ) in answer.record["why"], answer.record["why"]
+    assert reports.unlike("fit-bed", answer.numbers) == []
+
+
 def test_fit_bed_reads_both_washers_where_the_nut_isn_t_in_a_pocket(bench: Any) -> None:
     """With no `pocket`, a washer under the nut too. On the upper plate's top face, both sit on
-    their whole rings, the head's at z=0 and the nut's at z=20. On the floor of a slot 8.4 mm
-    wide, the nut's washer loses the three slices of its circle past 4.2 mm from the bolt, its
-    two sides and the slot's closed end, 3 x 2.92 mm²: `FAIL`, naming the nut's end."""
+    their whole rings, the head's at z=0 and the nut's at z=20. Over a slot 8.4 mm wide, which
+    takes the nut and not its washer, the nut's washer stops on the slot's rim at z=20, on the
+    three slices of its circle past 4.2 mm from the bolt, its two sides and the slot's closed
+    end, 3 x 2.92 mm²: `FAIL`, naming the nut's end."""
     face = bench("fit-bed", "bed/washers-face.json")
     assert face.verdict == "OK" and face.code == 0, face.text
     assert "each of 2 washer(s) sits flat and whole on its seat" in face.record["why"]
@@ -3530,13 +3553,13 @@ def test_fit_bed_reads_both_washers_where_the_nut_isn_t_in_a_pocket(bench: Any) 
     slot = bench("fit-bed", "bed/washers-slot.json")
     assert slot.verdict == "FAIL" and slot.code == 1, slot.text
     _, nut = slot.numbers["washers"]["lower+upper"][0]["ends"]
-    bears = WASHER_RING - 3 * chord_cut(5, 4.2)
-    assert (nut["part"], nut["plane"], nut["seated"]) == ("upper", "z=16", False)
+    bears = 3 * chord_cut(5, 4.2)
+    assert (nut["part"], nut["plane"], nut["seated"]) == ("upper", "z=20", False)
     assert nut["bears_mm2"] == pytest.approx(bears, rel=1e-6)
     assert nut["bears_by_mesh_mm2"] == pytest.approx(bears, rel=1e-3)
     assert (
         f"in upper, the washer m5-washer, 10 mm across, under the nut sits on {bears:.2f} mm² of "
-        f"its seat at z=16, where it needs 54.78: {WASHER_RING - bears:.2f} mm² short"
+        f"its seat at z=20, where it needs 54.78: {WASHER_RING - bears:.2f} mm² short"
     ) in slot.record["why"], slot.record["why"]
     assert "Make the seat wider round the hole, or move the bolt" in slot.record["why"]
     assert reports.unlike("fit-bed", slot.numbers) == []

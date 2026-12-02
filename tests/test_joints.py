@@ -131,16 +131,20 @@ def fit_bed(bears: float, head: bool = True, name: str = "left+right") -> tuple[
 
 SLOT = fit_bed(34.18)
 WIDENED = fit_bed(40.618)
-#: An M5 washer's ring round a 5.5 mm hole, and what of it a counterbore 9.0 mm across leaves.
+#: An M5 washer's ring round a 5.5 mm hole, and what of it the rim of a counterbore 9.0 mm
+#: across holds, where it stops short of the floor.
 RING = 54.7815
-NARROW = 39.8589
+RIM = 14.9226
+SHORT_OF = "short of the floor of a counterbore 9.000 mm across, which it doesn't go into"
 #: The centre join as a pocket joint: the nut in a pocket in `right`, the head's washer on `left`.
 POCKETED = {**{k: v for k, v in CENTRE.items() if k != "channel"}, "pocket": 0.15}
 POCKET_ROW = {"at": [20, 15, 10], "nut": "m5-nut", "part": "right", "fits": True,
               "across_flats_mm": 8.3, "play_mm": 0.15, "stated_play_mm": 0.15}  # fmt: skip
 
 
-def washer_end(part: str, end: str, plane: str, bears: float, bored: float = 0.0) -> dict[str, Any]:
+def washer_end(
+    part: str, end: str, plane: str, bears: float, bored: float = 0.0, recess: str = ""
+) -> dict[str, Any]:
     """One washer on its seat as `fit-bed` gives it (mqucifer/print-shop#457)."""
     found: dict[str, Any] = {
         "part": part,
@@ -153,7 +157,8 @@ def washer_end(part: str, end: str, plane: str, bears: float, bored: float = 0.0
         "bears_mm2": bears,
         "seated": bears >= 0.999 * RING,
     }
-    return found | ({"counterbore_mm": bored} if bored else {})
+    found |= {"counterbore_mm": bored} if bored else {}
+    return found | ({"recess": recess} if recess else {})
 
 
 def seats(
@@ -531,7 +536,7 @@ def test_another_run_s_joint_with_no_meet_is_said_as_not_read_and_a_pocket_s_hea
     no_meet = {**CENTRE, "id": "rail", "between": ["rail", "right"]}
     head = {**POCKETED, "id": "post", "between": ["right", "post"], "meet": "x=40"}
     skeleton = {"parts": ["left", "right", "rail", "post"], "joints": [CENTRE, no_meet, head]}
-    alone = seats(washer_end("right", "head", "x=40", NARROW, 9.0), name="right+post")
+    alone = seats(washer_end("right", "head", "x=40", RIM, 9.0, SHORT_OF), name="right+post")
     run = started(tmp_path, skeleton, WIDENED, alone)
     assert run.drive().name == "blocked"
     given = run.box.given  # type: ignore[attr-defined]
@@ -544,9 +549,9 @@ def test_another_run_s_joint_with_no_meet_is_said_as_not_read_and_a_pocket_s_hea
     assert "- `post`, between `right` and `post`, DOESN'T SEAT: `fit-bed --alone " in reply
     assert (
         "The bolt at (20, 15, 10): the washer m5-washer, 10 mm across, under the head in `right` "
-        "bears on 39.86 mm² of its seat at x=40, in a counterbore 9.000 mm across, where it needs "
-        "54.78: 14.92 mm² short. The head's seat is narrower than the washer, or not flat and "
-        "square to the bolt"
+        "bears on 14.92 mm² of its seat at x=40, short of the floor of a counterbore 9.000 mm "
+        "across, which it doesn't go into, where it needs 54.78: 39.86 mm² short. The head's seat "
+        "is narrower than the washer, or not flat and square to the bolt"
     ) in reply
     assert "This run's side alone, up to the plane the two parts meet at, x=40" in reply
     assert "#457" not in reply
@@ -585,7 +590,7 @@ def test_a_pocket_joint_s_head_washer_is_read_with_its_nut(tmp_path: Path) -> No
     """mqucifer/print-shop#457: the nut in its pocket fits, and the washer under the head sits in
     a counterbore 9.0 mm across that takes the head, not the washer: the joint doesn't seat,
     naming the washer, its end and the area it lacks. Widened, it seats, with both said."""
-    short = seats(washer_end("left", "head", "x=0", NARROW, 9.0), pocket=POCKET_ROW)
+    short = seats(washer_end("left", "head", "x=0", RIM, 9.0, SHORT_OF), pocket=POCKET_ROW)
     run = started(tmp_path / "narrow", {"joints": [POCKETED]}, short)
     assert run.drive().name == "blocked"
     done = done_reply(run)
@@ -594,8 +599,8 @@ def test_a_pocket_joint_s_head_washer_is_read_with_its_nut(tmp_path: Path) -> No
     assert reply.startswith(f"Round 1: not met yet. Every need passed, {joints.DIDNT}"), reply
     assert (
         "The bolt at (20, 15, 10): the washer m5-washer, 10 mm across, under the head in `left` "
-        "bears on 39.86 mm² of its seat at x=0, in a counterbore 9.000 mm across, where it needs "
-        "54.78: 14.92 mm² short"
+        "bears on 14.92 mm² of its seat at x=0, short of the floor of a counterbore 9.000 mm "
+        "across, which it doesn't go into, where it needs 54.78: 39.86 mm² short"
     ) in reply
     assert "the nut m5-nut" not in reply.split("DOESN'T SEAT")[1], "the nut fits"
     whole = seats(washer_end("left", "head", "x=0", RING, 10.6), pocket=POCKET_ROW)
@@ -618,13 +623,13 @@ def test_a_plain_through_joint_s_washers_are_read_at_both_ends(tmp_path: Path) -
     the washers out can't be told."""
     plain = {k: v for k, v in CENTRE.items() if k != "channel"}
     head = washer_end("left", "head", "x=0", RING)
-    slot = seats(head, washer_end("right", "nut", "x=36", 46.01))
+    slot = seats(head, washer_end("right", "nut", "x=40", 8.77))
     run = started(tmp_path / "slot", {"joints": [plain]}, slot)
     assert run.drive().name == "blocked"
     reply = done_reply(run)["reply"]
     assert (
         "The bolt at (20, 15, 10): the washer m5-washer, 10 mm across, under the nut in `right` "
-        "bears on 46.01 mm² of its seat at x=36, where it needs 54.78: 8.77 mm² short"
+        "bears on 8.77 mm² of its seat at x=40, where it needs 54.78: 46.01 mm² short"
     ) in reply
     assert "under the head" not in reply.split("DOESN'T SEAT")[1].split("`fit-bed` says")[0]
     run = started(tmp_path / "face", {"joints": [plain]}, seats(head, {**head, "part": "right",
@@ -902,9 +907,8 @@ def test_in_the_image_a_counterbore_that_takes_the_head_but_not_its_washer_doesn
         if status == joints.DOESNT:
             for one in (joint, side):
                 assert (
-                    "the washer m5-washer, 10 mm across, under the head in `foot` bears on 39.86 "
-                    "mm² of its seat at z=3, in a counterbore 9.000 mm across, where it needs "
-                    "54.78: 14.92 mm² short"
+                    "the washer m5-washer, 10 mm across, under the head in `foot` bears on 14.92 "
+                    f"mm² of its seat at z=0, {SHORT_OF}, where it needs 54.78: 39.86 mm² short"
                 ) in one.why
             assert found.failed and by_itself.failed
         else:

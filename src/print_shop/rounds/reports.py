@@ -1323,6 +1323,7 @@ SHAPES: dict[str, dict[str, Any]] = {
                                     "hole_mm": NUMBER,
                                     "part": TEXT,
                                     "plane": TEXT,
+                                    "recess": TEXT,
                                     "ring_mm2": NUMBER,
                                     "seat_mm2": NUMBER,
                                     "seated": FLAG,
