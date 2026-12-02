@@ -4385,6 +4385,7 @@ class Run:
                 "skeleton": skeleton.skeleton,
                 "failing": [one.id for one in skeleton.joints if one.status == joints.DOESNT],
                 "unnamed": skeleton.unnamed,
+                "refused": skeleton.refused,
             }
         if held:
             detail["held"] = holding.plain(held)
@@ -4444,6 +4445,7 @@ class Run:
             part=list(self.state.part or []),
             assigned=joints.given_this_run(request, self._breakdown_latest()),
             expected="fit-bed" in self.toolset.commands,
+            given=self.state.given or {},
         )
         if found is None:
             return None

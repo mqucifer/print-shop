@@ -970,6 +970,13 @@ def parser() -> Parser:
         metavar="X,Y,Z",
         help="the bed's width, depth and height, in mm (256,256,256 unless given)",
     )
+    bed.add_argument(
+        "--alone",
+        action="store_true",
+        help="read a through joint that gives `meet` and names a part the assembly hasn't on "
+        "the side it has, alone (mqucifer/print-shop#450): a part run's joint check passes it, "
+        "and without it such a joint has no answer, as before",
+    )
     pieces = sub.add_parser(
         "pieces",
         help="a stained-glass panel as a piece map: traced from a picture, checked against "
@@ -1837,6 +1844,9 @@ def main(argv: list[str] | None = None) -> int:
         report.verdict("NO ANSWER", str(exc))
     except Exception as exc:  # noqa: BLE001 - whatever fails is said, and saved
         report.verdict("NO ANSWER", f"{type(exc).__name__}: {exc}"[:500])
+        # The bench's own failure, apart from an answer that there's none: a reader tells them
+        # by this, not by the words (mqucifer/print-shop#450).
+        report.numbers["exception"] = type(exc).__name__
     saved = report.save(out)
     print(report.text, end="")
     _written_down(given, saved)

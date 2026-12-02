@@ -25,7 +25,7 @@ import pytest
 
 from print_shop.bench import host
 from print_shop.bench import overlap as overlap_module
-from print_shop.rounds import joints, needs, transcript
+from print_shop.rounds import assembled, joints, needs, transcript
 from print_shop.rounds.box import Box, Ran
 from print_shop.rounds.needs import Need
 from print_shop.rounds.run import Run
@@ -140,13 +140,16 @@ class Bench(Answers):
         super().__init__(work)
         self.fit_bed = list(answers) or [WIDENED]
         self.given: list[dict[str, Any]] = []
+        #: Each `fit-bed` stopped past its time limit, as the box says of a container it stops.
+        self.past_limit = False
 
     def bench(self, args: list[str], where: Path | None = None, timeout: int | None = None) -> Ran:
         out = args.index("--out") if "--out" in args else -2
         words = [a for i, a in enumerate(args) if i not in (out, out + 1)]
         why = ""
         if words[0] == "fit-bed":
-            self.given.append(json.loads(((where or self.work) / words[1]).read_text()))
+            file = next(w for w in words[1:] if w.endswith(".json"))
+            self.given.append(json.loads(((where or self.work) / file).read_text()))
             answer: Any = self.fit_bed.pop(0) if len(self.fit_bed) > 1 else self.fit_bed[0]
             if isinstance(answer, tuple) and len(answer) == 3:
                 answer, why = answer[:2], str(answer[2])
@@ -155,6 +158,9 @@ class Bench(Answers):
             self.answers = ["TOUCHING"]
         else:
             self.answers = []
+        if words[0] == "fit-bed" and self.past_limit:
+            self.asked.append(args)
+            return Ran(124, "stopped past its 600 s limit\n", 600.0, timed_out=True)
         ran = super().bench(args, where, timeout)
         if why:
             saved = (where or self.work) / "bench-out" / f"{len(self.asked)}.json"
@@ -200,6 +206,8 @@ def started(
     if skeleton is not None:
         (run.work / skeleton_at).parent.mkdir(parents=True, exist_ok=True)
         (run.work / skeleton_at).write_text(json.dumps(skeleton))
+    # As `start` keeps each file given, by its hash: the skeleton is one.
+    run.state.given = assembled.at_start(run.work) if (run.work / "references").is_dir() else {}
     (run.folder / "breakdowns").mkdir(exist_ok=True)
     broken = {"parts": [{"name": n, "what": f"the {n} half"} for n in ("left", "right")]}
     (run.folder / "breakdowns" / "1.json").write_text(json.dumps({**broken, "joins": []}))
@@ -244,6 +252,7 @@ def test_a_slot_that_fits_a_bare_nut_but_not_the_skeleton_s_washer_is_refused_at
         "skeleton": SKELETON,
         "failing": ["centre"],
         "unnamed": [],
+        "refused": "",
     }
     reply = done["reply"]
     assert reply.startswith(f"Round 1: not met yet. Every need passed, {joints.DIDNT}"), reply
@@ -305,16 +314,44 @@ def test_no_seat_where_the_skeleton_puts_the_bolt_is_refused(tmp_path: Path) -> 
 
 
 def test_only_the_bench_s_own_failure_is_cant_tell(tmp_path: Path) -> None:
+    """Told by how it ran, never by its words: an exception the bench's record names, OCCT's
+    own among them, and a container stopped at its limit."""
     crashed: tuple[str, dict[str, Any], str] = (
         "NO ANSWER",
-        {},
-        "RuntimeError: the container went away",
+        {"exception": "Standard_Failure"},
+        "Standard_Failure: BRep_API: command not done",
     )
-    run = started(tmp_path, {"joints": [CENTRE]}, crashed)
+    run = started(tmp_path / "occt", {"joints": [CENTRE]}, crashed)
     assert run.drive().name == "met"
-    assert "- `centre`, between `left` and `right`, can't tell: `fit-bed " in stop_of(run)
+    lines = stop_of(run)
+    assert (
+        "- `centre`, between `left` and `right`, can't tell: `fit-bed .skeleton-joint-0.json` "
+        "reads NO ANSWER, the file it read kept as the round's `joints/skeleton-joint-0.json`. "
+        "The bench itself failed, so it wasn't read: it failed with Standard_Failure"
+    ) in lines
+    assert "found no seat" not in lines
     stood = rows(run, "SELECT passed, unsure FROM standing WHERE check_name='joints'")
     assert stood == [{"passed": 0, "unsure": 1}]
+    run = started(tmp_path / "limit", {"joints": [CENTRE]}, SLOT)
+    run.box.past_limit = True  # type: ignore[attr-defined]
+    assert run.drive().name == "met"
+    assert (
+        "can't tell: `fit-bed .skeleton-joint-0.json` reads no verdict, the file it read kept as "
+        "the round's `joints/skeleton-joint-0.json`. The bench itself failed, so it wasn't read: "
+        "it was stopped past its time limit"
+    ) in stop_of(run)
+
+
+def test_parts_the_bench_can_t_read_for_the_joint_aren_t_met(tmp_path: Path) -> None:
+    """A part `fit-bed` reads and has no answer for, not naming the joint: still the part's."""
+    why = "right.step isn't one solid: each part to print is a file of its own"
+    two: tuple[str, dict[str, Any], str] = ("NO ANSWER", {}, why)
+    run = started(tmp_path, {"joints": [CENTRE]}, two)
+    assert run.drive().name == "blocked"
+    assert (
+        "`fit-bed` couldn't read the run's parts to seat the joint at (20, 15, 10). `fit-bed` "
+        "says: right.step isn't one solid"
+    ) in done_reply(run)["reply"]
 
 
 # The run's parts are the skeleton's, by name
@@ -358,16 +395,29 @@ def test_a_part_to_print_no_assembly_file_places_is_refused(tmp_path: Path) -> N
 def test_a_skeleton_part_the_request_gives_the_run_and_it_doesn_t_place_is_refused(
     tmp_path: Path,
 ) -> None:
-    """The request names `rail` in backticks, a part of the skeleton's: the run makes it."""
+    """The request's `Skeleton parts:` line gives the run `rail`; a neighbour named in
+    backticks in its words gives it nothing."""
     skeleton = {"parts": ["left", "right", "rail", "leg"], "joints": [CENTRE]}
-    request = REQUEST.replace("centre join.\n", "centre join, and `rail` under them; the leg\n", 1)
-    run = started(tmp_path, skeleton, WIDENED, request=request)
+    neighbour = REQUEST.replace(
+        "centre join.\n", "centre join. `leg`, another run's part, bolts under `right`.\n", 1
+    )
+    run = started(tmp_path / "prose", skeleton, WIDENED, request=neighbour)
+    assert run.drive().name == "met", "a neighbour in backticks isn't the run's"
+    line = "Skeleton parts: `left`, `right`, `rail`\n\n## Requirements"
+    given = neighbour.replace("## Requirements", line)
+    run = started(tmp_path / "line", skeleton, WIDENED, request=given)
     assert run.drive().name == "blocked"
     unnamed = done_reply(run)["detail"]["joints"]["unnamed"]
     assert unnamed == [
         "`rail` is the skeleton's part this run makes, as its request or breakdown names it, and "
         "no assembly file of the run's places a file of its own as it"
-    ], "a plain word, the leg, gives the run nothing"
+    ]
+
+
+def test_the_skeleton_parts_line_is_read_and_nothing_else() -> None:
+    request = "A rail.\n\n- Skeleton parts: `rail-a`, `rail-b`\n\n`leg` is another run's.\n"
+    assert joints.given_this_run(request, None) == {"rail-a", "rail-b"}
+    assert joints.given_this_run("`leg` and `tile`", {"parts": [{"name": "rail"}]}) == {"rail"}
 
 
 def test_a_part_of_several_pieces_is_read_on_each_and_holds_where_it_seats(
@@ -416,7 +466,8 @@ def test_a_joint_with_another_run_s_part_is_read_on_this_run_s_side_alone(tmp_pa
         "joints": [{k: v for k, v in rail.items() if k != "id"}],
     }
     reply = done_reply(run)["reply"]
-    assert "- `rail`, between `rail` and `right`, DOESN'T SEAT:" in reply
+    assert "- `rail`, between `rail` and `right`, DOESN'T SEAT: `fit-bed --alone " in reply
+    assert f"- `centre`, between `left` and `right`, seats: `{SEATED}` " in reply
     assert "under the nut in `right` bears on 34.18 mm² of x=28, where it needs 40.62" in reply
     assert (
         "This run's side alone, up to the plane the two parts meet at, x=20: the other is "
@@ -500,10 +551,33 @@ def test_a_pocket_joint_s_head_washer_is_said_as_not_read(tmp_path: Path) -> Non
 
 
 def test_a_skeleton_is_any_given_json_in_its_shape(tmp_path: Path) -> None:
-    """As an orchestrator keeps it, `skeleton/v4.json`, given under `references/`."""
-    run = started(tmp_path, {"joints": [CENTRE]}, SLOT, skeleton_at="references/skeleton/v4.json")
+    """An orchestrator's `skeleton/v4.json`, given to the run as `references/v4.json`."""
+    run = started(tmp_path, {"joints": [CENTRE]}, SLOT, skeleton_at="references/v4.json")
     assert run.drive().name == "blocked"
-    assert done_reply(run)["detail"]["joints"]["skeleton"] == "references/skeleton/v4.json"
+    assert done_reply(run)["detail"]["joints"]["skeleton"] == "references/v4.json"
+
+
+def test_a_skeleton_the_run_wrote_isn_t_read_and_one_changed_or_two_given_fail(
+    tmp_path: Path,
+) -> None:
+    """Only the files given at the start, by their hashes, are a skeleton."""
+    box: Any = Bench(tmp_path)
+    write(tmp_path, {"joints": [CENTRE]})
+    assert joints.read(box, tmp_path, tmp_path / "kept", [], given={}) is None
+    given = assembled.at_start(tmp_path)
+    write(tmp_path, {"joints": [{**CENTRE, "id": "other"}]})
+    found = joints.read(box, tmp_path, tmp_path / "kept", [], given=given)
+    assert found is not None and found.failed and found.joints == []
+    assert found.refused == f"`{SKELETON}`, given to the run, has changed since"
+    write(tmp_path, {"joints": [CENTRE]})
+    write(tmp_path, {"joints": [CENTRE]}, "references/skeleton-v2.json")
+    found = joints.read(box, tmp_path, tmp_path / "kept", [], given=assembled.at_start(tmp_path))
+    assert found is not None and found.failed and box.given == []
+    assert found.refused.startswith(
+        "the run was given 2 skeletons, `references/skeleton-v1.json`, "
+        "`references/skeleton-v2.json`: which its parts are built to isn't said"
+    )
+    assert found.didnt == joints.UNSKELETON
 
 
 def test_a_run_given_no_skeleton_reads_no_joint(tmp_path: Path) -> None:
@@ -533,30 +607,31 @@ def write(where: Path, skeleton: Any, name: str = SKELETON) -> None:
     (where / "assembly.json").write_text(json.dumps({"parts": PARTS}))
 
 
+def given_read(box: Any, where: Path, name: str = "kept") -> joints.Read | None:
+    """`joints.read` on `where`, every file under `references/` as given at the start."""
+    return joints.read(box, where, where / name, [], given=assembled.at_start(where))
+
+
 def test_a_skeleton_that_gives_no_joints_or_isn_t_one_reads_none_and_says_why(
     tmp_path: Path,
 ) -> None:
     box: Any = Bench(tmp_path)
     write(tmp_path, {"interfaces": {"hardware": "M5 bolts with washers"}})
-    found = joints.read(box, tmp_path, tmp_path / "kept", [])
+    found = given_read(box, tmp_path)
     assert found is not None and found.joints == [] and box.given == []
     assert "gives no `joints`, each in the assembly file's form" in joints.said(found)[1]
     write(tmp_path, "{not json")
-    found = joints.read(box, tmp_path, tmp_path / "kept", [])
+    found = given_read(box, tmp_path)
     assert found is not None and "couldn't be read as JSON" in found.unread
-    write(tmp_path, {"joints": [CENTRE]})
-    write(tmp_path, {"joints": [CENTRE]}, "references/skeleton-v2.json")
-    found = joints.read(box, tmp_path, tmp_path / "kept", [])
-    assert found is not None and box.given == []
-    assert found.unread.startswith("the run was given 2 skeletons, `references/skeleton-v1.json`")
+    assert not found.failed
     shutil.rmtree(tmp_path / "references")
-    assert joints.read(box, tmp_path, tmp_path / "kept", []) is None
+    assert joints.read(box, tmp_path, tmp_path / "kept", [], given={}) is None
 
 
 def test_a_skeleton_joint_the_bench_can_t_read_is_cant_tell(tmp_path: Path) -> None:
     box: Any = Bench(tmp_path)
     write(tmp_path, {"joints": [{**CENTRE, "nut": "m6-nut"}]})
-    found = joints.read(box, tmp_path, tmp_path / "kept", [])
+    found = given_read(box, tmp_path)
     assert found is not None and box.given == []
     assert found.joints[0].status == joints.UNSURE
     assert "the nut m6-nut doesn't go on the bolt m5-8.8" in found.joints[0].why
@@ -569,11 +644,11 @@ def test_a_disagreement_on_the_bed_alone_leaves_the_joint_s_reading(tmp_path: Pa
     write(tmp_path, {"joints": [CENTRE]})
     _, numbers = SLOT
     bed: Any = Bench(tmp_path, ("DISAGREE", numbers, "right on its -z face fits by the mesh"))
-    found = joints.read(bed, tmp_path, tmp_path / "k", [])
+    found = given_read(bed, tmp_path, "k")
     assert found is not None and found.joints[0].status == joints.DOESNT
     why = "the channel of the through joint left+right's bolt at (20, 15, 10), in right: ..."
     on_joint: Any = Bench(tmp_path, ("DISAGREE", numbers, why))
-    found = joints.read(on_joint, tmp_path, tmp_path / "k", [])
+    found = given_read(on_joint, tmp_path, "k")
     assert found is not None and found.joints[0].status == joints.UNSURE
     assert found.joints[0].why.startswith("`fit-bed`'s two methods disagree on it")
 
@@ -663,7 +738,9 @@ def read_in(halves: Path, where: Path, right: str, skeleton: dict[str, Any],
     (where / "references" / "skeleton-v1.json").write_text(json.dumps(skeleton))
     (where / "assembly.json").write_text(json.dumps({"parts": parts}))
     files = [str(p["file"]) for p in parts]
-    found = joints.read(Box(where), where, where / "kept", [], part=files)
+    found = joints.read(
+        Box(where), where, where / "kept", [], part=files, given=assembled.at_start(where)
+    )
     assert found is not None
     return found
 
@@ -696,3 +773,21 @@ def test_in_the_image_right_alone_is_read_on_its_own_side(halves: Path, tmp_path
     joint = found.joints[0]
     assert joint.status == joints.SEATS, joint.why
     assert "This run's side alone, up to the plane the two parts meet at, x=20" in joint.why
+
+
+@pytest.mark.bench
+def test_in_the_image_an_assembly_missing_a_part_has_no_answer_unless_read_alone(
+    halves: Path, tmp_path: Path
+) -> None:
+    """An assembly run's `fit-bed` on a file that leaves a part out reads it as before, with no
+    answer: only `--alone`, which the part run's joint check passes, reads the side that's
+    there."""
+    shutil.copy(halves / "references" / "right-washer.step", tmp_path / "right.step")
+    joint = {k: v for k, v in CENTRE.items() if k != "id"} | {"meet": "x=20"}
+    (tmp_path / "missing.json").write_text(json.dumps({"parts": PARTS[1:], "joints": [joint]}))
+    done = host.run(["fit-bed", "missing.json"], tmp_path)
+    assert done.stdout.startswith(
+        "verdict: NO ANSWER: a joint names the part left, and the parts are right"
+    ), done.stdout + done.stderr
+    done = host.run(["fit-bed", "--alone", "missing.json"], tmp_path)
+    assert done.stdout.startswith("verdict: OK"), done.stdout + done.stderr

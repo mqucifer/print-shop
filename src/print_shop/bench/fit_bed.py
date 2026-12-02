@@ -541,7 +541,7 @@ def _parts(args: Any) -> list[tuple[str, str, str | None]]:
     if any(p.lower().endswith(".json") for p in given):
         if len(given) != 1:
             raise NoAnswer("fit-bed reads STEP files, or one assembly file, not both")
-        assembly = read(given[0], one_sided=True)
+        assembly = read(given[0], one_sided=bool(getattr(args, "alone", False)))
         folder = Path(given[0]).parent
         return [(p.name, str(folder / p.file), p.layers) for p in assembly.parts]
     if not all(p.lower().endswith((".step", ".stp")) for p in given):
@@ -562,7 +562,10 @@ def run(args: Any, report: Report) -> None:
     fails: list[str] = []
     apart: list[str] = []
     whole = len(args.parts) == 1 and args.parts[0].lower().endswith(".json")
-    assembly = read(args.parts[0], one_sided=True) if whole else None
+    # One part's side of a joint alone only where it's asked for: every other reading of an
+    # assembly with a part left out has no answer, as before (mqucifer/print-shop#450).
+    alone = bool(getattr(args, "alone", False))
+    assembly = read(args.parts[0], one_sided=alone) if whole else None
     prefer = prefers(assembly) if assembly is not None else {}
     for name, file, layers in _parts(args):
         part = load(file)
