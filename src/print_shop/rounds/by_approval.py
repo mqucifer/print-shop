@@ -339,7 +339,11 @@ def reapproved(
     for file, was in sorted(given.items()):
         if was.get("pinned"):
             continue
-        latest = approval_of(ledger, str(was["run"]), None)
+        try:
+            latest = approval_of(ledger, str(was["run"]), None)
+        except Unresolved:
+            # None stands: the one it holds was withdrawn, said by `withdrawn`.
+            continue
         if latest.n == int(was["approval"]):
             continue
         named = Named(str(was["run"]), None, str(was["approved_file"]), str(was["source"]),
@@ -353,6 +357,39 @@ def reapproved(
         now = held(named, latest, one, at_call)
         found.append(Change(file, was, now, what_changed(latest), one.source_path))
     return found
+
+
+#: Said where a given part's approval was withdrawn since it was taken.
+WITHDRAWN_HEADING = "A given part's approval no longer stands"
+
+
+def withdrawn(ledger: Any, given: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Each part taken by an approval that no longer stands, pinned or not, by its file, naming
+    why: a send-back after it withdrew it. Superseded by a tweak's approval, it still stands."""
+    found: dict[str, str] = {}
+    for file, held in sorted(given.items()):
+        _, not_standing = approvals(ledger, str(held["run"]))
+        why = not_standing.get(int(held["approval"]))
+        if why is not None:
+            found[file] = (
+                f"`{file}` was taken as {said_approval(held)}, named `approved: "
+                f"{held['named']}`, and {why}: the part it places isn't approved"
+            )
+    return found
+
+
+#: What `done`'s reply leads with where it isn't met for one.
+WITHDRAWN_DIDNT = "and a given part it places was approved, and that approval was withdrawn."
+
+
+def withdrawn_said(found: dict[str, str]) -> list[str]:
+    """What `done`, a resume and an approval say of them, and what a person does."""
+    return [
+        f"## {WITHDRAWN_HEADING}",
+        *[f"- {one}" for one in found.values()],
+        "Nothing that places it is met until its run is approved again, or the request names an "
+        "approval that stands: a person's to do. Ask, or stop.",
+    ]
 
 
 def told(changes: list[Change], base: int | None) -> str:
@@ -469,6 +506,12 @@ class Reread:
         files = [*need.files(), *[w for w in _jsons(need) if w not in need.files()]]
         self.kept_needs[need.id] = files
         said = ", ".join(f"`{f}`" for f in files)
+        record = dict(before.get("record") or {})
+        if record:
+            # Kept with this round too, so a later re-approval that keeps it again has it.
+            kept = judged.parent / "readings"
+            kept.mkdir(parents=True, exist_ok=True)
+            (kept / f"{need.id}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
         return Reading(
             need.id,
             "bench",
@@ -479,7 +522,7 @@ class Reread:
             str(before.get("verdict") or ""),
             before.get("value"),
             "",
-            dict(before.get("record") or {}),
+            record,
         )
 
     def _read_again(self, need: Need, judged: Path, left: dict[str, str]) -> str:
@@ -497,6 +540,18 @@ class Reread:
         if not files and not jsons:
             return "it names no file"
         placed = _flag(argv, "--placed")
+        # A file named otherwise than plainly, `./references/a.step` or through a link, could be
+        # a changed part under another spelling: read again, never kept.
+        crooked = [
+            f
+            for f in [*files, *jsons]
+            if f != posixpath.normpath(f) or paths.inside(judged, f) is None
+        ]
+        if crooked:
+            return (
+                f"it names {_listed(crooked)} through `..` or a link, or not as written once "
+                "cleaned, so it can't be told from a changed part"
+            )
         for word in argv[1:]:
             if word.startswith("-") or word in files or word in jsons:
                 continue

@@ -995,6 +995,7 @@ class Run:
         self._go_on()
         told: list[str] = [self._toolset_changed()]
         told.append(self._reapprovals_taken(reapproved, note_from))
+        told.append(self._withdrawn_told(note_from))
         if reopen_needs:
             # A note from someone who decides opens the fixed needs, and so does a pick's
             # fix-first, which only someone who decides writes (mqucifer/print-shop#66).
@@ -1311,6 +1312,15 @@ class Run:
         )
         return f"Approved again, and taken without a new request: {said}.{then}"
 
+    def _withdrawn_told(self, who: str) -> str:
+        """Each given part whose approval was withdrawn since it was taken, said to the model and
+        to whoever resumed: no `done` that places it is met (mqucifer/print-shop#452)."""
+        gone = by_approval.withdrawn(self.ledger, self.state.by_approval)
+        if not gone:
+            return ""
+        self._relay("approval_withdrawn", who, "\n".join(by_approval.withdrawn_said(gone)))
+        return f"{by_approval.WITHDRAWN_HEADING}: " + "; ".join(gone.values()) + "."
+
     def _reread_base(self) -> int | None:
         """The latest round an assembly was read at, whose readings the next `done` keeps where
         they don't touch a part approved again since."""
@@ -1346,6 +1356,11 @@ class Run:
         if not stop or stop["kind"] != MET:
             raise Refused("this run isn't waiting for approval")
         _who_decides(by, "--by")
+        # An assembly placing a part whose approval was withdrawn since isn't approved
+        # (mqucifer/print-shop#452).
+        gone = by_approval.withdrawn(self.ledger, self.state.by_approval)
+        if gone:
+            raise Refused("; ".join(gone.values()) + ". Send it back, or close it")
         decision = self.ledger.decided(self.state.name, int(stop["n"]), APPROVED, by, note.strip())
         self.state.stop = None
         said = {"approval": stop["n"], "by": by, "note": note.strip(), "decision": decision}
@@ -1584,6 +1599,7 @@ class Run:
             self._from_the_record(why=FRESH_SEND_BACK)
         changed = self._toolset_changed()
         taken = self._reapprovals_taken(reapproved, by)
+        gone = self._withdrawn_told(by)
         self.state.notes.append(note.strip())
         self.state.notes_from.append(by)
         message = _answer_with_facts(
@@ -1592,7 +1608,7 @@ class Run:
             note.strip(),
         )
         self._relay("send_back", by, note.strip(), message)
-        told = [changed, taken, *([self._reopen(by, True)] if reopen_needs else [])]
+        told = [changed, taken, gone, *([self._reopen(by, True)] if reopen_needs else [])]
         told.append(self._set_beside())
         told.append(self._facts_beside([("send_back", by)]))
         self._start_round()
@@ -4683,6 +4699,13 @@ class Run:
             )
         steps_failed = order is not None and order.status == assembly_steps.SENT_BACK
         met = met and not steps_failed
+        # A placed part whose approval was withdrawn since it was taken, pinned or not, leaves
+        # the round unmet, naming it (mqucifer/print-shop#452).
+        placed_gone: dict[str, str] = {}
+        if given is not None:
+            gone = by_approval.withdrawn(self.ledger, self.state.by_approval)
+            placed_gone = {f: why for f, why in gone.items() if f in given.files()}
+        met = met and not placed_gone
         files = paths.snapshot(self.work)
         diff = self._diff(folder)
         (folder / "diff.patch").write_text(diff, encoding="utf-8")
@@ -4737,6 +4760,9 @@ class Run:
                 reply += "\n" + "\n".join(said_steps)
         if steps_failed:
             reply = reply.replace(OWN_CHECKS_DIDNT, assembly_steps.DIDNT)
+        if placed_gone:
+            reply = reply.replace(OWN_CHECKS_DIDNT, by_approval.WITHDRAWN_DIDNT)
+            reply += "\n\n" + "\n".join(by_approval.withdrawn_said(placed_gone))
         if joints_failed and skeleton is not None:
             reply = reply.replace(OWN_CHECKS_DIDNT, skeleton.didnt)
         if skeleton is not None:
@@ -4786,6 +4812,8 @@ class Run:
                 "unnamed": skeleton.unnamed,
                 "refused": skeleton.refused,
             }
+        if placed_gone:
+            detail["withdrawn"] = sorted(placed_gone)
         if held:
             detail["held"] = holding.plain(held)
         if met:

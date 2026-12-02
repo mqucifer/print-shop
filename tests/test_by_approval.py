@@ -437,6 +437,85 @@ def test_a_resume_takes_a_re_approval_too(tmp_path: Path) -> None:
     assert not checked.wrong, checked.refused()
 
 
+
+# A withdrawn approval, a path spelled otherwise, and a reading kept twice
+
+
+def test_a_part_whose_approval_was_withdrawn_isnt_met_pinned_or_not(tmp_path: Path) -> None:
+    for named in ("approved: r#1", "approved: r"):
+        root = tmp_path / named.replace(":", "").replace(" ", "-").replace("#", "-")
+        test_tweaks.approved(root)
+        run = assembly_run(root, DONE, request=REQUEST.replace("approved: r", named))
+        assert run.drive().name == "met"
+        Run.load(root / "r", lambda _: {}).send_back("sponsor", "The slot is wrong.")
+        # It isn't approved while it places a part that isn't.
+        with pytest.raises(Refused, match="approval 1 of `r`, named `approved: r(#1)?`, and it "
+                                          "was withdrawn at"):  # fmt: skip
+            run.approve("sponsor")
+        run, _ = again(run, DONE)
+        told = run.send_back("sponsor", "Read it again.")
+        assert any(line.startswith(by_approval.WITHDRAWN_HEADING) for line in told), told
+        (relayed,) = [e for e in events(run, "relayed") if e["relay"] == "approval_withdrawn"]
+        assert "`references/block.step` was taken as approval 1 of `r`" in relayed["message"]
+        assert run.drive().name == "blocked"
+        done = done_reply(run)
+        assert done["detail"]["met"] is False, done["reply"]
+        assert done["detail"]["withdrawn"] == ["references/block.step"]
+        assert by_approval.WITHDRAWN_DIDNT in done["reply"]
+        assert f"## {by_approval.WITHDRAWN_HEADING}" in done["reply"]
+        assert not (run.folder / "approvals" / "2").exists()
+
+
+@pytest.mark.parametrize("spelled", ["./references/block.step", "references//block.step"])
+def test_a_need_spelling_the_changed_part_otherwise_is_read_again(
+    tmp_path: Path, spelled: str
+) -> None:
+    test_tweaks.approved(tmp_path)
+    run = assembly_run(tmp_path, DONE)
+    odd = Need(
+        "odd",
+        "the block sits on the rail",
+        "request",
+        "bench",
+        quote="They sit together.",
+        command=f"clearance {spelled} references/rail.step --placed table.json",
+        verdicts=["CLEAR", "TOUCHING"],
+    )
+    found = [PAIR, odd]
+    run.state.needs = needs.dump(found)
+    (run.folder / "needs" / "1.json").write_text(json.dumps([n.plain() for n in found]))
+    run.save()
+    assert run.drive().name == "met", done_reply(run)["reply"]
+    assert run.approve("sponsor").name == APPROVED
+    reapproved(tmp_path)
+    run, _ = again(run, DONE)
+    run.send_back("sponsor", "Take the block.")
+    assert run.drive().name == "met"
+    reply = done_reply(run)["reply"]
+    assert f"`odd` (it names `{spelled}` through `..` or a link, or not as written" in reply
+    assert "- needs kept as read at round 1: `pair`" in reply
+
+
+def test_a_reading_kept_twice_keeps_its_record(tmp_path: Path) -> None:
+    test_tweaks.approved(tmp_path)
+    run = assembly_run(tmp_path, DONE)
+    assert run.drive().name == "met"
+    assert run.approve("sponsor").name == APPROVED
+    for k in (2, 3):
+        reapproved(tmp_path)
+        run, _ = again(run, DONE)
+        told = run.send_back("sponsor", "Take the block.")
+        assert any(f"is approval {k} of `r` now" in line for line in told), told
+        assert run.drive().name == "met"
+        assert "- needs kept as read at round" in done_reply(run)["reply"]
+        assert run.approve("sponsor").name == APPROVED
+    first = json.loads((run.folder / "rounds" / "001" / "readings" / "pair.json").read_text())
+    for n in ("002", "003"):
+        kept = run.folder / "rounds" / n / "readings" / "pair.json"
+        assert json.loads(kept.read_text()) == first, n
+    assert first["numbers"]["pairs"], first
+
+
 # The bench, in its image: `clearance --pairs-with`
 
 
@@ -484,3 +563,40 @@ def test_clearance_reads_only_the_pairs_with_a_changed_part_as_every_pair_reads_
     assert some["verdict"] == every["verdict"] == "TOUCHING", text
     _, none = ask("--pairs-with", "elsewhere.step")
     assert none["verdict"] == "NO ANSWER"
+
+
+#: Two cubes apart in one file, and a third between them: one file of two solids.
+TWO = """
+import cadquery as cq
+
+two = (
+    cq.Workplane("XY").box(10, 10, 10, centered=False)
+    .union(cq.Workplane("XY").box(10, 10, 10, centered=False).translate((30, 0, 0)))
+)
+cq.exporters.export(two, "two.step")
+middle = cq.Workplane("XY").box(10, 10, 10, centered=False).translate((15, 0, 0))
+cq.exporters.export(middle, "middle.step")
+"""
+
+
+@pytest.mark.bench
+def test_a_slide_with_pairs_with_reads_as_with_every_pair(tmp_path: Path) -> None:
+    """A file of two solids not named by `--pairs-with`, and the last file slid: its own bodies'
+    pair is read too, so the slide tells a separate body as it does with every pair."""
+    if host.image_id() is None:
+        pytest.fail(f"no image {host.IMAGE}: run `scripts/bench.py build` first")
+    (tmp_path / "parts.py").write_text(TWO, encoding="utf-8")
+    made = host.run(["parts.py"], tmp_path, python=True)
+    assert made.returncode == 0, made.stdout + made.stderr
+
+    def ask(*args: str) -> tuple[str, dict[str, Any]]:
+        done = host.run(["clearance", "two.step", "middle.step", "--slide", "+z", *args], tmp_path)
+        saved = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
+        assert saved, f"nothing saved: {done.stdout}{done.stderr}"
+        return done.stdout, json.loads((tmp_path / f"{saved.group(1)}.json").read_text())
+
+    _, every = ask()
+    text, some = ask("--pairs-with", "middle.step")
+    assert some["verdict"] == every["verdict"], text
+    assert some["numbers"]["slide"] == every["numbers"]["slide"]
+    assert "and each file's own bodies', for the slide" in text, text

@@ -1048,7 +1048,9 @@ def _pairs_with(
     split: list[tuple[Part, list[Part]]],
     pairs: list[tuple[Part, Part]],
 ) -> list[tuple[Part, Part]]:
-    """With `--pairs-with`, only the pairs one of whose parts is from a file it names."""
+    """With `--pairs-with`, only the pairs one of whose parts is from a file it names. With
+    `--slide`, a file's own bodies' pairs are read too, whichever file: the slide tells a hold by a
+    separate body by them (`_separate`), so its verdict is as with every pair."""
     wanted = list(getattr(args, "pairs_with", None) or [])
     if not wanted:
         return pairs
@@ -1059,13 +1061,21 @@ def _pairs_with(
         id(piece): path for (path, _), (_, pieces) in zip(copies, split, strict=True)
         for piece in pieces
     }  # fmt: skip
-    kept = [(a, b) for a, b in pairs if owner[id(a)] in wanted or owner[id(b)] in wanted]
+    sliding = bool(getattr(args, "slide", None))
+    kept = [
+        (a, b)
+        for a, b in pairs
+        if owner[id(a)] in wanted
+        or owner[id(b)] in wanted
+        or (sliding and owner[id(a)] == owner[id(b)])
+    ]
     if not kept:
         raise NoAnswer(f"no pair has a part from {', '.join(wanted)}")
     report.numbers["pairs_with"] = wanted
+    own = " and each file's own bodies', for the slide" if sliding else ""
     report.line(
-        f"pairs read: the {len(kept)} of {len(pairs)} with a part from {', '.join(wanted)}; the "
-        "others aren't read here"
+        f"pairs read: the {len(kept)} of {len(pairs)} with a part from {', '.join(wanted)}{own}; "
+        "the others aren't read here"
     )
     return kept
 
