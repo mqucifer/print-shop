@@ -108,6 +108,7 @@ __all__ = [
     "band",
     "degrees_said",
     "fit_of",
+    "infill_depth",
     "settings_of",
     "slice_regions",
     "stop_slicing",
@@ -469,6 +470,29 @@ def walls_depth(walls: int, width_mm: float, height_mm: float) -> float:
     while _held(depth, spacing, width_mm) < walls:
         depth = round(depth + 0.01, 2)
     return depth
+
+
+#: The line widths a region asking infill of its own needs past the part's walls, for Orca to
+#: build its infill as asked (mqucifer/print-shop#440).
+INFILL_LINES = 4
+
+
+def infill_depth(walls: int, width_mm: float, height_mm: float) -> float:
+    """The least depth in the part, to a hundredth of a mm, of a region that asks infill of its
+    own and no walls, across its section as `walls_held` reads it: the part's own `walls` on each
+    face of it, by bead spacing (`as_printed.wall_thickness`), and `INFILL_LINES` line widths
+    between them for its infill. On each face, as a region through a thin section has the part's
+    walls on both; one at a single face, which has them on one, is held to it too.
+
+    Read off Orca 2.4.2 with the store's 2 walls of 0.45 mm lines at 0.2 mm (this rule's 3.43
+    mm), each region asking 25% and 60%. A cylinder 5 mm in radius through a made-up slab, as
+    the study builds one, laid no infill through slabs 2.7 and 3.0 mm thick, and what it asked
+    from 3.3 mm (mqucifer/print-shop#440's review). On the bar of `tests/test_slice_regions.py`,
+    a strip along one face, a ring round the hole and a mesh of the faces round a corner, each
+    1.5 mm deep, laid none; at 2 mm the ring laid 34% where 25% was asked; from 2.5 mm each
+    laid what it asked."""
+    return round(2 * wall_thickness(walls, width_mm, height_mm) + INFILL_LINES * width_mm
+                 + 0.005, 2)
 
 
 def _up_mesh(mesh: trimesh.Trimesh, layers: str) -> trimesh.Trimesh:
@@ -1415,8 +1439,17 @@ def read_region(sliced: gcode.Sliced, base: gcode.Sliced, project: Project, base
                          "only what of the part lies inside it is read")
 
     if "infill" in own:
-        said.append(_said("infill", asked.infill, part.infill, _round(_infill(layers)),
-                          _round(_infill(base_layers)), _infill_close, _infill_apart))
+        found = _said("infill", asked.infill, part.infill, _round(_infill(layers)),
+                      _round(_infill(base_layers)), _infill_close, _infill_apart)
+        if found.verdict == "not read" and found.read == "-":
+            # No sparse infill of it in Orca's layers at all: the walls, or solid layers, take
+            # the region. `load` would read the infill asked there, which isn't printed, so it
+            # isn't taken as asked (mqucifer/print-shop#440's review): on the bar, a region 1.5
+            # mm deep round a face laid none, and a slab 2.7 mm thick none through it.
+            found = Said("infill", found.asked, "-", "not as asked",
+                         "no sparse infill of it is in Orca's layers: the walls or solid layers "
+                         "take the region, so the infill asked isn't printed", found.base)
+        said.append(found)
     if "walls" in own:
         walls, meet = _walls(layers)
         base_walls, _ = _walls(base_layers)
