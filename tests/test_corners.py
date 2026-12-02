@@ -75,10 +75,32 @@ def test_a_place_s_distance_is_to_the_nearest_stretch_of_corner() -> None:
     assert np.isinf(none).all() and (nobody == -1).all()
 
 
+def test_a_fillet_in_an_inside_corner_is_concave_and_a_rounded_outside_edge_is_not() -> None:
+    """A cylindrical face round an axis along y at (1, 0, 1), radius 1: in the slot's inside
+    corner, the part outside the cylinder and the space on its axis's side; at a box's rounded
+    edge, the part on the axis's side."""
+    axis_at, axis = np.array([1.0, 0, 1]), np.array([0, 1.0, 0])
+    on_face = axis_at + np.array([-math.sqrt(0.5), 0, -math.sqrt(0.5)])
+
+    def filleted(point: np.ndarray) -> bool:
+        # The L of `_box_minus_quadrant`, its corner filled out to the round.
+        return _box_minus_quadrant(point) or (
+            point[0] < 1 and point[2] < 1 and np.hypot(point[0] - 1, point[2] - 1) > 1)
+
+    def rounded_box(point: np.ndarray) -> bool:
+        return bool(np.hypot(point[0] - 1, point[2] - 1) < 1 or (
+            point[0] > 1 and point[2] > 0) or (point[2] > 1 and point[0] > 0))
+
+    assert corners.rounded_inside(on_face, axis_at, axis, filleted)
+    assert not corners.rounded_inside(on_face, axis_at, axis, rounded_box)
+
+
 def test_the_corner_factor_is_the_test_bed_s_lower_bound() -> None:
     """The Sponsor's decision on mqucifer/print-shop#407: 3, the lower bound the beam test bed
     gave, held in one place."""
     assert limits.CORNER_FACTOR == corners.CORNER_FACTOR == 3.0
+    # And a fillet under 3 mm is read by it too (the Sponsor on mqucifer/print-shop#449).
+    assert limits.CORNER_RADIUS_MM == corners.CORNER_RADIUS_MM == 3.0
 
 
 # --------------------------------------------------------------------------
@@ -127,7 +149,8 @@ def test_a_corner_s_reading_is_judged_against_its_limits_times_the_factor() -> N
     assert (corner["own_across_limit_pct"], corner["own_stretch_limit_pct"]) == (1.0, 5.1)
     assert corner["factor"] == limits.CORNER_FACTOR == 3.0
     assert corner["reach_mm"] == corners.CORNER_REACH_MM
-    assert corner["radius_mm"] == corners.CORNER_RADIUS_MM
+    assert corner["round_mm"] == corners.ROUND_MM == 1.0 and corner["radius_mm"] == 0.0
+    assert corner["under_mm"] == limits.CORNER_RADIUS_MM == 3.0
     assert corner["turn_deg"] == 90.0
 
 
@@ -243,3 +266,19 @@ def test_a_part_failing_anyway_doesn_t_rest_on_the_corner_rule() -> None:
     assert len(fails) == 1 and cornered == []
     _, fails, _, cornered = _judged(_skin(1.2, 2.0), _skin(1.1, 1.8))
     assert len(fails) == 1 and cornered == []
+
+
+def test_a_corner_rounded_small_is_said_so_and_read_by_the_rule() -> None:
+    """The Sponsor on mqucifer/print-shop#449: an inside corner rounded under 3 mm is judged as
+    a sharp one, at the factor; the reply says which, with its radius."""
+    fillet = [corners.Corner(np.array([[58.3, 0, 8.3], [58.3, 20, 8.3]]), 90.0, 1.0)]
+    read = {**_skin(0.5), "across_layers_pct": 2.5, "across_at": [58.3, 5, 8.3]}
+    fine, coarse = _skin(0.5), _skin(0.5)
+    fine["corner"] = load._corner_read(read, fillet)
+    coarse["corner"] = load._corner_read({**read, "across_layers_pct": 2.4}, fillet)
+    assert fine["corner"]["radius_mm"] == 1.0 and fine["corner"]["across_limit_pct"] == 3.0
+    report, fails, apart, cornered = _judged(fine, coarse)
+    assert not fails and not apart and cornered == ["bar"]
+    said = " ".join(report.facts)
+    assert "at an inside corner rounded 1 mm, under 3 mm" in said
+    assert "a radius of 3 mm or more is judged against its own limit" in said

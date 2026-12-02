@@ -1288,17 +1288,27 @@ def slotted() -> None:
 #: across its top there, each a sharp edge across its bending, held at x 0 and printed as the
 #: 2-20 beam: the wedges' shares read their skin soft there, never stiff.
 STEP_AT, STEP_TALL, NOTCH_WIDE, NOTCH_INTO = 60.0, 6.0, 4.0, 3.0
+#: The stepped bar's inside corner rounded (mqucifer/print-shop#449): under the corner rule's
+#: 3 mm, just under it, and at it.
+STEP_ROUNDS = (1.0, 2.9, 3.0)
 
 
 def edged() -> None:
-    """The stepped and notched bars, printed, each held on its face at x 0."""
+    """The stepped and notched bars, printed, each held on its face at x 0; and the stepped bar
+    with its one inside corner, along y at x 60 and z 6, rounded each of `STEP_ROUNDS`."""
     out = Path("load")
+    stepped = box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
+        box((STEP_AT, -1, STEP_TALL), (BEAM_L + 1, BEAM_W + 1, BEAM_T + 1)))
+    inside = [e for e in stepped.Edges
+              if abs(e.BoundBox.ZMin - STEP_TALL) < 1e-6 and abs(e.BoundBox.ZMax - STEP_TALL) < 1e-6
+              and abs(e.BoundBox.XMin - STEP_AT) < 1e-6 and e.BoundBox.XLength < 1e-6]
+    assert len(inside) == 1, inside
     shapes = {
-        "stepped": box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
-            box((STEP_AT, -1, STEP_TALL), (BEAM_L + 1, BEAM_W + 1, BEAM_T + 1))),
+        "stepped": stepped,
         "notched": box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T)).cut(
             box((STEP_AT, -1, BEAM_T - NOTCH_INTO), (STEP_AT + NOTCH_WIDE, BEAM_W + 1,
                                                       BEAM_T + 1))),
+        **{f"stepped-round-{r:g}": stepped.makeFillet(r, inside) for r in STEP_ROUNDS},
     }
     for name, shape in shapes.items():
         save(shape, out / f"{name}.step")

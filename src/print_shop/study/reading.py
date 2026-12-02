@@ -435,7 +435,7 @@ def _strains(one: dict[str, Any], who: str, infill_model: bool,
     if isinstance(corner, dict):
         factor = corner.get("factor")
         found += [replace(f, corner=True, factor=float(factor) if factor else None)
-                  for f in _two(corner, f"{who} at a sharp inside corner", infill_model,
+                  for f in _two(corner, f"{who} at an inside corner", infill_model,
                                 unchecked, kind, cell, name)]
     return found
 

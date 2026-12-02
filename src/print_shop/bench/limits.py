@@ -32,6 +32,11 @@ PLACES = 6
 #: again from the break loads of the re-test, with a rig that loads to the break; this is the one
 #: place it's set.
 CORNER_FACTOR = 3.0
+#: An inside corner rounded by less than this, in mm, is judged by the corner rule as a sharp one
+#: is, at `CORNER_FACTOR`; from it on, against its own limit (the Sponsor on
+#: mqucifer/print-shop#449: "Small fillets get the factor too"), so rounding a corner small is
+#: never judged against a harsher limit than leaving it sharp. Its radius is the B-rep's own.
+CORNER_RADIUS_MM = 3.0
 
 
 def under(value: float, least: float) -> bool:

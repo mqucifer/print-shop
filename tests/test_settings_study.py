@@ -368,7 +368,7 @@ def test_a_figure_at_a_sharp_inside_corner_is_read_by_the_corner_rule_and_marked
                       "stretch_is": "pull", "stretch_limit_pct": 15.3, "factor": 3.0}
     record["numbers"]["corner_rule"] = ["bar"]
     read = figures(record, "bar", CASES[0])
-    corner = next(f for f in read.figures if "sharp inside corner pulled" in f.what)
+    corner = next(f for f in read.figures if "at an inside corner pulled" in f.what)
     assert corner.corner and corner.factor == 3.0
     assert corner.share == pytest.approx(0.6) and corner.limit == 3.0
     assert "[by the corner rule: its limit 3 times its own]" in corner.said()

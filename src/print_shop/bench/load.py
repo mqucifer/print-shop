@@ -148,9 +148,9 @@ from . import (
 )
 from .assembly import AXES, DIAMETER, Assembly, Held, Joint, PartAt, read
 from .cae import ccx_one_thread, freecad, give_back, gmsh, tidy_mesh, tidy_solve
-from .corners import CORNER_RADIUS_MM, CORNER_REACH_MM, Corner, sharp_concave
+from .corners import CORNER_REACH_MM, ROUND_MM, Corner, inside_corners
 from .corners import nearest as nearest_corner
-from .limits import CORNER_FACTOR, over, said, under
+from .limits import CORNER_FACTOR, CORNER_RADIUS_MM, over, said, under
 from .report import NoAnswer, Report
 from .through import channel_said, channel_saved, lean_off, lean_share, peak_said, peak_saved
 
@@ -3127,8 +3127,9 @@ class _Model:
             return self._read_rows(part, self.part_rows[part.name])
         found = self._skin_read(part)
         found["printed"] = True
-        # Its sharp inside corners, which the corner rule reads (mqucifer/print-shop#407).
-        found["sharp_corners"] = [c.plain() for c in self.corners_of(part)]
+        # Its inside corners, sharp or rounded under `CORNER_RADIUS_MM`, which the corner rule
+        # reads (mqucifer/print-shop#407, mqucifer/print-shop#449).
+        found["inside_corners"] = [c.plain() for c in self.corners_of(part)]
         found["skin_nodes"] = found.pop("nodes")
         found["nodes"] = len(self.part_rows[part.name])
         way, first, second = _frame(part)
@@ -3472,12 +3473,13 @@ class _Model:
 
     def corners_of(self, part: PartAt) -> list[Corner]:
         """A printed part's sharp concave edges in the assembly's axes, found once
-        (`corners.sharp_concave`, mqucifer/print-shop#407); none for a part read solid, which
+        and its fillets under `CORNER_RADIUS_MM` (`corners.inside_corners`,
+        mqucifer/print-shop#407 and mqucifer/print-shop#449); none for a part read solid, which
         keeps every limit as it was."""
         found: dict[str, list[Corner]] = self.__dict__.setdefault("_corners", {})
         if part.name not in found:
             k = [p.name for p in self.assembly.parts].index(part.name)
-            found[part.name] = (sharp_concave(self.solids[k])
+            found[part.name] = (inside_corners(self.solids[k])
                                 if part.name in self.cores else [])
         return found[part.name]
 
@@ -4697,8 +4699,9 @@ def _corner_read(read: dict[str, Any], edges: list[Corner]) -> dict[str, Any]:
     _, which = nearest_corner(np.array([read["across_at"], read["stretch_at"]], dtype=float),
                                edges)
     found["turn_deg"] = round(max((edges[w].turn_deg for w in which if w >= 0), default=0.0), 1)
-    found.update(factor=CORNER_FACTOR, reach_mm=CORNER_REACH_MM,
-                 radius_mm=CORNER_RADIUS_MM)
+    found["radius_mm"] = round(max((edges[w].radius_mm for w in which if w >= 0), default=0.0), 3)
+    found.update(factor=CORNER_FACTOR, reach_mm=CORNER_REACH_MM, round_mm=ROUND_MM,
+                 under_mm=CORNER_RADIUS_MM)
     return found
 
 
@@ -5656,7 +5659,7 @@ def _run(
             if args.lift is not None
             else f"under {args.weight:g} kg"
         )
-        rule = (f", {', '.join(cornered)} by the corner rule, at a sharp inside corner within "
+        rule = (f", {', '.join(cornered)} by the corner rule, at an inside corner within "
                 f"{CORNER_FACTOR:g} times its limit there (mqucifer/print-shop#407: round it),"
                 if cornered else "")
         report.verdict(
@@ -6014,7 +6017,7 @@ def _corner_judged(report: Report, where: str, name: str, one: dict[str, Any],
         worst = max(reads, key=lambda r: r[0] / r[1])
         if over(worst[0], worst[1]):
             fails.append(
-                f"{where} is {what} by {said(worst[0], worst[1], 2)}% at a sharp inside corner, "
+                f"{where} is {what} by {said(worst[0], worst[1], 2)}% at {_corner_said(first)}, "
                 f"at {_xyz(worst[3])}, over {CORNER_FACTOR:g} times its {worst[2]:.3g}% limit "
                 f"there, {worst[1]:.3g}%, the corner rule's (mqucifer/print-shop#407): "
                 + _round_it(first))
@@ -6030,21 +6033,33 @@ def _corner_judged(report: Report, where: str, name: str, one: dict[str, Any],
         for way, what in ((True, f"pulled across its layers{mesh}"),
                           (False, f"stretched{mesh}")))
     report.line(
-        f"{where} at a sharp inside corner, its faces turning {first['turn_deg']:.0f}° there, "
-        f"within {first['reach_mm']:g} mm of the edge, read by the corner rule: {figures}, "
+        f"{where} at {_corner_said(first)}, its faces turning {first['turn_deg']:.0f}° there, "
+        f"within {first['reach_mm']:g} mm of it, read by the corner rule: {figures}, "
         f"each its limit times the rule's {first['factor']:g} (the Sponsor's decision on "
         "mqucifer/print-shop#407), as a read has no one figure at a sharp inside corner, it "
         "grows as the mesh is refined there, and the beam test bed's stepped and notched beams "
-        "held more than 3 times the load such a figure had them fail at, and broke there"
+        "held more than 3 times the load such a figure had them fail at, and broke there; an "
+        f"inside corner rounded under {first['under_mm']:g} mm is read so too (the Sponsor on "
+        "mqucifer/print-shop#449)"
         + (f"; {' and '.join(rests)} over its own limit there and within {first['factor']:g} "
            "times it, so within it by the corner rule" if rests else "")
         + "; " + _round_it(first))
 
 
 def _round_it(corner: dict[str, Any]) -> str:
-    """The reply's advice at a sharp inside corner (mqucifer/print-shop#407): round it."""
-    return (f"round it, a radius of {corner['radius_mm']:g} mm at least, and the read "
-            "converges there, judged against its own limit as any figure is")
+    """The reply's advice at an inside corner (mqucifer/print-shop#407): round it, or more."""
+    return (f"round it, a radius of {corner['round_mm']:g} mm at least, and the read "
+            f"converges there, by the corner rule under {corner['under_mm']:g} mm and against "
+            "its own limit from it on" if corner.get("radius_mm", 0) < corner["round_mm"] else
+            f"a radius of {corner['under_mm']:g} mm or more is judged against its own limit")
+
+
+def _corner_said(corner: dict[str, Any]) -> str:
+    """Which inside corner a `corner` reading is at, in words: sharp, or rounded small."""
+    radius = float(corner.get("radius_mm") or 0.0)
+    if radius <= 0:
+        return "a sharp inside corner"
+    return f"an inside corner rounded {radius:g} mm, under {corner['under_mm']:g} mm"
 
 
 def _joints(
