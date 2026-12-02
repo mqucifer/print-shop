@@ -440,3 +440,68 @@ def test_start_prints_the_toolset_line_and_refuses_a_kind_with_none(
     assert code == 3 and out.out == ""
     assert out.err.startswith("refused: the request's `## Kind`, `assembly`, has no toolset")
     assert not (root / "s").exists()
+
+
+def test_a_run_from_before_resumed_onto_its_base_kinds_toolset_is_told_and_reads_its_skill(
+    tmp_path: Path,
+) -> None:
+    """mqucifer/print-shop#445: a `furniture-assembly` run started before this had the core, and
+    its conversation's first message was built with it. Resumed, it has furniture's toolset, so
+    it's told once of `load`, `fit-bed` and `designing-furniture`, and `skill` gives that skill
+    whole rather than saying it's in the first message. A restart from the record builds a start
+    with it."""
+    run, model = started(tmp_path)
+    assert run.drive().name == "blocked"
+    assert "This run's toolset is the core" in model.bodies[0]["messages"][1]["content"]
+    # As a run started before this kept it: its kind, and no start toolset or line.
+    state = json.loads((run.folder / "state.json").read_text())
+    state["kind"] = "furniture-assembly"
+    state["form"]["kind"] = "furniture-assembly"
+    for kept in ("start_toolset", "toolset_told", "toolset_line"):
+        del state[kept]
+    (run.folder / "state.json").write_text(json.dumps(state))
+    model = Scripted(
+        [tool("skill", name="designing-furniture")],
+        [tool("skill", name="cadquery")],
+        [tool("blocked", reason="Out of turns.")],
+    )
+    again = Run.load(run.folder, model, sleep=lambda _: None)
+    assert again.toolset is FURNITURE and again._start_toolset() is CORE
+    told = again.resume()
+    assert told[0].startswith(
+        "The run's toolset changed since its conversation began, from the core: Kind "
+        "`furniture-assembly`: the furniture toolset, bench commands `info`"
+    ), told
+    assert told[0].endswith("The model is told, and `skill` gives `designing-furniture` whole.")
+    assert again.drive().name == "blocked"
+    said = model.bodies[0]["messages"][-1]["content"]
+    assert said.startswith("Your toolset has changed since this conversation began: this run's "
+                           "is furniture now, where your first message said the core.")  # fmt: skip
+    assert "It adds the bench commands `load`, `fit-bed`, in the `bench` tool's" in said
+    assert "`designing-furniture`, which say how to use them" in said
+    bench = next(t for t in model.bodies[0]["tools"] if t["function"]["name"] == "bench")
+    assert "`load`" in bench["function"]["description"]
+    skill, core = [e for e in replies(again) if e["name"] == "skill"][-2:]
+    assert skill["outcome"] == "ok" and "# Designing furniture" in skill["reply"], skill
+    assert "in your first message" not in skill["reply"]
+    assert "is in your first message, whole" in core["reply"], "the core's are there"
+    kept = json.loads((run.folder / "state.json").read_text())
+    assert (kept["start_toolset"], kept["toolset_told"]) == (None, "furniture")
+    assert kept["toolset_line"].startswith("Kind `furniture-assembly`: the furniture toolset")
+    # Said once: a second resume says nothing of it.
+    later = Run.load(run.folder, Scripted(), sleep=lambda _: None)
+    assert not any("toolset" in line for line in later.resume())
+    # A start built again from the record holds the skill whole, and `skill` points there.
+    later._from_the_record()
+    assert later.state.start_toolset == "furniture" and later._start_toolset() is FURNITURE
+    assert "is in your first message, whole" in later.tools._skill(
+        {"name": "designing-furniture"}
+    ).reply
+
+
+def test_a_run_started_now_isnt_told_its_toolset_changed(tmp_path: Path) -> None:
+    run, _ = started(tmp_path, request=ASSEMBLY_REQUEST)
+    assert run.drive().name == "blocked" and run.state.start_toolset == "furniture"
+    again = Run.load(run.folder, Scripted(), sleep=lambda _: None)
+    assert not any("toolset" in line for line in again.resume())
+    assert again.tools.in_start == frozenset(FURNITURE.required)

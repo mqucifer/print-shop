@@ -1039,12 +1039,16 @@ class WorkTools:
         self.changed_by: dict[str, tuple[int, str]] = {}
         self.use(toolsets.EVERY)
 
-    def use(self, toolset: Toolset) -> None:
-        """A run's toolset: its bench commands, what its needs may measure, and its skills."""
+    def use(self, toolset: Toolset, in_start: tuple[str, ...] | None = None) -> None:
+        """A run's toolset: its bench commands, what its needs may measure, and its skills.
+        `in_start` names the required skills the conversation's first message gives whole, where
+        it was built with another toolset, a run resumed onto its base kind's
+        (mqucifer/print-shop#445): its toolset's own required skills otherwise."""
         self.toolset = toolset
         self.specs = specs(toolset)
         self.accepted = {s["function"]["name"]: s["function"]["parameters"] for s in self.specs}
         self.skills = skills.located(toolset.skills)
+        self.in_start = frozenset(toolset.required if in_start is None else in_start)
 
     def only(self, names: tuple[str, ...], *more: dict[str, Any]) -> None:
         """From here on, only these tools, and any `more` the run gives: after the approval, the
@@ -1562,9 +1566,11 @@ class WorkTools:
             named = ", ".join(f"`{n}`" for n in self.skills)
             return self._failed("skill", "unknown", f"No skill `{args['name']}`: {named}.")
         # Which file it read, for the record of how a run finds its skills (`skill_reads`).
-        if args["name"] in self.toolset.required:
+        if args["name"] in self.toolset.required and args["name"] in self.in_start:
             # Given whole in the start, where no compaction reaches: a second copy here would be
-            # compacted to a note, and costs the room (mqucifer/print-shop#61).
+            # compacted to a note, and costs the room (mqucifer/print-shop#61). One the start
+            # wasn't built with, a run resumed onto its base kind's toolset, is read here whole
+            # (mqucifer/print-shop#445).
             said = (
                 f"`{args['name']}` is in your first message, whole, between "
                 f'`<skill name="{args["name"]}">` and `</skill>`. It stays there for the whole '
