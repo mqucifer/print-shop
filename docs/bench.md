@@ -487,6 +487,7 @@ Both read one file, JSON, written by whoever designs the parts (`bench/assembly.
   - `bonded`: glued or welded over the faces that meet. Printed parts aren't held this way (the Sponsor, 2026-11-18: "It needs some mechanical hold"), and `load` reads a bonded joint that carries anything as `UNREAD`;
   - `bolted`: a `bolt` and an `insert` from the tables below, and `at`, where each bolt is, a point on its axis. Its own figure for what each bolt holds is `pull_n`, in N, with its `source`, the words that say where it's from;
   - `touching`: held by nothing. It can push, and can't pull.
+- **A skeleton's `joints`** (mqucifer/print-shop#450), an orchestrated object's `references/skeleton-*.json`, take this same form, each with an `id`, its parts by the names a part run's assembly file gives them and its `at` in the object's frame: a part run's `done` reads each joint its parts make with `fit-bed`, as the skeleton gives it ([the rounds](rounds.md#a-part-run-reads-each-joint-it-makes-against-the-skeletons-hardware-mquciferprint-shop450)).
 - **`held`**, where the assembly stands or is fixed: each a `plane` (`z=0`) and `how`, `standing` on it, held square to the plane and free to slide, or `fixed` to it, as a bracket is to a wall; and `part`, to hold one part's faces only. With none, it stands on its lowest level.
 - **Parts meet face to face.** Two that pass through each other, two that meet with no joint named, a joint whose parts don't meet, and a held plane with no flat face in it are each `NO ANSWER`, saying where and by how much, and nothing is solved.
 
