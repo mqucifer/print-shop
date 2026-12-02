@@ -384,6 +384,18 @@ def _based(kind: str) -> list[Toolset]:
     return found
 
 
+def base_of(kind: str | None) -> str | None:
+    """The base kind a kind qualifies, `furniture` for `furniture-assembly`, or None: for no
+    kind, a toolset's own kind, and a kind that names no one toolset. A run takes the base kind's
+    lessons as it takes its toolset (mqucifer/print-shop#445)."""
+    if kind is None or not kind.strip():
+        return None
+    found = _based(kind)
+    if len(found) == 1 and found[0].kind != key(kind):
+        return found[0].kind
+    return None
+
+
 def named(kind: str | None) -> Toolset:
     """The toolset for a kind: its own, a base kind's it qualifies, or the core for none. A kind
     that names no one toolset gets the core here, for a run started before `start` refused it

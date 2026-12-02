@@ -191,3 +191,51 @@ def test_a_ledger_whose_lessons_all_fit_reads_as_it_did(tmp_path: Path) -> None:
     given = rows(ledger, "SELECT lesson FROM run_lessons WHERE run='next' ORDER BY rowid")
     assert [g["lesson"] for g in given] == every
     assert not rows(ledger, "SELECT 1 FROM run_lessons_left WHERE run='next'")
+
+
+def test_a_qualified_kind_takes_its_base_kinds_lessons_then_its_own_then_the_general_ones(
+    tmp_path: Path,
+) -> None:
+    """mqucifer/print-shop#445: a `furniture-assembly` run takes furniture's lessons as it takes
+    its toolset, the base kind's first, then its own kind's, then the general ones, which reach
+    every start. Another kind's never do."""
+    ledger, (base, own, general, glass, unsorted) = written(
+        tmp_path,
+        lesson("Round each leg's foot, so it doesn't splay on the bed."),
+        lesson("Place every given part once, in the assembly file."),
+        lesson("Name each height once, at the top of the script."),
+        lesson("Give each pane its lip on both faces."),
+        lesson("Say which axis is up in each file."),
+    )
+    for n in (base, own, general, glass, unsorted):
+        lessons.accept(ledger, n, BY)
+    for n, kind in (
+        (base, "furniture"),
+        (own, "Furniture assembly"),
+        (general, "general"),
+        (glass, "stained-glass"),
+    ):
+        lessons.edit(ledger, n, BY, part_kind=kind, why="its kind of part")
+    assert lessons.kinds_of("furniture-assembly") == ("furniture", "furniture-assembly")
+    assert lessons.kinds_of("furniture") == ("furniture",) and lessons.kinds_of(None) == ()
+    order = [int(k["id"]) for k in lessons.to_give(ledger, "furniture-assembly")]
+    assert order == [base, own, general, unsorted], "the base kind's, its own, then general"
+    assert [int(k["id"]) for k in lessons.to_give(ledger, "furniture")] == [
+        base, general, unsorted,
+    ]  # fmt: skip
+    assert [int(k["id"]) for k in lessons.to_give(ledger, None)] == [general, unsorted]
+    shown = lessons.shown(ledger, lessons.to_give(ledger, "furniture-assembly"),
+                          "furniture-assembly")  # fmt: skip
+    assert [int(k["id"]) for k in shown] == [base, own, general, unsorted]
+    left = lessons.left_said(lessons.to_give(ledger, "furniture-assembly"), "furniture-assembly")
+    assert "1 for furniture parts and 1 for furniture-assembly parts and 2 general" in left
+    assert "by `kind` (`furniture`, `furniture-assembly`, or `general`)" in left
+    request = "Two given legs and a top, bolted.\n\n## Kind\nfurniture-assembly\n"
+    for name, text in (("table", request), ("plain", "A plain cube.\n")):
+        Run.start(tmp_path, name, text, [], Scripted(), sleep=lambda _: None)
+    given = {
+        name: [r["lesson"] for r in ledger.rows("SELECT lesson FROM run_lessons WHERE run=?", name)]
+        for name in ("table", "plain")
+    }
+    assert sorted(given["table"]) == sorted([base, own, general, unsorted])
+    assert sorted(given["plain"]) == sorted([general, unsorted]), "general reaches every start"
