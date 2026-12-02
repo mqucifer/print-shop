@@ -707,16 +707,18 @@ def test_a_job_whose_start_was_taken_is_told_started_and_never_moved_or_removed(
     assert shop.printer.verbs.count("start") == 1
 
 
-@pytest.mark.parametrize("ends", ["in_the_print_step", "as_the_job_ends"])
+@pytest.mark.parametrize("ends", ["as_its_start_is_asked", "in_the_print_step",
+                                  "as_the_job_ends"])
 def test_a_job_a_restart_caught_printing_is_told_started_and_never_moved_or_made_ready(
     shop: Shop, monkeypatch: pytest.MonkeyPatch, ends: str,
 ) -> None:
-    """The process ends once the printer has started the job: in the print step, its checkpoint
-    still at the print, or as the job ends, before the daemon takes it off the waiting jobs.
-    The ledger has it printing, and the job still waits in the jobs folder. After the restart,
-    the daemon's start record is rebuilt from the ledger before the queue serves anything: a
-    move or a remove is told it started, and the job is never made ready or offered
-    (mqucifer/print-shop#459)."""
+    """The process ends once the person's Start was taken and its start asked of the printer:
+    as the printer is told, its row's start asked and not yet seen to begin, so it may be
+    printing; in the print step once it began, its checkpoint still at the print; or as the job
+    ends, before the daemon takes it off the waiting jobs. The ledger has its row, and the job
+    still waits in the jobs folder. After the restart, the daemon's start record is rebuilt from
+    the ledger before the queue serves anything: a move or a remove is told it started, and the
+    job is never made ready or offered (mqucifer/print-shop#459)."""
     held, let_go = threading.Event(), threading.Event()
 
     def hold() -> None:
@@ -724,7 +726,15 @@ def test_a_job_a_restart_caught_printing_is_told_started_and_never_moved_or_made
         assert let_go.wait(WAIT_S * 4), "the old process was never let go on"
 
     with shop.daemon() as before, shop.queue(before) as queue:
-        if ends == "in_the_print_step":
+        if ends == "as_its_start_is_asked":
+            start = shop.printer.start
+
+            def held_start(remote_name: str) -> Any:
+                hold()
+                return start(remote_name)
+
+            monkeypatch.setattr(shop.printer, "start", held_start)
+        elif ends == "in_the_print_step":
             record_started = shop.ledger.record_started
 
             def started_then_held(job_id: str) -> None:
@@ -748,7 +758,11 @@ def test_a_job_a_restart_caught_printing_is_told_started_and_never_moved_or_made
         printing = before._worker
     monkeypatch.undo()  # the restart's ledger and daemon are as they are in use
     # What the process ending there leaves: the ledger's row, open, and the job waiting.
-    assert [row.job_id for row in shop.ledger.running()] == [job_id]
+    began = ends != "as_its_start_is_asked"
+    row = shop.ledger.get(job_id)
+    assert row is not None and row.ended_at is None
+    assert (row.started_at is not None) is began
+    assert [r.job_id for r in shop.ledger.running()] == ([job_id] if began else [])
     assert shop.waits(job_id) is Waits.PREPARING
     try:
         with shop.daemon() as daemon, shop.queue(daemon) as queue:
@@ -757,12 +771,14 @@ def test_a_job_a_restart_caught_printing_is_told_started_and_never_moved_or_made
             assert queue.remove(job_id) == "it was started, and is being sent"
             wait_until(lambda: any("Sent to the printer before the restart: caught.stl" in said
                                    for said in queue.said()))
+            sent = next(s for s in queue.said() if "before the restart" in s)
+            assert ("check the printer" in sent) is not began, sent
             assert shop.waits(job_id) is None, "it's out of the queue, never made ready"
             assert queue.move(job_id, GREY) == "it was started, and is being sent"
             assert not any(said.startswith(("Ready:", "Offered to print:"))
                            for said in queue.said())
             assert shop.offered() == ""
-            assert [row.job_id for row in shop.ledger.running()] == [job_id], "it still prints"
+            assert [r.job_id for r in shop.ledger.running()] == ([job_id] if began else [])
     finally:
         let_go.set()
         if printing is not None:

@@ -767,12 +767,22 @@ class PrintQueue:
     def _sent_before(self, job: WaitingJob) -> None:
         """A job a restart caught after its Start: the printer has it, as the ledger does. It
         leaves the queue, never made ready or offered again, and the card asks its outcome as any
-        print's (mqucifer/print-shop#459)."""
+        print's (mqucifer/print-shop#459). One whose start was asked and never seen to begin may
+        be printing, or not: the person is told to look at the printer."""
         self._jobs.remove(job.job_id)
         with self._lock:
             self._runs.pop(job.job_id, None)
+        try:
+            row = self._ledger.get(job.job_id) if self._ledger is not None else None
+        except Exception:  # noqa: BLE001 - said as not known to have begun
+            logger.warning("job %s's row couldn't be read", job.job_id, exc_info=True)
+            row = None
+        began = row is not None and row.started_at is not None
         self._say(f"Sent to the printer before the restart: {job.part}, job {job.job_id[:8]}. "
-                  "The ledger has it, and its outcome is asked on the card when it ends.",
+                  + ("The ledger has it, and its outcome is asked on the card when it ends."
+                     if began else
+                     "Its start was asked and isn't known to have begun: check the printer. "
+                     "It isn't offered again."),
                   job.job_id)
         self._wake.set()
 
