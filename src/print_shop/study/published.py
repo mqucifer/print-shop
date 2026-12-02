@@ -68,10 +68,19 @@ def published(pattern: str | None, material: Material | None, line_width: float,
         assert name is not None
         start = infill.checked_from(name)
         setter = infill.set_by(infill.TESTED_AS[name])
+        rows = [r for r in infill.BELOW if r.pattern == name]
+        sources = {r.source: [x.density_pct for x in rows if x.source == r.source]
+                   for r in rows}
+        below = (" Below that, by the infill model's rows (infill.BELOW), its margins counted "
+                 "and said so: " + "; ".join(
+                     f"from {', '.join(f'{d:g}%' for d in at)}, {source}"
+                     for source, at in sources.items()) + "."
+                 if rows else " Below that, no test checks it: a margin resting on it isn't "
+                 "counted.")
         out.append(f"\n{name}: {_lines(name)}. Checked by a published test from {start:g}% "
                    f"(set by {setter['source']}, {setter['material'].upper()} at "
                    f"{setter['density_pct']:g}%); read from {infill.LEAST:g}% to "
-                   f"{infill.MOST:g}%.")
+                   f"{infill.MOST:g}%.{below}")
         for density in DENSITIES if material is not None else ():
             core = infill.core(Settings(pattern=name, infill=density, infill_angle=0.0),
                                material)
@@ -80,7 +89,8 @@ def published(pattern: str | None, material: Material | None, line_width: float,
                        f"angle, {said['modulus_across_mpa']:.0f} MPa across its layers; takes "
                        f"{core.along_pct:.2f}% stretched in its layers' plane and "
                        f"{core.across_pct:.2f}% across them"
-                       + ("; unchecked, below its tests" if said["unchecked"] else ""))
+                       + ("; unchecked, below its tests" if said["unchecked"] else "")
+                       + ("; provisional, below its tests" if said["provisional"] else ""))
     walls = ", ".join(f"{n}: {wall_thickness(n, line_width, layer_height):.2f} mm"
                       for n in range(1, 7))
     out.append(f"\nWalls run along the outline and round each hole, solid plastic, at "

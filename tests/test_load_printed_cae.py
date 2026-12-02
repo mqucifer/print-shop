@@ -1215,6 +1215,53 @@ def test_an_inside_corner_rounded_3_mm_reads_by_its_own_limits(cae: Any) -> None
     assert "corner rule" not in answer.text and "corner_rule" not in answer.numbers
 
 
+def test_the_stepped_bar_s_core_under_its_skin_at_its_corner_is_read_by_the_corner_rule(
+    cae: Any,
+) -> None:
+    """mqucifer/print-shop#468: the planted stepped bar's core lies under its skin, past the
+    1 mm its corner reaches a skin's figure, a quarter of its 4 mm riser. The read takes its
+    skin's inner corner line from its own wedges, mitred under the edge, and its core's
+    figures within 1 mm of it are read by the corner rule, marked with how deep the skin lies
+    there, past the 1 mm from the edge. The core's own figures lie past that 1 mm, against its
+    own limit, and every place it reads near its limit 5 mm or more from the corner is judged
+    with them, no higher than its own figure."""
+    answer = cae("load", "load/printed-stepped.json", "--weight", "0.3", "--at", "115,10,6")
+    skin = answer.numbers["parts"]["bar"]
+    (found,) = skin["inside_corners"]
+    assert found["reach_mm"] == pytest.approx(1.0), found
+    walls, top = as_printed.wall_thickness(2, 0.45, 0.2), 5 * 0.2
+    # The mitred inner corner, the riser's walls in along x and the tread's shells down along z.
+    for end in ("inner_from", "inner_to"):
+        assert found[end][0] == pytest.approx(60.0 - walls, abs=0.02), found
+        assert found[end][2] == pytest.approx(6.0 - top, abs=0.02), found
+    assert found["skin_mm"] == pytest.approx(math.hypot(walls, top), abs=0.02), found
+    (core,) = skin["cores"]
+    corner = core["corner"]
+    assert corner["skin_mm"] == found["skin_mm"] and corner["factor"] == 3.0, corner
+    assert core["stretch_limit_pct"] == corner["own_stretch_limit_pct"], (core, corner)
+    inner = (found["inner_from"][0], found["inner_from"][2])
+
+    def edge_off(at: list[float]) -> float:
+        return math.hypot(at[0] - 60.0, at[2] - 6.0)
+
+    def inner_off(at: list[float]) -> float:
+        return math.hypot(at[0] - inner[0], at[2] - inner[1])
+
+    reach = found["reach_mm"]
+    for key in ("across_at", "stretch_at"):
+        assert min(inner_off(corner[key]), edge_off(corner[key])) <= reach + 0.02, (key, corner)
+        assert min(inner_off(core[key]), edge_off(core[key])) > reach - 0.02, (key, core)
+    # Its places near its limit 5 mm or more from the corner are judged with the core's own
+    # figures: past every reach, and none across its layers above its own figure.
+    away = [one for one in core["near_limit"] if edge_off(one["at"]) >= 5.0]
+    assert away, core["near_limit"]
+    for one in away:
+        assert inner_off(one["at"]) > reach, one
+        if one["reading"] == "across":
+            assert one["pct"] <= core["across_layers_pct"] + 1e-3, (one, core)
+    assert "as a core lies under its skin" in answer.text
+
+
 def test_occt_s_inward_offset_is_the_planted_outlines_skin(cae: Any) -> None:
     """mqucifer/print-shop#363, the operator's (a1): the skin `tests/test_wedges.py` holds the
     straight wedges to, each outline less its depth mitred, is OCCT's own inward offset of the

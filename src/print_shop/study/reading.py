@@ -22,8 +22,10 @@ is what's left. **A region Orca didn't build as asked** (the reader's `not as as
 part round it`) would be read by `load` as asked, stronger than printed: its candidate fails as
 not as sliced, and isn't read. **What rests on the infill model says so:** a
 core's figures are its published tests' (`bench/infill.py`), none checked by a print from this
-printer yet (mqucifer/print-shop#340), and below the density they reach, checked by none. What
-`load` solves again round a joint is read solid, stronger than printed, and the reply says so.
+printer yet (mqucifer/print-shop#340); below the density they reach, provisional where the
+model has a row there (`infill.BELOW`, mqucifer/print-shop#473), and checked by none where it
+hasn't. What `load` solves again round a joint is read solid, stronger than printed, and the
+reply says so.
 """
 
 from __future__ import annotations
@@ -75,6 +77,7 @@ __all__ = [
     "check_names",
     "figures",
     "margin_said",
+    "provisional",
     "unchecked",
 ]
 
@@ -90,6 +93,8 @@ BAND_PAST = 0.08
 #: so where most of its reads fail (`review`, mqucifer/print-shop#467).
 NO_HOST = "not read: no host could take its"
 NO_ROOM = "not read: NO ROOM for its"
+#: What a figure resting on a provisional row of the infill model says (mqucifer/print-shop#473).
+PROVISIONAL = infill.PROVISIONAL
 
 
 @dataclass(frozen=True)
@@ -161,8 +166,11 @@ class Figure:
     way: str = ""
     #: It rests on the infill model's published tests, which no print has checked.
     infill: bool = False
-    #: Below the density any published test of its pattern reaches.
+    #: Below the density any published test of its pattern reaches, with no row below them.
     unchecked: bool = False
+    #: Below them, in a provisional row (`infill.BELOW`, mqucifer/print-shop#473): its margin is
+    #: counted, and it's said provisional wherever it's shown.
+    provisional: bool = False
     #: A joint's nearest figure to its limit, said as its share alone.
     joint: bool = False
     #: Whether it holds, where that's judged as a design run's need is (`rounds.needs`), and
@@ -198,6 +206,7 @@ class Figure:
         at = f" at ({', '.join(f'{v:g}' for v in self.where)})" if self.where else ""
         way = f", {self.way}" if self.way else ""
         rests = (" [infill model, unchecked: below its tests' densities]" if self.unchecked
+                 else f" [infill model, {PROVISIONAL}]" if self.provisional
                  else " [infill model]" if self.infill else "")
         if self.joint:
             return f"{self.what}, at {100 * self.share:.0f}% of its limit"
@@ -210,8 +219,8 @@ class Figure:
         return {"what": self.what, "value": self.value, "limit": self.limit, "unit": self.unit,
                 "share": round(self.share, 4), "where": list(self.where or ()),
                 "way": self.way, "infill": self.infill, "unchecked": self.unchecked,
-                "held": self.held, "words": self.words, "kind": self.kind,
-                "across": self.across, "cell": self.cell, "name": self.name,
+                "provisional": self.provisional, "held": self.held, "words": self.words,
+                "kind": self.kind, "across": self.across, "cell": self.cell, "name": self.name,
                 "joint": self.joint, "corner": self.corner, "factor": self.factor}
 
 
@@ -433,7 +442,7 @@ ACROSS_DEG = 45.0
 
 def _strains(one: dict[str, Any], who: str, infill_model: bool,
              unchecked: bool = False, kind: str = "", cell: str = "",
-             name: str = "") -> list[Figure]:
+             name: str = "", provisional: bool = False) -> list[Figure]:
     """A skin's, a solid part's or a core's two figures against their limits; and, where it has
     a `corner` (`load`'s corner rule, mqucifer/print-shop#407), its figures at a sharp inside
     corner against their limits times the rule's factor, as `load` judged them, marked so."""
@@ -444,7 +453,9 @@ def _strains(one: dict[str, Any], who: str, infill_model: bool,
         found += [replace(f, corner=True, factor=float(factor) if factor else None)
                   for f in _two(corner, f"{who} at an inside corner", infill_model,
                                 unchecked, kind, cell, name)]
-    return found
+    # Unchecked is the stronger word: a figure resting on both is unchecked.
+    return [replace(f, provisional=True) for f in found] if provisional and not unchecked \
+        else found
 
 
 def _two(one: dict[str, Any], who: str, infill_model: bool, unchecked: bool, kind: str,
@@ -512,10 +523,9 @@ def _need(record: dict[str, Any], case: Case) -> Figure:
                   words=judged.why, kind="need")
 
 
-def unchecked(printed: dict[str, Any]) -> list[str]:
-    """Each cell of a part's `print` whose core is below the density any published test of its
-    pattern reaches (`infill.checked_from`, mqucifer/print-shop#342), in words: the part's
-    own, and each region's that gives its infill or pattern."""
+def _cells(printed: dict[str, Any], stands: str) -> list[str]:
+    """Each cell of a part's `print` whose core stands so (`infill.standing`), in words: the
+    part's own, and each region's that gives its infill or pattern."""
     part = {k: v for k, v in printed.items() if k != "regions"}
     cells = [("the part", part)] + [
         (f"region {r.get('name')}", {**part, **{k: r[k] for k in ("infill", "pattern")
@@ -524,12 +534,25 @@ def unchecked(printed: dict[str, Any]) -> list[str]:
     found = []
     for name, cell in cells:
         pattern, density = cell.get("pattern"), cell.get("infill")
-        if pattern in infill.LINES and isinstance(density, int | float):
-            start = infill.checked_from(str(pattern))
-            if density < start:
-                found.append(f"{name}: {pattern} at {density:g}%, which the published tests of "
-                             f"{pattern} reach only from {start:g}%")
+        if pattern in infill.LINES and isinstance(density, int | float) \
+                and infill.standing(str(pattern), float(density)) == stands:
+            found.append(f"{name}: {pattern} at {density:g}%, which the published tests of "
+                         f"{pattern} reach only from {infill.checked_from(str(pattern)):g}%")
     return found
+
+
+def unchecked(printed: dict[str, Any]) -> list[str]:
+    """Each cell of a part's `print` whose core is below the density any published test of its
+    pattern reaches (`infill.checked_from`, mqucifer/print-shop#342), with no row of the infill
+    model's below them (`infill.BELOW`), in words: the part's own, and each region's that gives
+    its infill or pattern."""
+    return _cells(printed, "unchecked")
+
+
+def provisional(printed: dict[str, Any]) -> list[str]:
+    """Each cell of a part's `print` whose core is in a provisional row below its tests
+    (`infill.BELOW`, mqucifer/print-shop#473), in words, as `unchecked` says them."""
+    return _cells(printed, "provisional")
 
 
 def _mib(count: Any) -> int | None:
@@ -561,17 +584,20 @@ def figures(record: dict[str, Any], part: str, case: Case,
         whose = "its" if each == part else f"{each}'s"
         printed = bool(one.get("printed"))
         # The skin's figures rest on the core's stiffness too: what it carries is what the core
-        # doesn't. So a core no test checks leaves the skin's unchecked too.
-        loose = any(bool(c.get("unchecked")) for c in one.get("cores") or ())
+        # doesn't. So a core no test checks leaves the skin's unchecked too, and a provisional
+        # core leaves them provisional (mqucifer/print-shop#473).
+        cores = one.get("cores") or ()
+        loose = any(bool(c.get("unchecked")) for c in cores)
         read.figures += _strains(
             one, f"{whose} skin" if printed else
             ("the part (read solid)" if each == part else f"{each} (read solid)"),
-            printed, loose, kind="skin" if printed else "solid", name=each)
-        for core in one.get("cores") or ():
+            printed, loose, kind="skin" if printed else "solid", name=each,
+            provisional=any(bool(c.get("provisional")) for c in cores))
+        for core in cores:
             cell = str(core.get("cell", "the part"))
             read.figures += _strains(core, f"{whose} core in {cell}", True,
                                      bool(core.get("unchecked")), kind="core", cell=cell,
-                                     name=each)
+                                     name=each, provisional=bool(core.get("provisional")))
     for name, joint in (numbers.get("joints") or {}).items():
         if not set(names) & set(str(name).split("+")) or not isinstance(joint, dict):
             continue
