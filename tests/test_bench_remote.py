@@ -31,7 +31,7 @@ from print_shop.bench.remote import NoRoom, Remote, RemoteHost, cores_of, cpuset
 from print_shop.study.known import MemoryKnown
 from print_shop.study.loop import StudyLoop, StudyPart, run
 from print_shop.study.reading import BenchLoad
-from print_shop.study.table import table
+from print_shop.study.table import as_plain, table
 from tests import fake_docker
 from tests.test_settings_study import (  # noqa: F401 - `part` is a fixture
     BOLT,
@@ -669,6 +669,8 @@ def test_a_reads_own_core_dump_is_its_no_answer_and_the_host_reads_the_rest(
     assert len(cases) > 1 and {c.host for c in cases} == {"spark"}
     assert not [r.error for r in result.readings if r.error]
     assert not pool.places[1].down and "took no more jobs" not in pool.said()
+    # Its cases, kept for its README to count a candidate's reads no host took by.
+    assert as_plain(result, "bar")["cases"] == [c.name for c in CASES]
 
 
 def test_a_case_docker_refused_there_is_read_here_and_the_host_takes_no_more(

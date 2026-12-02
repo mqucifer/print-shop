@@ -384,6 +384,7 @@ def as_plain(result: StudyResult, part: str) -> dict[str, Any]:
         "solid": result.solid, "disagree": result.disagree, "choice": result.choice,
         "best": result.best.candidate.name if result.best is not None else None,
         "lessons": result.lessons,
+        "cases": result.cases,
         "readings": [r.plain() for r in result.readings],
         "front": [r.candidate.name for r in front(result.readings)],
         "calls": [c.model_dump() for c in result.calls],

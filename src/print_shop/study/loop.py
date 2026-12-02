@@ -391,6 +391,9 @@ class StudyResult:
     #: Each host whose room a read waits for now, and what it needs and has there
     #: (`Pool.waiting`, mqucifer/print-shop#429).
     waiting: list[str] = field(default_factory=list)
+    #: The part's load cases, by name: each candidate's reads, one a case, as its README counts
+    #: them where one found no host (`review.failed_reads`, mqucifer/print-shop#467).
+    cases: list[str] = field(default_factory=list)
 
     @property
     def best(self) -> Reading | None:
@@ -1637,7 +1640,8 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         # first reading lands is in study.md too (mqucifer/print-shop#429).
         progress(StudyResult("reading", state.readings, state.calls, 0, 0.0, loop.model,
                              budget=part.slots.said(), most_at_once=part.slots.most,
-                             limits=part.limits.said(), waiting=_waiting(part)))
+                             limits=part.limits.said(), waiting=_waiting(part),
+                             cases=[c.name for c in part.cases]))
 
     def solid_read() -> None:
         assert solid is not None
@@ -1690,7 +1694,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                            solid=state.solid.plain() if state.solid is not None else {},
                            disagree=[d.plain() for d in state.disagree.values()],
                            choice=_choice_plain(loop, part, state, aims),
-                           waiting=_waiting(part))
+                           waiting=_waiting(part), cases=[c.name for c in part.cases])
 
     def so_far() -> None:
         assert progress is not None

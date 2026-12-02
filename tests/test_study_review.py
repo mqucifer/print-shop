@@ -278,6 +278,30 @@ def test_a_study_whose_reads_mostly_failed_says_so_plainly(tmp_path: Path) -> No
                     "recommended none, but most of its reads failed: its README says how"]
 
 
+@pytest.mark.parametrize("candidates", [3, 4])
+@pytest.mark.parametrize("cases_kept", [True, False])
+def test_a_candidates_reads_no_host_took_count_once_a_case(
+    candidates: int, cases_kept: bool,
+) -> None:
+    """mqucifer/print-shop#474's review: a candidate whose reads no host took keeps only its
+    first case's why, none of its cases, so it was counted as one read. Three cases answered and
+    three candidates' three cases each untaken said nothing; it's most of them, nine. By the
+    study's cases where it keeps them, else by the most any read has."""
+    names = ["standing", "pushed", "lifted"]
+    answered = [{"case": n, "verdict": "OK", "host": "here", "why": "", "figures": []}
+                for n in names]
+    untaken = ("not read: no host could take its standing: no host that states a load's memory "
+               "of 12288 MiB takes it: each is down")
+    readings = [{"candidate": {"name": "defaults"}, "cases": answered, "error": ""}] + [
+        {"candidate": {"name": f"c{k}"}, "cases": [], "error": untaken}
+        for k in range(candidates)]
+    plain: dict[str, Any] = {"readings": readings, **({"cases": names} if cases_kept else {})}
+    said = "\n".join(review.failed_reads(plain))
+    assert (f"3 ran (3 here): 3 answered, and 0 gave NO ANSWER. {3 * candidates} more weren't "
+            "run, as no host took them.") in said, said
+    assert f"- {candidates} × a candidate's 3 reads not run: {untaken}" in said
+
+
 def test_a_study_whose_reads_mostly_answered_says_nothing_of_failing(tmp_path: Path) -> None:
     """One read of three with no answer isn't most: nothing's said beyond its own case."""
     study = planted(tmp_path)

@@ -306,13 +306,21 @@ def failed_reads(plain: dict[str, Any]) -> list[str]:
     cases = solid + [c for r in readings for c in r.get("cases") or () if not c.get("reused")]
     ran = [c for c in cases if c.get("verdict") != NOT_READ]
     unanswered = [c for c in ran if c.get("verdict") == NO_ANSWER]
-    # Not run: a solid pass's case no host took, and each candidate whose reads none took.
-    unrun = [str(c.get("why") or "no host took it") for c in cases
+    # Not run: a solid pass's case no host took, and each case of a candidate whose reads none
+    # took, as its reading keeps only the first case's why and none of its cases
+    # (`loop.read_candidate`): counted by the study's cases, else the most any read has.
+    each = len(plain.get("cases") or ()) or max(
+        [len(solid), *(len(r.get("cases") or ()) for r in readings), 1])
+    # Each said once: a solid pass's case, and a candidate's reads with its first case's why.
+    unrun = [f"not run: {c.get('why') or 'no host took it'}" for c in cases
              if c.get("verdict") == NOT_READ]
-    unrun += [str(r["error"]) for r in readings
-              if str(r.get("error") or "").startswith((NO_HOST, NO_ROOM))]
+    untaken = [str(r["error"]) for r in readings
+               if str(r.get("error") or "").startswith((NO_HOST, NO_ROOM))]
+    unrun += [f"a candidate's {each} reads not run: {why}" if each > 1 else f"not run: {why}"
+              for why in untaken]
+    unrun_count = len(unrun) - len(untaken) + each * len(untaken)
     answered = len(ran) - len(unanswered)
-    if len(unanswered) + len(unrun) <= answered:
+    if len(unanswered) + unrun_count <= answered:
         return []
     hosts: dict[str, int] = {}
     for case in ran:
@@ -322,13 +330,13 @@ def failed_reads(plain: dict[str, Any]) -> list[str]:
     out = ["## Most of its reads failed", "",
            f"Of its reads under its load cases, {len(ran)} ran" + (f" ({on})" if on else "")
            + f": {answered} answered, and {len(unanswered)} gave {NO_ANSWER}."
-           + (f" {len(unrun)} more weren't run, as no host took them." if unrun else "")
+           + (f" {unrun_count} more weren't run, as no host took them." if unrun else "")
            + " What the study ended with rests on reads that failed, not on candidates that "
            "did.", ""]
     out += [f"- {line}" for line in _counted(
         [f"{NO_ANSWER} on {c.get('host') or UNNAMED}: {c.get('why') or 'no why given'}"[:400]
          for c in unanswered])]
-    out += [f"- {line}" for line in _counted([f"not run: {why}"[:400] for why in unrun])]
+    out += [f"- {line}" for line in _counted([line[:400] for line in unrun])]
     if plain.get("budget"):
         out += ["", f"Where its reads went: {plain['budget']}"]
     return [*out, ""]
