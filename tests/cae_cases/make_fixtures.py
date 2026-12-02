@@ -68,7 +68,8 @@ standing and placed by the one turn about z, exactly where it is, and by its `at
 `load/bowed*` (mqucifer/print-shop#356): a leg 20 x 10, straight for 40 mm and then curving
 25 mm over 80 on a B-spline tangent to it, bowing at 45° to its layers; a bar 120 x 20 x 10
 lofted through 9 sections bowing 25 mm along its layers, its flat sides B-spline as a loft makes
-them; and the leg bowing along its layers with a notch 6 x 4 in its flat side.
+them; and the leg bowing along its layers with a notch 6 x 4 in its flat side. The lofted bar
+printed with a box round its middle, as round a latch, of 4 walls or 50% (mqucifer/print-shop#441).
 
 `load/web*` (mqucifer/print-shop#363): two round bosses 12 across and 20 tall, 40 apart, joined
 by a web 1.75 thick, and 2.0 thick.
@@ -1101,6 +1102,8 @@ PRINT = {"line_width": 0.45, "top": 5, "bottom": 3, "pattern": "grid", "infill_a
          "layer_height": 0.2, "up": "+z"}
 #: The printed bar's walls and densities, and its box round the root.
 PRINT_WALLS, PRINT_INFILL = (2, 4), (20, 40, 60)
+#: A short box across the beam's middle, its layers 10 to 12 of 0.2 mm (mqucifer/print-shop#441).
+SHORT_BOX = [[40.0, -1.0, 2.05], [60.0, BEAM_W + 1, 2.55]]
 
 
 def printed() -> None:
@@ -1134,6 +1137,12 @@ def printed() -> None:
     settings = {**PRINT, "walls": 2, "infill": 20, "regions": [tip]}
     row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}
     assembly(out / "printed-tip-dense.json", [row], held=wall)
+    # A box of 4 walls 0.5 mm tall, its layers 10 to 12, between the beam's 12 spread over its
+    # 50, the 8th and the 13th (the cold review of mqucifer/print-shop#441).
+    short = {"name": "latch", "box": SHORT_BOX, "walls": 4, "why": "a short latch"}
+    settings = {**PRINT, "walls": 2, "infill": 20, "regions": [short]}
+    row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}
+    assembly(out / "printed-short-box.json", [row], held=wall)
     # The beam printed turned over, own -z up: its 5 top layers on its z 0 face.
     settings = {**PRINT, "walls": 2, "infill": 20, "up": "-z"}
     row = {"name": "beam", "file": "beam.step", "layers": "z", "print": settings}
@@ -1172,6 +1181,8 @@ LEG_STRAIGHT, LEG_RISE, LEG_RUN, BOW = 40.0, 25.0, 80.0, 25.0
 NOTCH_AT, NOTCH_LONG, NOTCH_DEEP = 77.0, 6.0, 4.0
 #: Where each bowed bar is loaded: along x, over the middle of its section there.
 BOWED_AT = 110.0
+#: The box round the lofted bar's middle, 20 mm along it, past it every other way, in mm.
+LATCH_BOX = [[50.0, -1.0, -1.0], [70.0, BEAM_W + 1, BOW + BEAM_T + 1]]
 
 
 def bowed_leg(tilt: float) -> Part.Shape:
@@ -1251,6 +1262,14 @@ def bowed() -> None:
         for kind, extra in (("", {}), ("printed-", {"print": {**PRINT, "walls": 2, "infill": 20}})):
             row = {"name": "bar", "file": f"{name}.step", "layers": "z", **extra}
             assembly(out / f"{kind}{name}.json", [row], held=wall)
+    # The lofted bar with a box round its middle, as a joint's latch has one, of 4 walls or
+    # 50% (mqucifer/print-shop#441): OCCT's 2D cut of its core inside 4 walls kept strips of
+    # its shells, and the box's walls were held over the whole layer, far from the box.
+    for kind, given in (("walls", {"walls": 4}), ("infill", {"infill": 50})):
+        region = {"name": "latch", "box": LATCH_BOX, **given, "why": "round its latch"}
+        row = {"name": "bar", "file": "bowed-up.step", "layers": "z",
+               "print": {**PRINT, "walls": 2, "infill": 20, "regions": [region]}}
+        assembly(out / f"printed-bowed-up-{kind}.json", [row], held=wall)
     (out / "bowed-at.json").write_text(json.dumps(at))
 
 
@@ -1301,6 +1320,9 @@ def edged() -> None:
 #: layers stacked along its own y, with and without a hole 4 mm across along y at x 110, and
 #: each turned so its layers stack along z (y to z, z to -y), its twin.
 SIDE_HOLE_AT, SIDE_HOLE_R = 110.0, 2.0
+#: A box round the side bar's last 40 mm, 5 mm past it each way along its layers and 1 past
+#: its tip and its faces (mqucifer/print-shop#443).
+SIDE_LATCH_BOX = [[80.0, -5.0, -1.0], [BEAM_L + 1, BEAM_W + 5, BEAM_T + 1]]
 
 
 def sideways() -> None:
@@ -1323,6 +1345,13 @@ def sideways() -> None:
             row = {"name": "bar", "file": f"{file}.step", "layers": extra["layers"],
                    "print": settings}
             assembly(out / f"printed-{file}.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
+    # The bar on its side printed turned over, own -y up, with a box of 4 walls at its tip
+    # past both its ends along its layers and past its tip (mqucifer/print-shop#443's real
+    # part, a turned leg whose latch box overhung it).
+    latch = {"name": "latch", "box": SIDE_LATCH_BOX, "walls": 4, "why": "round its latch"}
+    settings = {**PRINT, "walls": 2, "infill": 20, "up": "-y", "regions": [latch]}
+    row = {"name": "bar", "file": "side.step", "layers": "y", "print": settings}
+    assembly(out / "printed-side-latch.json", [row], held=[{"plane": "x=0", "how": "fixed"}])
 
 
 #: The webbed bosses (mqucifer/print-shop#363): two round bosses 12 across and 20 tall, their

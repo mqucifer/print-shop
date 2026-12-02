@@ -355,3 +355,96 @@ def test_a_parts_rings_are_held_to_the_b_rep_by_their_farthest_gap_and_its_area(
     assert lost.fails() is not None and "on the mean" in str(lost.fails())
     assert classify.RingsCheck(12, 0.1, 0.4, None, 0.1, 2.5).fails() is not None
     assert classify.RingsCheck(12, 0.03, 0.4, None, 0.03, 1.2).fails() is not None
+
+
+def test_a_region_s_rings_are_held_where_they_re_read_as_tight_as_the_whole_layer() -> None:
+    """mqucifer/print-shop#441: a region's rings are held within its place, not over the whole
+    layer, where nothing is read by them. A piece one side keeps and the other doesn't, far
+    from the place, isn't held there; the same piece within it is refused, as over the whole
+    layer. And within it each outline is its own, never the place's edge, where both are cut
+    alike: rings 0.05 mm small all round the place's core are refused by their farthest gap and
+    by their areas, past what 0.04 mm all round its own outline would make."""
+    import shapely
+
+    core = shapely.box(0, 0, 100, 20)
+    sliver = shapely.box(80, 5, 80.5, 15)
+    ours, theirs = core.difference(sliver), core
+    place = shapely.box(10, -5, 30, 25)
+    held = classify._Held()
+    held.add(ours, theirs, place)
+    assert held.check("latch", 5.0).fails() is None
+    whole = classify._Held()
+    whole.add(ours, theirs, None)
+    assert whole.check(None, None).fails() is not None
+    near = classify._Held()
+    near.add(ours, theirs, shapely.box(70, -5, 90, 25))
+    assert near.check("latch", 5.0).fails() is not None
+    # A core inside the place all round, its rings small by 0.05 mm: its own outline only.
+    inner = shapely.box(15, 5, 25, 15)
+    small = classify._Held()
+    small.add(inner.buffer(-0.05, join_style="mitre"), inner, place)
+    found = small.check("latch", 5.0)
+    assert found.farthest_mm == pytest.approx(0.05 * math.sqrt(2), rel=1e-6)
+    assert found.area_of_bound == pytest.approx((100 - 9.9**2) / (40 * 0.04), rel=1e-6)
+    said = classify.RingsCheck(12, 0.0, 0.0, None, cells={"the part": classify._Held().check(
+        None, None), "latch": found}).fails()  # fmt: skip
+    assert said is not None and "for latch's settings, within it and 5 mm round it" in said
+    # A region's cell held at no layer is refused, never passed as agreeing (the cold review).
+    none = classify._Held().check("latch", 5.0).fails()
+    assert none is not None and "at no layer" in none
+    assert classify._Held().check(None, None).fails() is None
+
+
+def test_a_core_s_edge_the_place_s_edge_falls_between_is_held_by_its_gap_not_infinitely(
+) -> None:
+    """The real part on mqucifer/print-shop#443: a region's place whose edge falls between
+    the two cores' edges, 0.002 mm apart, holds a hair of the mesh's core and none of OCCT's.
+    Cut to the place, that read one side with core and the other none, infinitely apart, and
+    refused the part. Each side's outline in the place is held to the other's whole outline,
+    as over the whole layer: 0.002 mm, and held. A core one side lacks a millimetre deep, or a
+    place one side fills and the other's empty, is still refused."""
+    import shapely
+
+    ours = shapely.box(0, 0, 10, 10)
+    place = shapely.box(9.999, -5, 30, 15)
+    hair = classify._Held()
+    hair.add(ours, shapely.box(0, 0, 9.998, 10), place, 1.1)
+    found = hair.check("latch", 5.0)
+    assert found.farthest_mm == pytest.approx(0.002, abs=1e-6) and found.fails() is None
+    assert found.area_of_bound < 1
+    short = classify._Held()
+    short.add(ours, shapely.box(0, 0, 9, 10), place, 1.1)
+    assert short.check("latch", 5.0).fails() is not None
+    # The place inside the mesh's core, which OCCT's doesn't reach: no outline in it either side.
+    filled = classify._Held()
+    filled.add(ours, shapely.box(0, 0, 2, 10), shapely.box(4, 4, 6, 6), 1.1)
+    assert filled.check("latch", 5.0).fails() is not None
+    # A layer one side reads no core at all where the other does: infinitely apart, saying so.
+    none = classify._Held()
+    none.add(ours, shapely.Polygon(), place, 2.3)
+    said = none.check("latch", 5.0).fails()
+    assert said is not None and "the farthest at 2.3 mm along its layers" in said
+    assert "where OCCT reads no core there and the mesh does" in said
+
+
+def test_an_outline_s_farthest_from_another_is_its_hausdorff_one_way() -> None:
+    """mqucifer/print-shop#443: the farthest a walked outline is from another's segments, one
+    way, both ways their Hausdorff distance, read where a segment's middle is farthest too."""
+    import shapely
+
+    square = shapely.box(0, 0, 10, 10).boundary
+    bump = shapely.Polygon([(0, 0), (10, 0), (10, 10), (5, 10.3), (0, 10)]).boundary
+    assert classify._farthest(bump, square) == pytest.approx(0.3, abs=1e-6)
+    assert classify._farthest(square, bump) == pytest.approx(0.3 * 5 / math.hypot(5, 0.3),
+                                                             abs=0.006)  # fmt: skip
+    assert classify._farthest(shapely.LineString(), square) == 0.0
+    assert math.isinf(classify._farthest(square, shapely.LineString()))
+
+
+def test_an_element_reaches_its_corners_farthest_apart_across_its_layers() -> None:
+    """mqucifer/print-shop#441: how far past its section's middle an element read by its cell
+    may reach, by its corners across its layers, along z here: 3 and 4 apart, 5."""
+    corners = np.array([[[0.0, 0, 0], [3, 0, 0], [0, 4, 0], [0, 0, 9]]])
+    assert classify.reach_of(corners, 2) == pytest.approx(5.0)
+    assert classify.reach_of(corners, 0) == pytest.approx(math.hypot(4, 9))
+    assert classify.reach_of(np.zeros((0, 4, 3)), 2) == 0.0

@@ -138,15 +138,22 @@ ROUND_2D = 32
 #: offset of its own curves fails (`_polygonal`).
 POLYGON = 1e-3
 
-def _polygonal(face: Any) -> Any:
+def _polygonal(face: Any, layers: int | None = None, at: float | None = None) -> Any:
     """A face in a layer's plane with its outline and holes as polygons, each `POLYGON` from
     its curves at most: OCCT's 2D offset of an offset curve, as a section of an offset face
-    has, can fail where one of straight lines holds."""
+    has, can fail where one of straight lines holds. Given its `layers` axis and `at`, the
+    layer's plane along it, every point is put there: a face cut from a section another layer
+    away can keep a hole's edge where it was cut, 1 mm off its plane on a planted part, as
+    OCCT's booleans read it on the plane, and its polygon is the plane's
+    (mqucifer/print-shop#441)."""
     import Part
 
     wires = []
     for wire in face.Wires:
         points = wire.discretize(Deflection=POLYGON)
+        if layers is not None and at is not None:
+            for point in points:
+                point[layers] = at
         if points[0].distanceToPoint(points[-1]) > 1e-9:
             points.append(points[0])
         wires.append(Part.makePolygon(points))
@@ -287,12 +294,16 @@ def layer_core(
     inner, outline = _inside_walls(part, layers, at, walls)
     if outline == 0:
         return None
-    inner = opened(inner, open_by, layers)
+    # As polygons, each `POLYGON` from its curves at most (`_polygonal`): OCCT's 2D cut of a
+    # face bounded by offset curves, the area inside 4 walls of a lofted bar's B-spline sides,
+    # by its shells kept strips 0.43 mm across of what they take, and the same faces cut as
+    # polygons were GEOS's to 0.003 mm (mqucifer/print-shop#441).
+    inner = [_polygonal(f, layers, at) for f in opened(inner, open_by, layers)]
     left = Part.makeCompound(inner) if inner else None
     if margin > 0 and left is not None:
         # The shells' own, grown across the layer as Orca grows them (`_exposed`).
         for taken in _exposed(part, layers, at, top, bottom, up, margin):
-            left = left.cut(taken)
+            left = left.cut(Part.makeCompound([_polygonal(f, layers, at) for f in taken.Faces]))
         return (left if left.Area > 1e-9 else None), outline
     for along in (top * up, -bottom * up):
         if along == 0 or left is None:

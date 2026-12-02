@@ -123,6 +123,8 @@ class Layered:
     _mesh: slices.Mesh | None = None
     _held_sections: dict[int, Any] = field(default_factory=dict)
     _islands: tuple[tuple[slices.Mesh, float], ...] | None = None
+    _region_meshes: dict[str, slices.Mesh] = field(default_factory=dict)
+    _shared: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         settings = self.printed.settings
@@ -148,13 +150,16 @@ class Layered:
         ordered += [r for r in self.printed.regions if not isinstance(r.shape, Layers)]
         for region in ordered:
             solid = as_printed.region_solid(region, self.part, self.layers, self.folder)
-            if (not self.part.BoundBox.intersect(solid.BoundBox)
-                    or self.part.common(solid).Volume <= as_printed.NOTHING):  # fmt: skip
+            shared = (self.part.common(solid) if self.part.BoundBox.intersect(solid.BoundBox)
+                      else None)  # fmt: skip
+            if shared is None or shared.Volume <= as_printed.NOTHING:
                 raise NoAnswer(
                     f"the part {self.name}'s region {region.said()} holds none of the part, in "
                     "the part's own axes as its file has them"
                 )
             self.regions.append((region, solid))
+            #: Where it holds the part along its layers (`span`).
+            self._shared[region.name] = as_printed._span(shared, self.layers)
         self.line = float(settings.line_width or 0)
         #: One ring of an island's walls, a bead's spacing (`as_printed.wall_thickness`).
         self.ring = as_printed.wall_thickness(1, self.line, self.height)
@@ -342,33 +347,68 @@ class Layered:
             found[k] = min(near) if near else float("inf")
         return np.asarray(np.hypot(found, past))
 
-    def against_brep(self, samples: int | None = None) -> RingsCheck:
+    def against_brep(self, reach: float, samples: int | None = None) -> RingsCheck:
         """Its layers' rings, as GEOS reads them from the mesh Orca slices, held to OCCT's on
         its B-rep (`as_printed.layer_core`), at `samples` layers spread over its height, each
         its own rings, not a layer standing for it (mqucifer/print-shop#363's review): the
         band check's "Orca's" side is the same rings the elements are clipped by, so a wrong
         reading of them it can't see; this, from another library on another shape, can. Each
-        of its cells' settings, a region's as the part's, each over the whole layer as `sparse`
-        reads it, an island region's ring of walls taken off OCCT's too (`_less_islands`), so a
-        part with regions is checked, not passed unchecked (the cold review)."""
+        of its cells' settings, a region's as the part's, an island region's ring of walls
+        taken off OCCT's too (`_less_islands`), so a part with regions is checked, not passed
+        unchecked (the cold review).
+
+        Each cell's rings are held where they're read (`place`): the part's own over the whole
+        layer, at `samples` layers over the part's height; and a region's at as many over its
+        own span of layers (`span`), and one held at none is refused, within its region there,
+        grown by `reach`, how far past its
+        middle an element read by its middle's cell reaches (`exact`, `reach_of`). Its
+        region's settings over the whole layer are rings nothing is read by: a box of 4 walls
+        round a latch, so held, refused the part for a 4-wall offset GEOS and OCCT read apart
+        far from the box (mqucifer/print-shop#441). Each cell's figures are its own
+        (`RingsCheck.cells`), and the part's the most of them."""
         import shapely
 
         samples = samples or RINGS_SAMPLES
         opening = as_printed.open_radius(self.line, self.height)
         margin = as_printed.MARGIN * as_printed.wall_thickness(1, self.line, self.height)
-        cells = list({self._key(cell): cell for cell in self.cells}.values())
+        # Cells with the same rings are read once, over the union of their places: over the
+        # whole layer where the part's own is among them.
+        alike: dict[tuple[float, ...], list[Cell]] = {}
+        for cell in self.cells:
+            alike.setdefault(self._key(cell), []).append(cell)
         # OCCT read in planes across z: its 2D booleans of holed faces across another axis gave
         # nothing or a hole's area less (the beam test bed, on mqucifer/print-shop#363: a part
         # whose layers run along y, a hole through its shells, refused). So the part is turned
         # so its layers run along z, its layer's two axes along x and y in order, a rotation.
         part, solids, sign = self._turned_to_z()
-        farthest = area = apart = bound = 0.0
+        found = {key: _Held() for key in alike}
+        # The part's own at `samples` layers over its height; a region's at as many over its
+        # own span of layers, as one between the part's would be held at none (the cold
+        # review of mqucifer/print-shop#441).
+        whole_layers = {int(k) for k in np.linspace(0, self.count - 1, samples)}
+        layers_of: dict[tuple[float, ...], set[int]] = {}
+        for key, group in alike.items():
+            if any(not cell.regions for cell in group):
+                layers_of[key] = whole_layers
+                continue
+            layers_of[key] = set()
+            for cell in group:
+                span = self.span(cell)
+                if span is not None:
+                    layers_of[key] |= {int(k) for k in np.linspace(*span, samples)}
         read = 0
-        for k in sorted({int(k) for k in np.linspace(0, self.count - 1, samples)}):
+        for k in sorted(set().union(*layers_of.values())):
             at = self.low + (k + 0.5) * self.height
-            for cell in cells:
-                walls, top, bottom = self._key(cell)
-                ours = _shape_of(self.sparse(k, cell) or [])
+            for key, group in alike.items():
+                if k not in layers_of[key]:
+                    continue
+                places = [self.place(k, cell, reach) for cell in group]
+                place = (None if any(p is None for p in places)
+                         else shapely.union_all(places))  # fmt: skip
+                if place is not None and place.is_empty:
+                    continue
+                walls, top, bottom = key
+                ours = _shape_of(self.sparse(k, group[0]) or [])
                 got = as_printed.layer_core(part, 2, sign * at, walls, top, bottom,
                                             sign * self.up, opening, margin)  # fmt: skip
                 faces = [] if got is None or got[0] is None else list(got[0].Faces)
@@ -377,20 +417,66 @@ class Layered:
                 theirs = shapely.Polygon()
                 for face in faces:
                     theirs = theirs.symmetric_difference(_brep_shape(face, 2))
-                if ours.is_empty and theirs.is_empty:
-                    continue
-                if ours.is_empty or theirs.is_empty:
-                    return RingsCheck(read + 1, float("inf"), 100.0, None, float("inf"),
-                                      float("inf"))
-                farthest = max(farthest, float(shapely.hausdorff_distance(ours.boundary,
-                                                                          theirs.boundary)))
-                area = max(area, abs(ours.area - theirs.area) / max(theirs.area, 1e-12) * 100)
-                length = max(ours.length, theirs.length, 1e-9)
-                apart = max(apart, float(ours.symmetric_difference(theirs).area) / length)
-                bound = max(bound, abs(ours.area - theirs.area) / (float(theirs.length)
-                                                                   * RINGS_FARTHEST_MM))
+                found[key].add(ours, theirs, place, round(at, 4))
             read += 1
-        return RingsCheck(read, farthest, area, None, apart, bound)
+        cells: dict[str, RingsCheck] = {}
+        for key, group in alike.items():
+            whole = any(not cell.regions for cell in group)
+            named = None if whole else " and ".join(cell.name for cell in group)
+            held = found[key].check(named, None if whole else reach)
+            cells.update({cell.name: held for cell in group})
+        worst = list({id(c): c for c in cells.values()}.values())
+        layers = max([c.layers for c in worst], default=read)
+        return RingsCheck(layers, max([c.farthest_mm for c in worst], default=0.0),
+                          max([c.area_pct for c in worst], default=0.0), None,
+                          max([c.apart_mm for c in worst], default=0.0),
+                          max([c.area_of_bound for c in worst], default=0.0), cells)
+
+    def span(self, cell: Cell) -> tuple[int, int] | None:
+        """A region's cell's first and last layer, where all its regions meet along the
+        part's layers, each by where it holds the part, its common with it, so a layer the
+        region and the part don't share isn't held; None where they don't (`against_brep`)."""
+        first, last = 0, self.count - 1
+        for label in cell.regions:
+            low, high = self._shared[label]
+            first = max(first, int(self.layer_of(np.array([low]))[0]))
+            last = min(last, int(self.layer_of(np.array([high]))[0]))
+        return (first, last) if first <= last else None
+
+    def place(self, layer: int, cell: Cell, reach: float) -> Any | None:
+        """Where a cell's rings are read in a layer, in its two axes, as a Shapely geometry:
+        None for the whole layer, as the part's own cell's are, or a cell's only of bands of
+        layers that hold the layer; and empty where it's in none of the layer. Else within each
+        of its regions there, by its mesh's sections at the layer's bottom, middle and top, as
+        an element's section's middle may lie anywhere in it (`exact`), grown by `reach`: an
+        element read by its middle's cell reaches that far past it."""
+        import shapely
+
+        bottom = self.low + layer * self.height
+        top = min(bottom + self.height, self.high)
+        by_name = {region.name: region for region, _ in self.regions}
+        found: Any | None = None
+        for label in cell.regions:
+            shape = by_name[label].shape
+            if isinstance(shape, Layers):
+                if top < shape.low or bottom > shape.high:
+                    return shapely.Polygon()
+                continue
+            mesh = self._region_mesh(label)
+            here = shapely.union_all([mesh.section(at) for at in
+                                      (bottom + PLACE_IN_MM, (bottom + top) / 2,
+                                       top - PLACE_IN_MM)])  # fmt: skip
+            found = here if found is None else found.intersection(here)
+        if found is None:
+            return None
+        return found.buffer(reach, quad_segs=slices.QUAD) if reach > 0 else found
+
+    def _region_mesh(self, name: str) -> slices.Mesh:
+        """A region's mesh, in the part's own axes, made once (`place`)."""
+        if name not in self._region_meshes:
+            solid = next(solid for region, solid in self.regions if region.name == name)
+            self._region_meshes[name] = slices.Mesh.of(solid, self.layers)
+        return self._region_meshes[name]
 
     def _turned_to_z(self) -> tuple[Any, list[Any], float]:
         """The part and its regions' solids turned so its layers run along z, for OCCT's reads
@@ -444,8 +530,11 @@ class Layered:
             if section is None:
                 continue
             for face in section.Faces:
-                out = as_printed._offset_2d(face, self.ring, layers)
-                inner = as_printed._offset_2d(face, -self.ring, layers)
+                # As polygons, as the faces it's cut from are (`as_printed.layer_core`).
+                out = [as_printed._polygonal(f, layers, at)
+                       for f in as_printed._offset_2d(face, self.ring, layers)]  # fmt: skip
+                inner = [as_printed._polygonal(f, layers, at)
+                         for f in as_printed._offset_2d(face, -self.ring, layers)]  # fmt: skip
                 band = Part.makeCompound(out)
                 if inner:
                     band = band.cut(Part.makeCompound(inner))
@@ -528,6 +617,9 @@ STRIDE_MOVE_MM = 0.05
 HOLDS_MM = 0.005
 #: How far a face leans from upright to the layers before its shells are read layer by layer.
 SHELL_DEGREES = 30.0
+#: How far inside a layer its bottom and top are read for a region's place there
+#: (`Layered.place`), in mm: off the region's own faces, where its section would be a guess.
+PLACE_IN_MM = 1e-6
 
 #: Each sub-tetrahedron of a tetrahedron split at its sides' midpoints, by its corners: the 4
 #: at its corners and the 4 its middle octahedron makes, each an eighth of it.
@@ -1360,19 +1452,148 @@ class RingsCheck:
     unchecked: str | None
     apart_mm: float = 0.0
     area_of_bound: float = 0.0
+    #: Each cell's own, by its name (`Layered.against_brep`); the part's figures the most.
+    cells: dict[str, RingsCheck] = field(default_factory=dict)
+    #: The cells it's of, where they're held within their regions, not over the whole layer,
+    #: and how far past them, in mm (`Layered.place`).
+    within: str | None = None
+    reach_mm: float | None = None
+    #: Where along the part's layers, in its own axes, its farthest was, in mm, and which
+    #: side read no core there where the other did, if one did (`_Held`).
+    at_mm: float | None = None
+    one_sided: str | None = None
 
     def fails(self) -> str | None:
-        """Why its rings aren't the B-rep's, or None where they are or it isn't checked."""
+        """Why its rings aren't the B-rep's, or None where they are or it isn't checked: a
+        cell's own, where one's rings aren't."""
         if self.unchecked is not None:
             return None
+        for cell in self.cells.values():
+            if cell is not self and cell.fails() is not None:
+                return cell.fails()
+        if self.within is not None and self.layers == 0:
+            return (f"its layers' core rings for {self.within}'s settings were held to OCCT's "
+                    "on its B-rep at no layer, as no layer read for them holds it, and a cell's "
+                    "rings are held where they're read")
         if self.farthest_mm > RINGS_FARTHEST_MM or self.area_of_bound > 1:
-            return (f"its layers' core rings, read from the mesh Orca slices, are "
+            where = (f" for {self.within}'s settings, within it and {self.reach_mm:g} mm round "
+                     "it," if self.within is not None and self.reach_mm is not None else "")
+            return (f"its layers' core rings{where} read from the mesh Orca slices, are "
                     f"{self.farthest_mm:.3f} mm from OCCT's on its B-rep at their farthest and "
                     f"their areas {self.area_of_bound:.2f} of what a gap of "
                     f"{RINGS_FARTHEST_MM:g} mm all round would make apart "
                     f"({self.apart_mm:.4f} mm on the mean, {self.area_pct:.2f}% apart in area), "
-                    f"over {self.layers} layers, past {RINGS_FARTHEST_MM:g} mm and 1")
+                    f"over {self.layers} layers, past {RINGS_FARTHEST_MM:g} mm and 1"
+                    + (f"; the farthest at {self.at_mm:g} mm along its layers"
+                       if self.at_mm is not None else "")
+                    + (f", where {self.one_sided}" if self.one_sided else ""))
         return None
+
+
+@dataclass
+class _Held:
+    """One cell's rings held to OCCT's, layer by layer (`Layered.against_brep`)."""
+
+    layers: int = 0
+    farthest: float = 0.0
+    area: float = 0.0
+    apart: float = 0.0
+    bound: float = 0.0
+    #: Where along the part's layers its farthest was, in mm, and which side read no core
+    #: there where the other did, if one did.
+    at: float | None = None
+    one_sided: str | None = None
+
+    def add(self, ours: Any, theirs: Any, place: Any | None, at: float | None = None) -> None:
+        """A layer's, `at` along the part's layers: its rings as GEOS reads them, `ours`, and
+        OCCT's, `theirs`, within `place`, or the whole layer where it's None. Within a place
+        each side's own outline there is held to the other's whole outline, as over the whole
+        layer, its farthest point from it (`_farthest`): never the place's edge, where both are
+        cut alike, nor a core's edge the place's edge falls between, one side's just in it and
+        the other's just out, which read one side as having core there and the other none, so
+        infinitely apart (the real part on mqucifer/print-shop#443). Their areas within it are
+        held to what the gap all round OCCT's outline there would make, or the mesh's where
+        OCCT's has none there; and where neither has an outline there, to the same area."""
+        self.layers += 1
+        if place is None:
+            mine, other = ours.boundary, theirs.boundary
+            inside, theirs_in = ours, theirs
+        else:
+            mine = ours.boundary.intersection(place)
+            other = theirs.boundary.intersection(place)
+            inside, theirs_in = ours.intersection(place), theirs.intersection(place)
+        if inside.is_empty and theirs_in.is_empty:
+            return
+        # Each side's farthest from the other's whole outline: none at all is infinitely far.
+        farthest = max(_farthest(mine, theirs.boundary), _farthest(other, ours.boundary))
+        if ours.is_empty != theirs.is_empty:
+            farthest = float("inf")
+        if farthest > self.farthest:
+            self.farthest, self.at = farthest, at
+            self.one_sided = ("OCCT reads no core there and the mesh does" if theirs.is_empty
+                              and not ours.is_empty else "the mesh reads no core there and "
+                              "OCCT does" if ours.is_empty and not theirs.is_empty else None)
+        apart = abs(float(inside.area) - float(theirs_in.area))
+        self.area = max(self.area, apart / max(inside.area, theirs_in.area, 1e-12) * 100)
+        length = max(mine.length, other.length)
+        self.apart = max(self.apart, float(inside.symmetric_difference(theirs_in).area)
+                         / max(length, 1e-9))
+        outline = float(other.length) if other.length > 0 else float(mine.length)
+        if outline > 0:
+            self.bound = max(self.bound, apart / (outline * RINGS_FARTHEST_MM))
+        elif apart > slices.SLIVER_MM2:
+            # Neither outline there, their areas apart: one fills the place, the other's empty.
+            self.bound = float("inf")
+
+    def check(self, within: str | None, reach: float | None) -> RingsCheck:
+        return RingsCheck(self.layers, self.farthest, self.area, None, self.apart, self.bound,
+                          within=within, reach_mm=reach, at_mm=self.at,
+                          one_sided=self.one_sided)
+
+
+#: How finely an outline is walked for its farthest point from another (`_farthest`), in mm:
+#: a quarter of `RINGS_FARTHEST_MM`, each point of it read within half that.
+FARTHEST_STEP_MM = 0.01
+
+
+def _farthest(lines: Any, other: Any) -> float:
+    """How far `lines`' farthest point is from `other`, in mm, `lines` walked every
+    `FARTHEST_STEP_MM`, each point to its nearest of `other`'s segments: 0 where `lines` is
+    nothing, and infinite where `other` is. Both ways round, two outlines' Hausdorff distance."""
+    import shapely
+
+    if lines.is_empty:
+        return 0.0
+    if other.is_empty:
+        return float("inf")
+    points = shapely.points(shapely.get_coordinates(shapely.segmentize(lines,
+                                                                       FARTHEST_STEP_MM)))
+    segments = []
+    for line in shapely.get_parts(other):
+        coords = shapely.get_coordinates(line)
+        if len(coords) >= 2:
+            segments.append(shapely.linestrings(np.stack([coords[:-1], coords[1:]], axis=1)))
+    if not segments:
+        return float("inf")
+    tree = shapely.STRtree(np.concatenate(segments))
+    _, apart = tree.query_nearest(points, return_distance=True, all_matches=False)
+    return float(apart.max())
+
+
+def reach_of(corners: np.ndarray, layers: int) -> float:
+    """How far past its section's middle in a layer an element reaches at most, in mm, by
+    their straight-sided `corners` `[e, 4, 3]` in the part's own axes: the farthest any two of
+    an element's corners are apart across its `layers`, which its section's span is within
+    (`exact`, `Layered.place`)."""
+    if not len(corners):
+        return 0.0
+    first, second = (a for a in range(3) if a != layers)
+    flat = corners[..., [first, second]]
+    found = 0.0
+    for i in range(4):
+        for j in range(i + 1, 4):
+            found = max(found, float(np.linalg.norm(flat[:, i] - flat[:, j], axis=1).max()))
+    return found
 
 
 def _shape_of(rings: list[np.ndarray]) -> Any:
