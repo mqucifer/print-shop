@@ -3511,11 +3511,22 @@ class _Model:
         """Which of `places` lie within reach of one of the part's inside corners, each its own
         (`corners.reach_of`), where the corner rule judges them (mqucifer/print-shop#407); a
         core's, `under_skin`, within that reach of the corner or of its skin's inner corner
-        line there (mqucifer/print-shop#468)."""
+        line there (mqucifer/print-shop#468), and within a quarter of the part's section
+        through it, as its layers hold the part (`corners.sections`, the operator's ruling on
+        mqucifer/print-shop#471)."""
         found = self.corners_of(part)
         if not found or not len(places):
             return np.zeros(len(places), dtype=bool)
-        return within_corners(places, found, under_skin)
+        inside: Callable[[np.ndarray], np.ndarray] | None = None
+        layered = self.cores.get(part.name) if under_skin else None
+        if layered is not None:
+            turn, at = part.matrix(), np.array(part.at, dtype=float)
+
+            def holds(points: np.ndarray, layered: Any = layered) -> np.ndarray:
+                return np.asarray(layered.holds((np.asarray(points) - at) @ turn), dtype=bool)
+
+            inside = holds
+        return within_corners(places, found, under_skin, inside)
 
     def _cornered(self, part: PartAt, strain: np.ndarray, places: np.ndarray) -> dict[str, Any]:
         """Strains at `places` read as `_judged` reads them, away from the part's sharp concave

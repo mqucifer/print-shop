@@ -403,6 +403,21 @@ def _laid(corner: corners.Corner, places: np.ndarray, normals: np.ndarray) -> co
 STEP_AT, STEP_TALL = 60.0, 6.0
 
 
+def _stepped_bar(points: np.ndarray) -> np.ndarray:
+    """Which of `points` are in the stepped bar."""
+    x, y, z = np.asarray(points, dtype=float).reshape(-1, 3).T
+    box = (x >= 0) & (x <= 120) & (y >= 0) & (y <= 20) & (z >= 0) & (z <= 10)
+    return np.asarray(box & ~((x > STEP_AT) & (z > STEP_TALL)))
+
+
+def _slotted_bar(points: np.ndarray) -> np.ndarray:
+    """Which of `points` are in the slotted bar: 120 x 20 x 20, its slot 4 mm wide from x 58
+    down to its floor at z 8."""
+    x, y, z = np.asarray(points, dtype=float).reshape(-1, 3).T
+    box = (x >= 0) & (x <= 120) & (y >= 0) & (y <= 20) & (z >= 0) & (z <= 20)
+    return np.asarray(box & ~((x > 58) & (x < 62) & (z > 8)))
+
+
 def _step(walls: float = WALLS, top: float = TOP) -> corners.Corner:
     edge = _edge(STEP_AT, STEP_TALL, corners.reach_of([10.0 - STEP_TALL, 120 - STEP_AT]))
     return _laid(edge, *_wedges(STEP_AT, STEP_TALL, X, walls, Z, top))
@@ -452,15 +467,16 @@ def test_a_core_just_under_the_skin_at_a_step_s_corner_is_the_corner_s() -> None
     step = _step()
     assert step.reach_mm == pytest.approx(1.0)
     assert corners.polyline_distance(UNDER[None], step.line)[0] > step.reach_mm
-    assert corners.within(UNDER[None], [step], under_skin=True).tolist() == [True]
-    assert corners.within(AWAY[None], [step], under_skin=True).tolist() == [False]
+    for inside in (None, _stepped_bar):
+        assert corners.within(UNDER[None], [step], True, inside).tolist() == [True]
+        assert corners.within(AWAY[None], [step], True, inside).tolist() == [False]
     assert corners.within(UNDER[None], [step]).tolist() == [False], "a skin's reach as before"
     # A core its layers put by the edge itself, within the reach of it and past the reach of
     # the inner corner line, is still the corner's, as it was (mqucifer/print-shop#449).
     by_edge = np.array([[STEP_AT + 0.5, 10, STEP_TALL - 0.8]])
     assert step.inner is not None
     assert corners.polyline_distance(by_edge, step.inner)[0] > step.reach_mm
-    assert corners.within(by_edge, [step], under_skin=True).tolist() == [True]
+    assert corners.within(by_edge, [step], True, _stepped_bar).tolist() == [True]
     # A corner with no reach reaches nothing, a core under its skin or not; and with no
     # wedge laid there, a core is reached from the edge, as a skin is.
     bare = _edge(STEP_AT, STEP_TALL, 1.0)
@@ -485,9 +501,9 @@ def test_a_slot_s_floor_s_middle_core_keeps_its_own_limit_however_thick_its_wall
         edge = _edge(at, floor, corners.reach_of([4.0, 12.0]))
         found.append(_laid(edge, *_wedges(at, floor, out, thick, Z, TOP)))
     middle = np.array([[60.0, 10, floor - TOP - 0.05]])
-    assert corners.within(middle, found, under_skin=True).tolist() == [False]
+    assert corners.within(middle, found, True, _slotted_bar).tolist() == [False]
     by = np.array([[58.0 - thick - 0.05, 10, floor - TOP - 0.05]])
-    assert corners.within(by, found, under_skin=True).tolist() == [True]
+    assert corners.within(by, found, True, _slotted_bar).tolist() == [True]
 
 
 def test_a_thin_tread_s_core_a_few_mm_along_keeps_its_own_limit() -> None:
@@ -497,26 +513,50 @@ def test_a_thin_tread_s_core_a_few_mm_along_keeps_its_own_limit() -> None:
     limit."""
     step = _step(walls=1.8, top=0.6)
     along = np.array([[STEP_AT + 3.0, 10, STEP_TALL - 0.6 - 0.05]])
-    assert corners.within(along, [step], under_skin=True).tolist() == [False]
+    assert corners.within(along, [step], True, _stepped_bar).tolist() == [False]
 
 
-@pytest.mark.parametrize(("arms", "reached"), [(20.0, True), (5.0, False)])
-def test_a_bracket_s_core_at_its_outer_corner_is_reached_as_its_inner_corner_reaches(
-    arms: float, reached: bool,
-) -> None:
-    """The cold review of mqucifer/print-shop#471: a 3 mm thick L-bracket, its skin 1 mm deep
-    each way. Its core's outer corner lies 2.83 mm from the edge and √2 mm from the skin's
-    inner corner line: within the 2 mm its inside corner reaches with arms 20 mm long, and out
-    of the 0.5 mm it reaches with arms 5 mm long, its inside faces 2 mm wide. A skin's figure
-    at the bracket's outer corner, 4.24 mm from the edge, is out of either."""
+@pytest.mark.parametrize("arms", [20.0, 5.0])
+def test_a_thin_bracket_s_core_at_its_outer_corner_keeps_its_own_limit(arms: float) -> None:
+    """The operator's ruling on mqucifer/print-shop#471: a 3 mm thick L-bracket, its skin 1 mm
+    deep each way. Its core's outer corner lies 2.83 mm from the edge and √2 mm from the skin's
+    inner corner line, within the 2 mm its inside corner reaches with arms 20 mm long; but the
+    bracket's section through it, its corner block across, is 2.83 mm, and a core's reach is a
+    quarter of that at most, so with neither arm length is it the corner's. A skin's figure at
+    the outer corner, 4.24 mm from the edge, is out of reach as before."""
+    def bracket(points: np.ndarray) -> np.ndarray:
+        x, y, z = np.asarray(points, dtype=float).reshape(-1, 3).T
+        span = (y >= 0) & (y <= 20) & (x >= -3) & (z >= -3)
+        return np.asarray(span & (((x <= 0) & (z <= arms - 3)) | ((z <= 0) & (x <= arms - 3))))
+
     edge = _laid(_edge(0.0, 0.0, corners.reach_of([arms - 3.0, arms - 3.0])),
                  *_wedges(0.0, 0.0, X, 1.0, Z, 1.0))
     outer = np.array([[-2.0, 10, -2.0]])
     assert corners.polyline_distance(outer, edge.line)[0] == pytest.approx(2 * math.sqrt(2))
     assert edge.inner is not None
     assert corners.polyline_distance(outer, edge.inner)[0] == pytest.approx(math.sqrt(2))
-    assert corners.within(outer, [edge], under_skin=True).tolist() == [reached]
+    across = corners.sections(outer, np.array([[0.0, 1, 0]]), bracket, 8.0)[0]
+    assert across == pytest.approx(2 * math.sqrt(2), abs=0.2)
+    assert corners.within(outer, [edge], True, bracket).tolist() == [False]
     assert corners.within(np.array([[-3.0, 10, -3.0]]), [edge]).tolist() == [False]
+    # Its core just under the skin at its inside corner, a quarter of its section from it,
+    # is: the 20 mm arms' corner reaches 0.7 mm of the inner corner there.
+    if arms == 20.0:
+        by = np.array([[-1.3, 10, -1.3]])
+        assert corners.within(by, [edge], True, bracket).tolist() == [True]
+
+
+def test_the_stepped_bar_s_core_by_its_edge_is_still_the_corner_s() -> None:
+    """The operator's ruling on mqucifer/print-shop#471: the stepped bar's section is thick, so
+    the cap changes nothing at its corner: its core the read put 0.46 mm from the edge, under
+    the tread's shells where they meet the riser's walls, is the corner's, its section through
+    it 4 times the reach and more."""
+    step = _step()
+    place = np.array([[59.554, 10, 5.889]])
+    assert corners.polyline_distance(place, step.line)[0] == pytest.approx(0.46, abs=0.01)
+    across = corners.sections(place, np.array([[0.0, 1, 0]]), _stepped_bar, 4.0)[0]
+    assert across >= 4 * step.reach_mm
+    assert corners.within(place, [step], True, _stepped_bar).tolist() == [True]
 
 
 def _stepped_model(monkeypatch: pytest.MonkeyPatch, laid: bool = True) -> Any:
@@ -528,9 +568,10 @@ def _stepped_model(monkeypatch: pytest.MonkeyPatch, laid: bool = True) -> Any:
                          np.zeros(count, dtype=int), np.full(count, TOP),
                          places[:, :3].mean(axis=1), normals, np.zeros(count))
     model: Any = object.__new__(load._Model)
-    model.assembly = SimpleNamespace(parts=[SimpleNamespace(name="bar")])
+    model.assembly = SimpleNamespace(parts=[SimpleNamespace(
+        name="bar", matrix=lambda: np.eye(3), at=[0.0, 0, 0])])
     model.solids = [None]
-    model.cores = {"bar": None}
+    model.cores = {"bar": SimpleNamespace(holds=_stepped_bar)}
     model.skin_layers = {"bar": layer} if laid else {}
     monkeypatch.setattr(load, "inside_corners", lambda solid: [
         _edge(STEP_AT, STEP_TALL, corners.reach_of([10.0 - STEP_TALL, 120 - STEP_AT]))])
