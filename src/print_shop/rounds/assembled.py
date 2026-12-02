@@ -338,6 +338,27 @@ def is_assembly(name: str) -> bool:
     return name.strip().lower().endswith(".json")
 
 
+def in_work(work: Path) -> dict[str, str]:
+    """Each assembly file in the run's working directory, by what it holds: a JSON file outside
+    what runs make, `scratch/` and `references/`, whose `parts` place at least one file, as
+    `done` reads one (mqucifer/print-shop#444). What it holds is its JSON read and written again
+    with its keys sorted, so a file written again the same, spaced otherwise, is the same. A JSON
+    file of readings, with no `parts` placing a file, isn't one."""
+    found: dict[str, str] = {}
+    for path in paths.walk_plain(work, skip_made=True):
+        name = path.as_posix()
+        if not is_assembly(name) or name.startswith(REFERENCES):
+            continue
+        try:
+            data = json.loads(paths.read_bytes_inside(work, name).decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        entries = data.get("parts") if isinstance(data, dict) else None
+        if isinstance(entries, list) and _named(entries, name):
+            found[name] = sha(json.dumps(data, sort_keys=True).encode("utf-8"))
+    return found
+
+
 # What's said
 
 

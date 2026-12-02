@@ -131,6 +131,21 @@ AGAIN_TRIES = 6
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 #: A compaction's note when no check's latest try fails: it opens as the failing list does.
 NOTHING_FAILING = "Compacted. No check's latest try fails."
+#: Every compaction's note says it (mqucifer/print-shop#444): a design run's readings were printed
+#: and lost to compaction, and it wrote the same measuring script again, several times over.
+KEEP_MEASURED = (
+    "Earlier replies, and the figures they printed, are gone from above. Keep what you measure in "
+    "a file in your work folder, such as `measured.md`: each figure, what read it and on which "
+    "files, added as you read it. Read that file before measuring anything again, rather than "
+    "writing the same check again."
+)
+#: Said once to an assembly run with no needs settled by `Limits.assembly_needs_by` calls
+#: (mqucifer/print-shop#444).
+ASSEMBLY_NEEDS = (
+    "{n} calls in, this assembly run has no needs settled. The request says what they are: set "
+    "them now, {how}, before measuring further. Each need's check is what the measuring is for, "
+    "so measure against it, and keep what you read in a file in your work folder."
+)
 #: What a person said that the compaction note names, as the model's told it.
 SAID_KINDS = {
     "note": "note",
@@ -343,6 +358,13 @@ class State:
     progress_at: int = 0
     progress_key: str = ""
     progress_files: dict[str, list[Any]] = field(default_factory=dict)
+    # Each assembly file as it stood, by what it holds (`assembled.in_work`): an assembly run's
+    # part is its assembly file, so one written with new contents is progress
+    # (mqucifer/print-shop#444). None for a run from before this, kept from its next load.
+    progress_assemblies: dict[str, str] | None = None
+    # The call an assembly run with no needs settled was told to set them, 0 if never: it's said
+    # once (`Limits.assembly_needs_by`, mqucifer/print-shop#444).
+    needs_nudged: int = 0
 
 
 def repository_version() -> tuple[str, bool]:
@@ -854,7 +876,7 @@ class Run:
             run.session.limits = run.limits
         run.tools.use(run.toolset)
         run.session.restore()
-        if not run.state.progress_files:
+        if not run.state.progress_files or run.state.progress_assemblies is None:
             run._progress_seed()
         run._read_window()
         # What the ledger hasn't got yet: an older run's, or what a killed process didn't reach.
@@ -2333,6 +2355,10 @@ class Run:
             if building is not None:
                 lines.append(building[0])
                 more["intake_nudge"] = building[1]
+        needless = self._needless(name)
+        if needless is not None:
+            lines.append(needless[0])
+            more["assembly_needs"] = needless[1]
         if self.state.reopened and (name == "bench" or ran):
             lines.append(stuck.REOPENED)
             said["reopened"] = True
@@ -2411,6 +2437,26 @@ class Run:
         }
         return said, detail
 
+    def _needless(self, name: Any) -> tuple[str, dict[str, Any]] | None:
+        """What a reply leads with, once, when an assembly run has no needs settled by
+        `Limits.assembly_needs_by` calls: to set them from the request before measuring further
+        (mqucifer/print-shop#444). An assembly run's needs are known from its request, and a
+        design run measured for over a hundred calls first, its readings then lost to compaction.
+        It's a line in a reply, and refuses nothing; a tool that is the next step isn't told to
+        take it."""
+        limit = self.limits.assembly_needs_by
+        n = self.session.requests
+        if limit < 1 or n < limit or self.state.needs_nudged or self.state.needs:
+            return None
+        if name in ("breakdown", "needs", "ask", "send_ask", "questions", "blocked"):
+            return None
+        if self._assembly_run_by() is None:
+            return None
+        self.state.needs_nudged = n
+        self.save()
+        how = "with `needs`" if self.state.breakdowns else "with `breakdown` and then `needs`"
+        return ASSEMBLY_NEEDS.format(n=n, how=how), {"at_call": n, "by": limit}
+
     def _circled(self, n: int, judged: Judged) -> dict[str, Any] | None:
         """Why call `n` counts as one that went round in circles, or None."""
         recorder = self.recorder
@@ -2443,10 +2489,11 @@ class Run:
         since = [n for n in self.session.compacted_before if n > self.state.progress_at]
         if many < 1 or len(since) < many:
             return None
+        written = " or assembly file written" if self._assembly_run_by() else " written"
         why = (
             f"{len(since)} compactions in a row, before calls "
             f"{', '.join(str(n) for n in since)}, came with no progress since call "
-            f"{self.state.progress_at}: no part file written, no need settled or changed, no "
+            f"{self.state.progress_at}: no part file{written}, no need settled or changed, no "
             "stop sent or answered and no `done` with new arguments. Each compaction loses what "
             "was read since the last, so the run goes round re-reading instead of working"
         )
@@ -2463,18 +2510,22 @@ class Run:
         )
 
     def _progress_seed(self) -> None:
-        """The part files as they stand, so only a later change is progress: at the start, and
-        at a load of a run from before this, which has none kept."""
+        """The part files and the assembly files as they stand, so only a later change is
+        progress: at the start, and at a load of a run from before this, which has none kept."""
         self.state.progress_files = descriptions.seen(
             {}, descriptions.geometry(self.work), self.session.requests
         )
+        self.state.progress_assemblies = assembled.in_work(self.work)
 
     def progress(self, name: Any) -> None:
         """Whether the call just made made progress, for `thrashing`: a part file written (by
         what it holds, read after each `write`, `edit`, `run` and `bench`), a need settled or
-        changed, or a stop sent. Re-reading files, listing and restating aren't progress. `done`
-        with new arguments is marked in `done`, and a resume in `resume`. Lead calls it after
-        every tool."""
+        changed, or a stop sent. An assembly run's part is its assembly file, so for one an
+        assembly file written with new contents is progress too (mqucifer/print-shop#444): a
+        design run rewrote its assembly files between compactions and was ended `thrashing`, as
+        only a STEP, STL or BREP file counted. Re-reading files, listing and restating aren't
+        progress. `done` with new arguments is marked in `done`, and a resume in `resume`. Lead
+        calls it after every tool."""
         n = self.session.requests
         moved = False
         key = json.dumps(
@@ -2491,6 +2542,15 @@ class Run:
             if seen != before:
                 self.state.progress_files = seen
                 moved = moved or any(one[1] == n for one in seen.values())
+            # Tracked on every run, so a run that becomes an assembly run by its breakdown
+            # doesn't count its assembly file as new; progress only on an assembly run's.
+            was = self.state.progress_assemblies or {}
+            now_assemblies = assembled.in_work(self.work)
+            if now_assemblies != self.state.progress_assemblies:
+                self.state.progress_assemblies = now_assemblies
+                self.save()
+                written = any(was.get(one) != sha for one, sha in now_assemblies.items())
+                moved = moved or (written and self._assembly_run_by() is not None)
         if moved and self.state.progress_at != n:
             self.state.progress_at = n
             self.save()
@@ -2683,6 +2743,8 @@ class Run:
             # Each fault that stands, and never a suggestion (mqucifer/print-shop#175).
             faults.standing_said(self._faults()),
             facts.block(self._facts(), facts.NONE_YET),
+            # Measurements kept in a file, not measured again (mqucifer/print-shop#444).
+            KEEP_MEASURED,
             self._open_needs_said(),
             self._stops_said(),
             self._last_said(),

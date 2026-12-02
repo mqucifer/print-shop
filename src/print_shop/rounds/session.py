@@ -239,6 +239,11 @@ class Limits:
     # operator's count, many past runs, approved ones among them, compacted often while they
     # built.
     thrash_compactions: int = 3
+    # An assembly run with no needs settled by this call is told once, in a reply, to set them
+    # from the request before it measures further (mqucifer/print-shop#444): its needs are known
+    # from the request, and a design run measured for over a hundred calls before setting any.
+    # 0 is never.
+    assembly_needs_by: int = 40
     # New conversations from the record, each after one that wouldn't fit.
     restarts: int = 50
     # A failed call is tried this many times more before the run ends on it.
