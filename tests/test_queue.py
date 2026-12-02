@@ -901,12 +901,32 @@ def test_a_slice_past_its_limit_stops_saying_so_and_is_retried(shop: Shop) -> No
             line = queue.lines()[0]
             assert line.step == ("STOPPED: its slice took over 0 s: `retry 1` prepares it again, "
                                  "with what you gave it, or `remove 1`")
-            assert any(s.startswith("Stopped: hung.stl") for s in queue.said())
+            assert line.stopped == "its slice took over 0 s", "why alone, for the phone (#476)"
+            assert any(s.startswith("Stopped: hung.stl") and "`retry 1`" in s
+                       for s in queue.said())
             slow.clear()
             queue._slice_limit_s = 3600.0
             assert queue.retry(job_id) == ""
             shop.ready(queue, job_id)
     assert queue.retry(job_id) == "it hasn't stopped"
+
+
+def test_a_job_stopped_before_says_its_number_now_and_keeps_why_alone(
+    shop: Shop, running: tuple[Daemon, PrintQueue],
+) -> None:
+    """A job stopped before mqucifer/print-shop#476 kept the terminal's commands in its note,
+    with its number then: its line says them by its number now, and why is kept alone."""
+    _, queue = running
+    ahead = queue.add([Adding(shop.part("ahead"))])[0][0]
+    shop.ready(queue, ahead)
+    job_id = queue.add([Adding(shop.part("stuck"))])[0][0]
+    shop.ready(queue, job_id)
+    queue._jobs.at(job_id, Waits.STOPPED, "its slice took over 1 h: `retry 4` prepares it again, "
+                   "with what you gave it, or `remove 4`")
+    line = next(li for li in queue.lines() if li.job.job_id == job_id)
+    assert line.stopped == "its slice took over 1 h"
+    assert line.step == ("STOPPED: its slice took over 1 h: `retry 2` prepares it again, with "
+                         "what you gave it, or `remove 2`")
 
 
 def test_a_job_moved_in_colour_while_at_its_review_names_the_new_spool_once_ready(

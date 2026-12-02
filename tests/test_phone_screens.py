@@ -11,6 +11,8 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -20,17 +22,21 @@ from typing import Any
 
 import pytest
 
+from print_shop.core.state import SliceResult
 from print_shop.inventory import Pick
 from print_shop.ledger import Ledger
 from print_shop.orchestrator.daemon import Daemon
 from print_shop.orchestrator.kept import Waits
-from print_shop.orchestrator.print_queue import Adding, PrintQueue
+from print_shop.orchestrator.print_queue import Adding, Need, Preparing, PrintQueue
 from print_shop.phone import server as server_module
 from print_shop.phone.confirm import Confirms
 from print_shop.phone.phones import Phones
 from print_shop.phone.routes import ARMS, ROUTES
 from print_shop.phone.server import handler_for
+from print_shop.phone.shop import READING
 from print_shop.phone.shop import Shop as PhoneShop
+from print_shop.setup import Proposer
+from print_shop.setup.intake import Answer
 from print_shop.setup.pauses import PauseFor
 from print_shop.setup.proposal import Change, Source
 from print_shop.setup.reading import (
@@ -41,6 +47,8 @@ from print_shop.setup.reading import (
     SeamReading,
     SliceReading,
 )
+from print_shop.slicer.orca import SlicerProfiles
+from print_shop.slicer.store import Store
 from tests.test_ledger import record
 from tests.test_phone_start import (
     AWAY,
@@ -55,6 +63,8 @@ from tests.test_phone_start import (
 )
 from tests.test_queue import Shop as QueueShop
 from tests.test_queue import wait_until
+from tests.test_review import _model
+from tests.test_waits_for_you import _top_question
 
 #: Over plain HTTP and over HTTPS (mqucifer/print-shop#312).
 pytestmark = pytest.mark.usefixtures("phone_scheme")
@@ -166,7 +176,7 @@ def test_no_route_but_starts_confirm_reaches_the_gate(page: Page) -> None:
         reply = phone.get(path) if method == "GET" else phone.post(path, form)
         assert reply.status < 500, (method, path, reply.body)
         assert page.starts.calls == [], f"{method} {path} reached the gate"
-    for verb in ("release", "first", "remove"):
+    for verb in ("release", "first", "retry", "remove"):
         phone.post(f"/job/{job_id}/{verb}", form)
         assert page.starts.calls == []
     assert phone.start(confirm).status == 200
@@ -274,6 +284,88 @@ def test_remove_asks_once(page: Page) -> None:
     assert done.status == 303 and done.header("Location") == "/"
     wait_until(lambda: page.queue.find(job_id[:8]) is None)
     assert page.made.waits(job_id) is None
+
+
+def _no_terminal_command(raw: str) -> None:
+    """What the phone shows names its own buttons, never a command typed at the terminal."""
+    assert "`" not in raw and "<code>" not in raw, raw
+    for typed in ("retry 1", "remove 1", "go 1"):
+        assert typed not in raw, typed
+
+
+def test_a_stopped_job_is_retried_on_the_phone_in_its_own_words(page: Page) -> None:
+    """A job stopped past the slice's limit says why on the phone, names Retry and Remove, not the
+    terminal's `retry 1`, and Retry prepares it again, as the terminal's does
+    (mqucifer/print-shop#476)."""
+    slow = threading.Event()
+    slow.set()
+    real = page.made.slicer
+
+    def slicer(stl_path: Path | str, profiles: SlicerProfiles,
+               outdir: Path | str) -> SliceResult:
+        if slow.is_set():
+            time.sleep(1.5)
+        return real(stl_path, profiles, outdir)
+
+    page.queue._slice_limit_s = 0.5
+    page.queue._preparing = Preparing(slicer=slicer,
+                                      proposer=Proposer(ask=_model, ask_questions=_top_question),
+                                      store=Store(page.made.store))
+    job_id = page.queue.add([Adding(page.made.part("hung"))])[0][0]
+    for _ in range(2):  # print-shop's two, then the model's: then it slices
+        asked = page.made.need(page.queue, job_id, Need.QUESTIONS)
+        page.queue.give(job_id, [Answer(choice=0)] * len(asked.questions))
+        wait_until(lambda a=asked: page.queue.asked(job_id) is not a)  # type: ignore[misc]
+    wait_until(lambda: page.made.waits(job_id) is Waits.STOPPED)
+    assert "`retry 1`" in page.queue.lines()[0].step, "the terminal keeps its own words"
+    phone = page.phone()
+    main = phone.get("/")
+    assert ("Stopped: its slice took over 0 s. Retry prepares it again, with what you gave it, "
+            "or Remove takes it out of the queue.") in main.body
+    _no_terminal_command(main.raw)
+    shown = phone.get(f"/job/{job_id}")
+    assert "Stopped: its slice took over 0 s. Retry" in shown.body
+    assert f'action="/job/{job_id}/retry"' in shown.raw and ">Retry</button>" in shown.raw
+    assert f'href="/job/{job_id}/remove"' in shown.raw
+    _no_terminal_command(shown.raw)
+    slow.clear()
+    page.queue._slice_limit_s = 3600.0
+    retried = press(phone, f"/job/{job_id}/retry")
+    assert retried.status == 303 and retried.header("Location") == f"/job/{job_id}?said=retry"
+    assert "Being prepared again" in phone.get(f"/job/{job_id}?said=retry").body
+    page.made.ready(page.queue, job_id)
+    again = press(phone, f"/job/{job_id}/retry")
+    assert again.status == 409 and "it hasn't stopped" in again.body
+
+
+def test_go_is_offered_on_a_jobs_page_while_the_model_reads(page: Page) -> None:
+    """The terminal's line names `go 1` while the model reads with nothing asked: the job's page
+    offers it as a button, in its own words (mqucifer/print-shop#476)."""
+    held = threading.Event()
+
+    def slow_questions(system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
+        held.wait(30.0)
+        return _top_question(system, user, schema)
+
+    page.queue._preparing = Preparing(
+        slicer=page.made.slicer, proposer=Proposer(ask=_model, ask_questions=slow_questions),
+        store=Store(page.made.store))
+    try:
+        job_id = page.queue.add([Adding(page.made.part("slow"))])[0][0]
+        asked = page.made.need(page.queue, job_id, Need.QUESTIONS)
+        page.queue.give(job_id, [Answer(choice=0)] * len(asked.questions))
+        wait_until(lambda: page.queue.lines()[0].reading is not None)
+        assert "`go 1`" in page.queue.lines()[0].step, "the terminal keeps its own words"
+        phone = page.phone()
+        shown = phone.get(f"/job/{job_id}")
+        assert "The model is still reading it for questions of its own" in shown.body
+        assert f'action="/job/{job_id}/go"' in shown.raw and "Go on without them" in shown.raw
+        _no_terminal_command(shown.raw)
+        went = phone.post(f"/job/{job_id}/go", {"since": READING})
+        assert went.status == 303 and went.header("Location") == f"/job/{job_id}?said=go"
+        page.made.need(page.queue, job_id, Need.REVIEW)
+    finally:
+        held.set()
 
 
 def test_a_job_that_needs_you_says_where_to_answer_it(page: Page) -> None:

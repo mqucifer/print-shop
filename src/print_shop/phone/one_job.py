@@ -325,6 +325,9 @@ class OneJob:
     def remove(self, job_id: str) -> str:
         return QUEUES_ALONE
 
+    def retry(self, job_id: str) -> str:
+        return QUEUES_ALONE
+
     def move(self, job_id: str, spool_id: int) -> list[str] | str:
         return QUEUES_ALONE
 

@@ -92,7 +92,7 @@ from print_shop.phone.screens import (
     run_page,
     runs_page,
 )
-from print_shop.phone.shop import AlsoDiffers, LoadAsk, Shop
+from print_shop.phone.shop import READING, AlsoDiffers, LoadAsk, Shop
 from print_shop.phone.slice import slice_page
 from print_shop.phone.tls import Certificate, CertificateRefused, ended, serving
 from print_shop.setup.intake import NOTES_PROMPT, first_number
@@ -191,7 +191,9 @@ _DONE = {
          "moved": "Moved to the spool you picked. Another material goes back to its review, "
                   "with your answers kept.","hold": "Held: it's never offered until you let it go.",
          "release": "Let go: it's offered in its turn.",
-         "first": "First in the queue now."}
+         "first": "First in the queue now.",
+         "retry": "Being prepared again, with what you gave it.",
+         "go": "Going on without the model's questions."}
 
 #: The sign-in's cookie.
 COOKIE = "ps_phone"
@@ -607,7 +609,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(remove_page(line))
 
     def _r_act(self, held: dict[str, str], form: dict[str, str]) -> None:
-        """Hold, Let go, First and Remove: the queue's own, as `queue>` does them."""
+        """Hold, Let go, First, Remove and Retry: the queue's own, as `queue>` does them."""
         line = self._job_line(held)
         if line is None or self.shop is None:
             return
@@ -829,14 +831,16 @@ class _Handler(BaseHTTPRequestHandler):
         if line is None or self.shop is None:
             return
         phone, _ = self._signed_in()
-        why = self.shop.go(line.job.job_id, form.get("since", ""),
-                           phone.name if phone is not None else "")
+        since = form.get("since", "")
+        why = self.shop.go(line.job.job_id, since, phone.name if phone is not None else "")
+        # From the job's own page, back to it; from the questions, back to them.
+        back, words = ((f"/job/{line.job.job_id}", "Back to the job") if since == READING
+                       else (f"/job/{line.job.job_id}/questions", "Back to the questions"))
         if why:
             return self._send(message_page("Not done", f"{why[:1].upper()}{why[1:]}.",
-                                           back_to=f"/job/{line.job.job_id}/questions",
-                                           back_words="Back to the questions"),
+                                           back_to=back, back_words=words),
                               code=HTTPStatus.CONFLICT)
-        self._see_other(f"/job/{line.job.job_id}/questions")
+        self._see_other(f"{back}?said=go" if since == READING else back)
 
     def _r_review(self, held: dict[str, str], query: str) -> None:
         found = self._need(held, (Need.REVIEW,))

@@ -4,7 +4,7 @@ The page has no logic of its own: each screen reads what the terminal reads, and
 calls the action the terminal's command calls.
 
 - **The queue** is the run's `PrintQueue`, the one `queue>` drives: its lines, its sends, and
-  `hold`, `first` and `remove`.
+  `hold`, `first`, `remove`, `retry` and `go`.
 - **The ledger and the stock** are read-only for each view (`Ledger.read_only`, SQLite's
   `mode=ro`), as the desk reads them.
 - **An outcome is recorded by the card's own Record** (`Daemon.record_outcome`), so the card
@@ -49,8 +49,8 @@ from print_shop.setup.screen import Moved, what_moved
 from print_shop.setup.waiting import cli_waiting
 
 __all__ = [
-    "LOOK_AGAIN", "AlsoDiffers", "Daemonish", "LoadAsk", "NowPrinting", "Queued", "Queueish",
-    "ReadyGroup", "ReadyRow", "Shop", "ToRecord", "spool_words",
+    "LOOK_AGAIN", "READING", "AlsoDiffers", "Daemonish", "LoadAsk", "NowPrinting", "Queued",
+    "Queueish", "ReadyGroup", "ReadyRow", "Shop", "ToRecord", "spool_words",
 ]
 
 logger = logging.getLogger(__name__)
@@ -77,6 +77,8 @@ class Queueish(Protocol):
     def first(self, job_id: str) -> str: ...
 
     def remove(self, job_id: str) -> str: ...
+
+    def retry(self, job_id: str) -> str: ...
 
     def move(self, job_id: str, spool_id: int) -> list[str] | str: ...
 
@@ -167,6 +169,9 @@ class LoadAsk:
     question: str
     changes: int
 
+
+#: The job's own page's Go: nothing was asked when it was shown, and the model still read it.
+READING = "reading"
 
 #: A load refused because the stock changed since the page was read.
 LOOK_AGAIN = ("what's on the printer was changed, said or seen otherwise since the page was "
@@ -349,8 +354,8 @@ class Shop:
     # -- the queue's actions --------------------------------------------------
 
     def act(self, verb: str, job_id: str) -> str:
-        """`hold`, `release`, `first` or `remove`, as `queue>` does them. Returns "" once done,
-        or why not."""
+        """`hold`, `release`, `first`, `remove` or `retry`, as `queue>` does them. Returns ""
+        once done, or why not."""
         if self.queue is None:
             return "the queue isn't running: start it at the Mac with `print_job.py --queue`"
         if verb == "hold":
@@ -361,6 +366,8 @@ class Shop:
             return self.queue.first(job_id)
         if verb == "remove":
             return self.queue.remove(job_id)
+        if verb == "retry":
+            return self.queue.retry(job_id)
         raise ValueError(verb)
 
     def move(self, job_id: str, spool_id: int) -> list[str] | str:
@@ -510,11 +517,14 @@ class Shop:
 
     def go(self, job_id: str, since: str, by: str = "") -> str:
         """On without the model's questions: the queue's own `go` (mqucifer/print-shop#208),
-        from the page of the questions there are now (`since`)."""
+        from the page of the questions there are now (`since`), or from the job's own page
+        while nothing is asked (`READING`, mqucifer/print-shop#476)."""
         asked = self.asked(job_id)
         if self.queue is None:
             return "the queue isn't running"
-        if asked is None or repr(asked.since) != since:
+        if since == READING and asked is not None:
+            return "it asks you something now: look again"
+        if since != READING and (asked is None or repr(asked.since) != since):
             return "that page is out of date: look again"
         if by:
             self.by[job_id] = by
