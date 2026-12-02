@@ -304,6 +304,11 @@ CREATE TABLE IF NOT EXISTS decisions (
     withdrawn_by TEXT,
     withdrawn_why TEXT,
     withdrawn_decision INTEGER,
+    -- An approval a tweak's approval took the place of (mqucifer/print-shop#451): when, that
+    -- decision, and the tweak. It stands, and isn't withdrawn.
+    superseded_at TEXT,
+    superseded_by INTEGER,
+    superseded_tweak INTEGER,
     FOREIGN KEY (run, approval) REFERENCES approvals(run, n)
 );
 CREATE TABLE IF NOT EXISTS standing (
@@ -807,6 +812,32 @@ CREATE TABLE IF NOT EXISTS assemblies (
     at TEXT NOT NULL,
     PRIMARY KEY (run, round)
 );
+CREATE TABLE IF NOT EXISTS tweaks (
+    -- A tweak of an approved part, changed in named regions only (mqucifer/print-shop#451): who
+    -- asked, what changes, the regions, the approval and its decision it starts from, each part
+    -- file as approved by what it holds, and the script. How it ended: `approved`, with the stop
+    -- and the decision that approved it and each file as approved then; or `dropped`, by whom
+    -- and why, the approval it started from standing as it was.
+    run TEXT NOT NULL REFERENCES runs(run),
+    n INTEGER NOT NULL,
+    asked_by TEXT NOT NULL,
+    asked_at TEXT NOT NULL,
+    at_call INTEGER NOT NULL,
+    change TEXT NOT NULL,
+    regions TEXT NOT NULL,
+    approval INTEGER NOT NULL,
+    decision INTEGER,
+    before_hashes TEXT NOT NULL,
+    script TEXT NOT NULL,
+    ended TEXT,
+    ended_at TEXT,
+    ended_by TEXT,
+    ended_why TEXT,
+    new_approval INTEGER,
+    new_decision INTEGER,
+    new_hashes TEXT,
+    PRIMARY KEY (run, n)
+);
 CREATE VIEW IF NOT EXISTS round_kinds AS
 SELECT r.run, r.round, c.phase,
        CASE WHEN p.round IS NULL THEN 'first'
@@ -863,6 +894,14 @@ ADDED = (
     ("decisions", "withdrawn_by", "TEXT"),
     ("decisions", "withdrawn_why", "TEXT"),
     ("decisions", "withdrawn_decision", "INTEGER"),
+    # An approval a tweak's approval took the place of (mqucifer/print-shop#451): when, the
+    # decision that approved the tweak, and the tweak. It isn't withdrawn: the part it approved
+    # stands, changed only inside the tweak's regions. A stop for approval asked in a tweak says
+    # which, what changed, its regions and each file's new hash.
+    ("decisions", "superseded_at", "TEXT"),
+    ("decisions", "superseded_by", "INTEGER"),
+    ("decisions", "superseded_tweak", "INTEGER"),
+    ("approvals", "tweak", "TEXT"),
     # The reasoning effort the run's alias sends, read through LiteLLM, or `unknown`, and how.
     ("runs", "reasoning_effort", "TEXT"),
     ("runs", "reasoning_effort_from", "TEXT"),
@@ -1426,6 +1465,7 @@ class DesignLedger:
             part_hashes=_json(facts["part_hashes"]),
             closing_model_said=facts["closing"],
             review=_json(facts.get("review")) if facts.get("review") else None,
+            tweak=_json(facts["tweak"]) if facts.get("tweak") else None,
         )
 
     def decided(self, run: str, approval: int | None, decision: str, by: str, note: str) -> int:
@@ -1452,6 +1492,52 @@ class DesignLedger:
             by,
             why,
             sent_back,
+            decision,
+        )
+
+    def tweak_started(self, run: str, n: int, **facts: Any) -> None:
+        """A tweak of an approved part, as asked (mqucifer/print-shop#451)."""
+        self.add(
+            "tweaks",
+            run=run,
+            n=n,
+            asked_by=facts["by"],
+            asked_at=now(),
+            at_call=facts["at_call"],
+            change=facts["change"],
+            regions=_json(facts["regions"]),
+            approval=facts["approval"],
+            decision=facts.get("decision"),
+            before_hashes=_json(facts["before"]),
+            script=facts["script"],
+        )
+
+    def tweak_ended(self, run: str, n: int, ended: str, by: str, why: str = "",
+                    **facts: Any) -> None:  # fmt: skip
+        """How a tweak ended: approved, with its stop, decision and files, or dropped."""
+        self.change(
+            "UPDATE tweaks SET ended=?, ended_at=?, ended_by=?, ended_why=?, new_approval=?, "
+            "new_decision=?, new_hashes=? WHERE run=? AND n=? AND ended IS NULL",
+            ended,
+            now(),
+            by,
+            why or None,
+            facts.get("approval"),
+            facts.get("decision"),
+            _json(facts["hashes"]) if facts.get("hashes") is not None else None,
+            run,
+            n,
+        )
+
+    def superseded(self, decision: int, by_decision: int, tweak: int, at: str) -> None:
+        """An approval a tweak's approval took the place of: it stands, as history, and isn't
+        withdrawn (mqucifer/print-shop#451). Only one that stands is marked."""
+        self.change(
+            "UPDATE decisions SET superseded_at=?, superseded_by=?, superseded_tweak=? WHERE id=? "
+            "AND decision='approved' AND withdrawn_at IS NULL AND superseded_at IS NULL",
+            at,
+            by_decision,
+            tweak,
             decision,
         )
 

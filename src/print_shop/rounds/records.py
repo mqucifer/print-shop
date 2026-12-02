@@ -729,6 +729,13 @@ def read_back(
                 int(one["sent_back"]),
                 str(one["at"]),
             )
+    for one in state.get("superseded") or []:
+        # An approval a tweak's approval took the place of (mqucifer/print-shop#451), where its
+        # row doesn't say so yet.
+        if one.get("decision") is not None:
+            ledger.superseded(
+                int(one["decision"]), int(one["by_decision"]), int(one["tweak"]), str(one["at"])
+            )
     return {
         table: int(ledger.rows(f"SELECT COUNT(*) AS n FROM {table} WHERE run=?", name)[0]["n"])  # noqa: S608
         for table in TABLES

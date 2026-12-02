@@ -23,7 +23,12 @@ scripts/rounds.py resume NAME --approve --by WHO [--note FILE] [--study-limits F
 scripts/rounds.py resume NAME --send-back --by WHO --note FILE [--reopen-needs] [--fresh]
                                                                   a person's no, as a new round
 scripts/rounds.py resume NAME --close --by WHO --note FILE         ended without approval, then
-                                                                  the model's after-action review
+                                                                  the model's after-action review;
+                                                                  in a tweak, the tweak dropped
+scripts/rounds.py tweak NAME --change FILE --region [FILE:][NAME=]X0,Y0,Z0,X1,Y1,Z1... --by WHO
+                                                                  an approved part changed inside
+                                                                  the regions only, from its
+                                                                  approved files and script
 scripts/rounds.py status NAME                                       where it stands
 scripts/rounds.py stop NAME                                         stop before its next call
 scripts/rounds.py summary NAME                                      its figures, in summary.json
@@ -74,7 +79,7 @@ from types import FrameType
 
 import httpx
 
-from print_shop.rounds import after_action, lessons, records, replays, scores, standing
+from print_shop.rounds import after_action, lessons, records, replays, scores, standing, tweaks
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.run import (
     APPROVED,
@@ -513,6 +518,25 @@ def main() -> int:
         help="with --approve: the Sponsor's limits for the settings studies queued by it, as "
         "JSON (study.limits)",
     )
+    tweaking = sub.add_parser(
+        "tweak", help="an approved part changed inside named regions only (docs/rounds.md)"
+    )
+    tweaking.add_argument("name")
+    tweaking.add_argument(
+        "--change", type=Path, required=True, help="what changes, in words and figures"
+    )
+    tweaking.add_argument(
+        "--region",
+        dest="regions",
+        action="append",
+        required=True,
+        metavar=tweaks.FORM,
+        help="a box the part may change inside, in its files' own frame as the script stores "
+        "them, for one file where FILE: names it. Give it once for each region. Outside them, "
+        "every part file is held to its approved copy at `done`",
+    )
+    tweaking.add_argument("--by", required=True, help="who asked: sponsor, or stand-in: <who>")
+    tweaking.add_argument("--offer-memory", action="store_true", help=OFFER_MEMORY)
     sub.add_parser("status").add_argument("name")
     sub.add_parser("stop").add_argument("name")
     sub.add_parser("summary").add_argument("name")
@@ -634,6 +658,13 @@ def main() -> int:
                     raise Refused("a close needs --note FILE: the model's lessons start from it")
                 note = args.note.read_text(encoding="utf-8")
                 ending = Run.load(folder, _no_model).close(args.by, note)
+                if "tweak_dropped" in ending.said:
+                    print(
+                        f"tweak {ending.said['tweak_dropped']} dropped, by {args.by}: the work "
+                        f"folder is as approved, and approval {ending.said.get('approval')} "
+                        "stands. The ledger holds it, in `tweaks`."
+                    )
+                    return 0
                 was = ending.said["was"]["name"] or "not recorded as ended"
                 print(
                     f"closed without approval, by {args.by}: it was {was}. The ledger holds it, "
@@ -671,6 +702,12 @@ def main() -> int:
                 print(run.state.toolset_line, flush=True)
                 if args.right:
                     scores.keep_right(run.folder, args.right, run.ledger)
+            elif args.command == "tweak":
+                run = Run.load(folder, send)
+                (folder / "stop").unlink(missing_ok=True)
+                change = args.change.read_text(encoding="utf-8")
+                for line in run.tweak(args.by, change, args.regions):
+                    print(line, flush=True)
             else:
                 run = Run.load(folder, send)
                 (folder / "stop").unlink(missing_ok=True)
