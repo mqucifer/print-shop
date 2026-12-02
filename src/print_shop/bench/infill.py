@@ -52,6 +52,17 @@ from what density any test checks it (`set_by`, `checked_from`).
 **The second method** is the lines' figures themselves, beside each test (`checks`) and each
 bound (`bounds`), so every figure has its test and its lines' reading, with how far apart.
 
+**Below the published tests, provisional values** (`BELOW`, mqucifer/print-shop#473): the
+Sponsor, 2026-12-02, "I think we make the code changes with predictions to the lower values so
+they can be used in code. and I also run the tests to validate and tune the numbers in the near
+future". So rectilinear, grid and gyroid have rows from `LEAST` up to where their tests begin
+(`checked_from`), each extrapolated by the model's own scaling: its lines' s·ρ·E and ρ²·E at the
+density, held to the same least share any test reached, with the same strain share. Each is
+marked `PROVISIONAL` until the home test bed measures it, and a measured row takes its place with
+its own figures and its source, "home test bed, <date>" (`docs/bench.md` says how). A core in a
+row is `provisional`, or measured; one below its tests with no row is `unchecked`
+(`standing`).
+
 Plain Python and NumPy: the cae image reads it in `load`, and the tests in the first.
 """
 
@@ -188,8 +199,9 @@ BOUNDED_AS = {
 #: for a specimen printed flat, over its tensile modulus, 1.5 GPa: 3.13%, what the tests' shares
 #: of their plastic's strength over its modulus are taken of, in the layers' plane.
 YIELD_MPA = 47.0
-#: The least and most density read, in percent. Past what a pattern's tests and bounds reach
-#: (`checked_from`) the core is the lines' figures at the tests' share, which nothing checks.
+#: The least and most density read, in percent. Below what a pattern's tests and bounds reach
+#: (`checked_from`) the core is the lines' figures at its row's share (`BELOW`), provisional until
+#: the home test bed measures it; or, with no row, at the tests' share, which nothing checks.
 LEAST, MOST = 10.0, 60.0
 
 
@@ -339,6 +351,77 @@ def checked_from(pattern: str) -> float:
     return float(min(tested + [b["density_pct"] for b in bounds(pattern)]))
 
 
+#: What a row below the published tests rests on until the home test bed measures it: its
+#: figures extrapolated from the tests by the model's own scaling (mqucifer/print-shop#473).
+PROVISIONAL = ("provisional: extrapolated below the published tests, to be tuned by the home "
+               "test bed")
+
+
+@dataclass(frozen=True)
+class Below:
+    """A row of `BELOW`: a pattern's core from `density_pct` up to its next row, or to where its
+    published tests begin (`checked_from`), read by these figures in place of its tests'.
+
+    - `scale`: its stiffness as a share of its lines' own at that density (`lines_stiffness`),
+      as `scale` is for a published test;
+    - `strain_share`: the strain it takes as a share of its solid's, as `strain_share` is;
+    - `source`: `PROVISIONAL`, or where it was measured, "home test bed, <date>".
+    """
+
+    pattern: str
+    density_pct: float
+    scale: float
+    strain_share: float
+    source: str
+
+    @property
+    def provisional(self) -> bool:
+        return self.source == PROVISIONAL
+
+
+#: The rows below the published tests, by pattern and density (mqucifer/print-shop#473). Each
+#: provisional row is its pattern's tests' least share of its lines' stiffness, and the least
+#: strain share, held below them as the model's own scaling holds them, to four places: grid's,
+#: set by Ben hadj Hassine's grid at 40% and 45°, for rectilinear and grid; gyroid's, by its
+#: gyroid at 40% and 45° and at 50%, for gyroid (`set_by`). `tests/test_infill.py` holds each
+#: provisional row to that. To put a measured row in, replace its figures and its source with
+#: the home test bed's, "home test bed, <date>", as `docs/bench.md` says: one row, one change.
+BELOW: tuple[Below, ...] = (
+    Below("rectilinear", 10, 0.2183, 0.4810, PROVISIONAL),
+    Below("rectilinear", 15, 0.2183, 0.4810, PROVISIONAL),
+    Below("grid", 10, 0.2183, 0.4810, PROVISIONAL),
+    Below("grid", 15, 0.2183, 0.4810, PROVISIONAL),
+    Below("gyroid", 10, 0.3703, 0.5533, PROVISIONAL),
+    Below("gyroid", 15, 0.3703, 0.5533, PROVISIONAL),
+    Below("gyroid", 20, 0.3703, 0.5533, PROVISIONAL),
+    Below("gyroid", 25, 0.3703, 0.5533, PROVISIONAL),
+    Below("gyroid", 30, 0.3703, 0.5533, PROVISIONAL),
+    Below("gyroid", 35, 0.3703, 0.5533, PROVISIONAL),
+)
+
+
+def below(pattern: str, density_pct: float) -> Below | None:
+    """The row of `BELOW` a core reads by: its pattern's at the most density not over its own,
+    from `LEAST` up to where its published tests begin. None at or over that, below `LEAST`,
+    or for a pattern with no rows."""
+    if pattern not in LINES or not LEAST <= density_pct < checked_from(pattern):
+        return None
+    rows = [r for r in BELOW if r.pattern == pattern and r.density_pct <= density_pct]
+    return max(rows, key=lambda r: r.density_pct, default=None)
+
+
+def standing(pattern: str, density_pct: float) -> str:
+    """What a core's figures rest on: `published` from where its tests begin, `provisional` or
+    `measured` in a row of `BELOW`, and `unchecked` below its tests with no row: under
+    `LEAST`, or a pattern with no rows (mqucifer/print-shop#473)."""
+    if density_pct >= checked_from(pattern):
+        return "published"
+    row = below(pattern, density_pct)
+    if row is None:
+        return "unchecked"
+    return "provisional" if row.provisional else "measured"
+
+
 @dataclass(frozen=True)
 class Core:
     """A cell's core as `load` reads it: its pattern, density and angle, and the material's own
@@ -359,12 +442,19 @@ class Core:
         return TESTED_AS[self.pattern]
 
     @property
+    def row(self) -> Below | None:
+        """Its row below the published tests, where it's in one (`below`)."""
+        return below(self.pattern, self.density_pct)
+
+    @property
     def scale(self) -> float:
-        return scale(self.tested)
+        row = self.row
+        return row.scale if row is not None else scale(self.tested)
 
     @property
     def strain_share(self) -> float:
-        return strain_share(self.tested)
+        row = self.row
+        return row.strain_share if row is not None else strain_share(self.tested)
 
     @property
     def along_pct(self) -> float:
@@ -408,10 +498,22 @@ class Core:
         stiff_along = pulled(tensor, math.cos(along) * first + math.sin(along) * second)
         stiff_across = pulled(tensor, up)
         start = checked_from(self.pattern)
-        unchecked = self.density_pct < start
+        stands = standing(self.pattern, self.density_pct)
+        unchecked = stands == "unchecked"
+        row = self.row
         setter = set_by(self.tested)
         angle = ("its stiffest way" if setter["angle_deg"] is None
                  else f"{setter['angle_deg']:g}° to its lines")
+        by = (f"the least any test of {self.tested} reached: {setter['source']}'s "
+              f"{setter['material'].upper()} at {setter['density_pct']:g}%, pulled {angle}")
+        rests = ""
+        if unchecked:
+            rests = f"; below the {start:g}% the published tests reach, unchecked"
+        elif row is not None and row.provisional:
+            rests = (f"; below the {start:g}% the published tests reach, {PROVISIONAL} "
+                     f"(its row from {row.density_pct:g}%)")
+        elif row is not None:
+            by = f"measured from {row.density_pct:g}%, {row.source}"
         return {
             "pattern": self.pattern,
             "density_pct": self.density_pct,
@@ -422,17 +524,17 @@ class Core:
             "modulus_along_mpa": round(stiff_along, 2),
             "modulus_across_mpa": round(stiff_across, 2),
             "unchecked": unchecked,
+            "provisional": stands == "provisional",
+            "standing": stands,
             "checked_from_pct": start,
             "scale_set_by": {k: setter[k] for k in ("source", "material", "density_pct",
                                                      "angle_deg")},
+            "row": None if row is None else {"density_pct": row.density_pct,
+                                             "source": row.source},
             "said": (
                 f"{self.pattern} at {self.density_pct:g}%, {how}; {stiff_along:.0f} MPa along "
                 f"{self.angle_deg:g}° and {stiff_across:.0f} MPa across its layers, "
-                f"{100 * self.scale:.0f}% of its lines' own, the least any test of "
-                f"{self.tested} reached: {setter['source']}'s {setter['material'].upper()} at "
-                f"{setter['density_pct']:g}%, pulled {angle}"
-                + (f"; below the {start:g}% the published tests reach, unchecked" if unchecked
-                   else "")
+                f"{100 * self.scale:.0f}% of its lines' own, {by}{rests}"
             ),
         }
 

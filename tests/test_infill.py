@@ -275,3 +275,97 @@ def test_a_core_is_read_at_its_own_nodes_never_averaged_with_its_skin_s() -> Non
     assert shared[1] > 1.9 * shared.mean()
     assert np.allclose(at[:, 4], 0.0), "the corner both share"
     assert len(NODES) == 10
+
+
+# --------------------------------------------------------------------------
+# Below the published tests: provisional rows (mqucifer/print-shop#473)
+# --------------------------------------------------------------------------
+
+
+def test_each_provisional_row_is_its_tests_share_held_below_them_by_the_model_s_scaling() -> None:
+    """Rectilinear, grid and gyroid have a row every 5% from `LEAST` up to where their tests
+    begin, each the least share of its lines' stiffness, and the least strain share, any test of
+    its tested pattern reached, to four places, and marked provisional. No other pattern has
+    one."""
+    assert {r.pattern for r in infill.BELOW} == {"rectilinear", "grid", "gyroid"}
+    for pattern in ("rectilinear", "grid", "gyroid"):
+        rows = [r for r in infill.BELOW if r.pattern == pattern]
+        start = infill.checked_from(pattern)
+        assert [r.density_pct for r in rows] == list(range(10, int(start), 5)), pattern
+        tested = infill.TESTED_AS[pattern]
+        for row in rows:
+            assert row.provisional and row.source == infill.PROVISIONAL
+            assert row.source == ("provisional: extrapolated below the published tests, to be "
+                                  "tuned by the home test bed")
+            assert row.scale == pytest.approx(infill.scale(tested), abs=5e-5)
+            assert row.strain_share == pytest.approx(infill.strain_share(tested), abs=5e-5)
+
+
+def test_a_15_percent_rectilinear_core_is_provisional_and_counted() -> None:
+    """Rectilinear at 15%, below the 20% its tests reach: read by its row from 15%, said
+    provisional, and not unchecked, so the study counts its margin. Its stiffness is its lines'
+    at that density at the row's share."""
+    found = core("rectilinear", 15)
+    said = found.said()
+    assert infill.standing("rectilinear", 15) == "provisional"
+    assert said["provisional"] and not said["unchecked"] and said["standing"] == "provisional"
+    assert said["row"] == {"density_pct": 15, "source": infill.PROVISIONAL}
+    assert said["said"].endswith(f"below the 20% the published tests reach, {infill.PROVISIONAL} "
+                                 "(its row from 15%)")
+    assert found.scale == 0.2183 and found.strain_share == 0.4810
+    assert np.allclose(found.stiffness(UP, FIRST, SECOND), 0.2183 * infill.lines_stiffness(
+        "rectilinear", 15, 0.0, PETG.modulus_mpa, PETG.poisson, UP, FIRST, SECOND))
+    # Between rows, the row at or under it: 17.5% reads by 15%'s, 12% by 10%'s.
+    assert infill.below("rectilinear", 17.5).density_pct == 15  # type: ignore[union-attr]
+    assert infill.below("rectilinear", 12).density_pct == 10  # type: ignore[union-attr]
+    assert infill.below("gyroid", 39).density_pct == 35  # type: ignore[union-attr]
+
+
+def test_a_core_under_10_percent_or_with_no_row_stays_unchecked() -> None:
+    """At 5%, under `LEAST`, no row reads it: unchecked, as before, and `load` refuses it
+    (`test_a_pattern_or_density_no_test_reads_is_refused`). Triangles and zigzag have no rows,
+    so at 15% they're unchecked too."""
+    low = infill.Core("rectilinear", 5.0, 0.0, PETG.modulus_mpa, PETG.poisson, PETG.across_pct)
+    said = low.said()
+    assert infill.standing("rectilinear", 5) == "unchecked" and infill.below("rectilinear", 5) \
+        is None
+    assert said["unchecked"] and not said["provisional"] and said["row"] is None
+    assert said["said"].endswith("below the 20% the published tests reach, unchecked")
+    assert low.scale == infill.scale("grid")
+    for pattern in ("triangles", "zigzag"):
+        assert infill.standing(pattern, 15) == "unchecked"
+        assert core(pattern, 15).said()["unchecked"]
+
+
+@pytest.mark.parametrize(("pattern", "density"), [("rectilinear", 20), ("grid", 20),
+                                                   ("grid", 40), ("gyroid", 40), ("gyroid", 60)])
+def test_a_core_at_its_published_tests_reads_as_before(pattern: str, density: float) -> None:
+    """From where its tests begin no row is read: its figures are its tests' least share, as
+    they were, and it says neither provisional nor unchecked."""
+    found = core(pattern, density)
+    said = found.said()
+    tested = infill.TESTED_AS[pattern]
+    assert infill.below(pattern, density) is None and said["standing"] == "published"
+    assert found.scale == infill.scale(tested)
+    assert found.strain_share == infill.strain_share(tested)
+    assert not said["unchecked"] and not said["provisional"] and said["row"] is None
+    assert "provisional" not in said["said"] and "unchecked" not in said["said"]
+
+
+def test_a_measured_row_takes_a_provisional_one_s_place_by_one_data_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The home test bed's row in place of 15% rectilinear's: its figures are read, its source
+    said, and it's neither provisional nor unchecked. The other rows stand."""
+    measured = infill.Below("rectilinear", 15, 0.25, 0.5, "home test bed, 2027-01-04")
+    monkeypatch.setattr(infill, "BELOW", tuple(
+        measured if (r.pattern, r.density_pct) == ("rectilinear", 15) else r
+        for r in infill.BELOW))
+    found = core("rectilinear", 15)
+    said = found.said()
+    assert found.scale == 0.25 and found.strain_share == 0.5
+    assert said["standing"] == "measured" and not said["provisional"] and not said["unchecked"]
+    assert "measured from 15%, home test bed, 2027-01-04" in said["said"]
+    assert "provisional" not in said["said"]
+    assert core("rectilinear", 10).said()["provisional"]
+    assert core("grid", 15).said()["provisional"]
