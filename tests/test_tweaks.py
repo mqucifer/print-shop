@@ -94,9 +94,27 @@ WIDENED: dict[str, Any] = {
         "added_mm3": 0.0,
         "added_at": None,
     },
+    "faces": {
+        "before": 12,
+        "after": 12,
+        "matched": 12,
+        "unmatched_before": 0,
+        "unmatched_after": 0,
+        "approved_unmatched": [],
+        "tweak_unmatched": [],
+    },
+    "edges": {
+        "before": 28,
+        "after": 28,
+        "matched": 28,
+        "unmatched_before": 0,
+        "unmatched_after": 0,
+        "approved_unmatched": [],
+        "tweak_unmatched": [],
+    },
     "points": {
-        "read_before": 263,
-        "read_after": 263,
+        "read_before": 533,
+        "read_after": 533,
         "off_after": 0,
         "off_before": 0,
         "approved_off_tweak": [],
@@ -104,13 +122,21 @@ WIDENED: dict[str, Any] = {
         "within_mm": 0.001,
     },
     "regions": [
+        # Open at the top: seen from above and along iso.
         {"name": "slot", "before_mm3": 1031.2, "after_mm3": 718.4, "removed_mm3": 312.8,
-         "added_mm3": 0.0},  # fmt: skip
+         "added_mm3": 0.0, "visible": {"top": True, "bottom": False, "front": False,
+                                       "side": False, "iso": True}},  # fmt: skip
     ],
 }
-#: The same read of a block as long as an apron, 400 mm: the slot is under a tenth of it, so a
-#: stop's whole views don't show it.
-LONG = {**WIDENED, "box": [[0.0, 0.0, 0.0], [400.0, 30.0, 20.0]]}
+#: The same read, its slot opening downward, as a seat on a part's underside: seen from below
+#: alone, so no view of the stop's (iso, top and front) sees it.
+LONG = {
+    **WIDENED,
+    "regions": [
+        {**WIDENED["regions"][0], "visible": {"top": False, "bottom": True, "front": False,
+                                              "side": False, "iso": False}},  # fmt: skip
+    ],
+}
 #: The same, with the hole at x 8 moved 1 mm along y, outside the region.
 MOVED = {
     **LONG,
@@ -137,10 +163,13 @@ class Bench(Answers):
     and the bench's `regions` helper answering each changed file with `read`, keeping each
     request it was given."""
 
-    def __init__(self, work: Path, read: dict[str, Any] | None = None) -> None:
+    def __init__(self, work: Path, read: dict[str, Any] | None = None,
+                 inside: float = 100.0) -> None:  # fmt: skip
         super().__init__(work)
         self.read = read or LONG
         self.regions: list[dict[str, Any]] = []
+        #: Each region's volume inside each file, of each file's 10,000 mm³, at a tweak's start.
+        self.inside = inside
 
     def python(self, script: str, where: Path | None = None, timeout: int | None = None) -> Ran:
         here = where or self.work
@@ -158,6 +187,17 @@ class Bench(Answers):
         if module == "regions":
             request = json.loads(args[0])
             assert where is not None
+            if "measure" in request:
+                measured = {
+                    one["name"]: {
+                        "volume_mm3": 10000.0,
+                        "regions": [{"name": r["name"], "inside_mm3": self.inside}
+                                    for r in one["regions"]],
+                    }
+                    for one in request["measure"]
+                    if (where / one["file"]).is_file()
+                }  # fmt: skip
+                return Ran(0, REGIONS_MARK + json.dumps({"measure": measured}), 0.1)
             for one in request["files"]:
                 assert (where / one["before"]).is_file() and (where / one["after"]).is_file()
             self.regions.append(request)
@@ -269,9 +309,10 @@ def test_a_tweak_that_widens_one_slot_passes_with_only_the_slot_changed(tmp_path
     assert f"Asked by the Sponsor, of approval 1: {WIDEN}" in reply
     assert (
         "- `block.step`: the same outside the regions: nothing removed or added there by volume "
-        "(their common 21698.628 mm³ of 21698.628), and 263 and 263 points of each one's faces "
-        "on the other's, within 0.001 mm"
+        "(their common 21698.628 mm³ of 21698.628), each of its 12 faces and 28 edges matched, "
+        "and 533 and 533 points of each one's faces and edges on its match, within 0.001 mm"
     ) in reply
+    assert "- `slot`: x 27 to 37, y 9 to 21, z 2 to 21, 1.0% of the part's volume" in reply
     assert "- `lid.step`: unchanged, by what it holds" in reply
     assert (
         "- `slot` in `block.step`: 1031.200 mm³ before, 718.400 after: 312.800 removed, 0.000 "
@@ -287,8 +328,8 @@ def test_a_tweak_that_widens_one_slot_passes_with_only_the_slot_changed(tmp_path
     assert "- kept as read at approval, none of their files changed: `lid-ok`" in reply
     assert "- read again: `block-ok` (it reads `block.step`, which changed)" in reply
     assert "- lid-ok, met: kept as read at round 1, approval 1: none of its files changed" in reply
-    # The pick saw the approved block, and its stop drew the whole part, where the slot is a
-    # small share of it: kept, said kept.
+    # The pick saw the approved block, and its stop drew the whole part from views that don't
+    # see the slot: kept, said kept.
     assert (
         "- `look`: its pick is kept: `block.step` changed only inside the tweak's `slot`, which "
         "its stop at ask 1 didn't show"
@@ -394,36 +435,87 @@ def test_a_pick_whose_stop_showed_the_region_is_asked_again(tmp_path: Path) -> N
     assert "- `seat`: its pick is asked again: the Sponsor picked A at ask 2" in reply
 
 
-def test_a_pick_whose_whole_views_drew_the_region_large_is_asked_again(tmp_path: Path) -> None:
-    """On the planted block, 40 mm long, the slot's region is 45% of it: drawn that large in
-    the whole views, the pick is asked again."""
+def test_a_pick_whose_whole_views_see_the_region_is_asked_again(tmp_path: Path) -> None:
+    """The planted block's slot opens at the top: the stop's top and iso views see it, however
+    small a share of the part it is."""
     run, _, _ = tweaked(approved(tmp_path, LOOK), CHANGE_BLOCK, TWEAKED, read=WIDENED)
     assert run.drive().name == "blocked"
     reply = last_done(run)["reply"]
     assert (
-        "(`block.step` changed inside `slot`, which its stop showed (`slot`: its whole views "
-        "(iso, top, front) drew it at 45% of the file's size, at least 10%): asked again)"
+        "(`block.step` changed inside `slot`, which its stop showed (`slot`: its whole iso, top "
+        "view(s) see it, unhidden by the part): asked again)"
     ) in reply
 
 
-def test_a_stop_shows_a_region_by_a_close_up_a_cut_or_a_large_share_of_its_views() -> None:
+def test_outside_the_regions_volume_is_held_to_a_figure_and_every_face_to_its_match() -> None:
+    """A fillet of a few hundredths of a mm³ on a large part: over the floor, whatever the part's
+    size; and one under it is still a face that matches none."""
+    fillet = {**LONG, "volume_mm3": 1e7, "outside": {**LONG["outside"], "removed_mm3": 0.0386}}
+    assert not tweaks.Compared("plate.step", fillet).same
+    assert tweaks.Compared("plate.step", {**fillet, "outside": LONG["outside"]}).same
+    under = {
+        **LONG,
+        "outside": {**LONG["outside"], "removed_mm3": 0.0005},
+        "faces": {**LONG["faces"], "unmatched_after": 1,
+                  "tweak_unmatched": [{"kind": "TORUS", "size": 0.1234, "at": [1, 2, 3]}]},
+    }  # fmt: skip
+    compared = tweaks.Compared("plate.step", under)
+    assert not compared.same
+    assert compared.where() == [
+        "`plate.step`: 1 of the tweak's faces outside the regions match none of the approved "
+        "part's, the first a torus face of 0.1234 mm² at (1, 2, 3)"
+    ]
+
+
+def test_a_stop_shows_a_region_by_a_close_up_a_cut_or_a_view_that_sees_it() -> None:
     slot = tweaks.region(SLOT, 1)
-    box = [[0, 0, 0], [400, 30, 20]]
     whole = tweaks.Shown(views=["iso", "top", "front"])
-    assert tweaks.showed(whole, slot, box) == ""
-    assert tweaks.showed(tweaks.Shown(views=["iso"], close=["5,5,5,2"]), slot, box) == ""
-    assert "close-up `30,10,3,4`" in tweaks.showed(tweaks.Shown(close=["30,10,3,4"]), slot, box)
-    assert "cut `z=10`" in tweaks.showed(tweaks.Shown(cuts=["z=10"]), slot, box)
-    assert tweaks.showed(tweaks.Shown(cuts=["z=10,x=0:20"]), slot, box) == ""
-    assert tweaks.showed(tweaks.Shown(cuts=["x=5"]), slot, box) == ""
+    hidden = {"top": False, "bottom": True, "front": False, "side": False, "iso": False}
+    assert tweaks.showed(whole, slot, hidden) == ""
+    assert tweaks.showed(tweaks.Shown(views=["bottom"]), slot, hidden) == (
+        "its whole bottom view(s) see it, unhidden by the part"
+    )
+    # What a view sees not read is taken as seen.
+    assert "its whole iso, top, front view(s)" in tweaks.showed(whole, slot, None)
+    assert "its whole top view(s)" in tweaks.showed(tweaks.Shown(views=["top"]), slot, {})
+    assert tweaks.showed(tweaks.Shown(close=["5,5,5,2"]), slot, hidden) == ""
+    assert "close-up `30,10,3,4`" in tweaks.showed(tweaks.Shown(close=["30,10,3,4"]), slot, hidden)
+    assert "cut `z=10`" in tweaks.showed(tweaks.Shown(cuts=["z=10"]), slot, hidden)
+    assert tweaks.showed(tweaks.Shown(cuts=["z=10,x=0:20"]), slot, hidden) == ""
+    assert tweaks.showed(tweaks.Shown(cuts=["x=5"]), slot, hidden) == ""
     plane = "at=30,15,10,normal=1,1,0"
-    assert "passes through" in tweaks.showed(tweaks.Shown(cuts=[plane]), slot, box)
-    # A region a large share of the file is in its whole views.
-    large = tweaks.region("big=0,0,0,300,30,20", 1)
-    assert "drew it at 75% of the file's size" in tweaks.showed(whole, large, box)
-    assert tweaks.showed(tweaks.Shown(known=False), slot, box) == (
+    assert "passes through" in tweaks.showed(tweaks.Shown(cuts=[plane]), slot, hidden)
+    assert tweaks.showed(tweaks.Shown(known=False), slot, hidden) == (
         "what its sheet drew wasn't kept"
     )
+
+
+def test_a_large_region_is_the_sponsor_s_alone_to_ask_for(tmp_path: Path) -> None:
+    """Of the part's 20,000 mm³, a region holding 3,500 is 17.5%, over the 15% a stand-in may
+    ask for; the Sponsor may, and the stop says its share."""
+    run = approved(tmp_path, LOOK)
+    again = Run.load(run.folder, Scripted(), sleep=lambda _: None)
+    boxed(again, Bench(again.work, inside=1750.0))
+    with pytest.raises(Refused) as refused:
+        again.tweak("stand-in: a Claude builder", WIDEN, [SLOT])
+    assert str(refused.value) == (
+        "`slot` is 17.5% of the part's volume, where a region holds at most 15% of it unless "
+        "the Sponsor asks for it: --by sponsor"
+    )
+    assert not (again.folder / "tweaks" / "1").exists()
+    assert again.state.tweak is None
+    again.tweak("sponsor", WIDEN, [SLOT])
+    kept = json.loads((again.folder / "tweaks" / "1" / "tweak.json").read_text())
+    assert kept["shares"] == {"slot": 0.175}
+    # A share that can't be read is the Sponsor's too.
+    other = approved(tmp_path / "other", LOOK)
+    third = Run.load(other.folder, Scripted(), sleep=lambda _: None)
+    box = Bench(third.work)
+    box.helper = lambda *a, **k: Ran(1, "it fell over\n", 0.1)  # type: ignore[method-assign]
+    boxed(third, box)
+    with pytest.raises(Refused, match="`slot`'s share of the part couldn't be read: the bench "
+                                      "exited 1: it fell over"):  # fmt: skip
+        third.tweak("stand-in: a Claude builder", WIDEN, [SLOT])
 
 
 def test_an_ask_from_before_it_kept_what_it_drew_is_read_from_its_call(tmp_path: Path) -> None:
@@ -546,17 +638,18 @@ def planted(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return found
 
 
-def held_in(planted: Path, where: Path, after: str) -> tweaks.Outside:
-    """`tweaks.compare` with the bench in its image: the approved block against `after`, outside
-    the slot's region."""
+def held_in(planted: Path, where: Path, after: str, before: str = "approved",
+            region: str = SLOT) -> tweaks.Outside:  # fmt: skip
+    """`tweaks.compare` with the bench in its image: the approved file `before` against `after`,
+    outside `region`."""
     (where / "before").mkdir(parents=True)
     (where / "judged").mkdir()
-    shutil.copy(planted / "approved.step", where / "before" / "block.step")
+    shutil.copy(planted / f"{before}.step", where / "before" / "block.step")
     shutil.copy(planted / f"{after}.step", where / "judged" / "block.step")
-    approved = (planted / "approved.step").read_bytes()
+    approved = (planted / f"{before}.step").read_bytes()
     hashes = {"block.step": paths.content_hash("block.step", approved)}
     left = paths.geometry_hashes(where / "judged")
-    regions = [tweaks.region(SLOT, 1)]
+    regions = [tweaks.region(region, 1)]
     return tweaks.compare(Box(where), where / "before", where / "judged", hashes, left, regions,
                           where / "kept")  # fmt: skip
 
@@ -594,9 +687,47 @@ def test_in_the_image_a_hole_moved_outside_the_region_is_found_where_it_is(
         "`block.step`: 58.870 mm³ the tweak has, and the approved part hadn't, outside the "
         "regions, within x 6.5 to 9.5, y 6.5 to 8.5, z 0 to 20"
     ) in said, said
-    assert "point(s) of the approved surface lie off the tweak's" in said, said
+    # Its faces and edges, moved, match none of the approved part's.
+    assert "`block.step`: 3 of the approved part's faces outside the regions match none" in said
+    assert "edges outside the regions match none of the tweak's, the first a circle edge" in said
+
+
+#: The plate's region: round its first hole, at x 5, y 5.
+HOLE = "hole=2,2,-1,8,8,4"
+
+
+@pytest.mark.bench
+def test_in_the_image_a_plate_of_636_faces_with_one_hole_widened_holds(
+    planted: Path, tmp_path: Path
+) -> None:
+    """Every face and edge outside the region is read, however many."""
+    outside = held_in(planted, tmp_path, "plate-widened", "plate", HOLE)
+    assert outside.held, outside.refused()
     [compared] = outside.compared.values()
-    assert compared.read["points"]["approved_off_tweak"][0]["mm"] == pytest.approx(1, abs=0.05)
+    assert compared.read["faces"]["matched"] == compared.read["faces"]["before"] == 636
+    assert compared.read["edges"]["unmatched_before"] == 0
+    assert compared.read["points"]["read_before"] > 100_000
+    # Its hole is seen from above and below, through the plate.
+    [hole] = compared.read["regions"]
+    assert hole["visible"] == {"top": True, "bottom": True, "front": False, "side": False,
+                               "iso": True}  # fmt: skip
+
+
+@pytest.mark.bench
+def test_in_the_image_a_fillet_on_the_plate_s_boss_outside_the_region_is_refused(
+    planted: Path, tmp_path: Path
+) -> None:
+    """A 0.3 mm fillet round the boss's top edge, on a part of 636 faces: its few tenths of a mm³
+    and the faces it takes the place of."""
+    outside = held_in(planted, tmp_path, "plate-filleted", "plate", HOLE)
+    assert not outside.held
+    said = "\n".join(outside.refused())
+    assert "mm³ the approved part had, and the tweak hasn't, outside the regions" in said, said
+    assert (
+        "`block.step`: 2 of the approved part's faces outside the regions match none of the "
+        "tweak's"
+    ) in said, said
+    assert "`block.step`: 3 of the tweak's faces outside the regions match none" in said, said
 
 
 @pytest.mark.bench

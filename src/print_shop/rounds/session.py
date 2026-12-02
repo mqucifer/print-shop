@@ -244,6 +244,9 @@ class Limits:
     # from the request, and a design run measured for over a hundred calls before setting any.
     # 0 is never.
     assembly_needs_by: int = 40
+    # The most of the part's volume a tweak's region may hold unless the Sponsor asks for it
+    # (mqucifer/print-shop#451): a box round the whole part would hold nothing outside it.
+    tweak_region_share: float = 0.15
     # New conversations from the record, each after one that wouldn't fit.
     restarts: int = 50
     # A failed call is tried this many times more before the run ends on it.

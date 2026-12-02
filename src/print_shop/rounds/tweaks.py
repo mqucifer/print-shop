@@ -6,10 +6,15 @@ round for one feature is slow, and risks the model reworking what was already ap
 `scripts/rounds.py tweak RUN --change FILE --region BOX... --by WHO` starts a short round from the
 run's approved files and its build script, never from scratch:
 
+- **A region is the Sponsor's to make large.** Each region's share of the part's volume is read
+  at the start; one over `Limits.tweak_region_share` is refused unless the Sponsor asked for it
+  (`--by sponsor`), as a box round the whole part would hold nothing. Each share is said at the
+  stop.
 - **Only the regions may change.** At `done` each part file the clean run left is held to its
   approved copy outside every region, by the bench (`bench/regions.py`): OCCT's `common` and `cut`
-  of the two, by volume, and points on each one's faces read against the other's surface. Any
-  difference there isn't met, saying where, and nothing else is read that round.
+  of the two, by volume, every face matched with one of the other's, and points on every face and
+  along every edge read against its match. Any difference there isn't met, saying where, and
+  nothing else is read that round.
 - **Only the needs whose checks touch a region are read again.** A check reads its files whole,
   so it touches a region where it reads a file that changed: the change is inside the regions.
   A bench need whose every file is as approved keeps its reading at approval, said as kept. Any
@@ -18,8 +23,9 @@ run's approved files and its build script, never from scratch:
 - **A look pick holds where its stop didn't show the change.** A picked file changed only inside
   the regions, where the pick's stop drew none of the regions it changed in, is kept, said kept.
   A real tweak found every eye pick going stale though only a bolt seat changed. A stop shows a
-  region by a close-up or a cut that reaches it, or by its whole views where the region is a
-  sizeable share of the file (`SHOWN_SHARE`); there it's asked again.
+  region by a close-up or a cut that reaches it, or by a whole view from which any of its surface
+  faces the camera unhidden by the part; there it's asked again. It's kept only where the region
+  is hidden from its views or off its close-ups' frames.
 - **The stop for approval shows the change:** each region before and after, close up, and the
   volumes there. Approving it supersedes the approval it started from, which stands as history
   and isn't withdrawn.
@@ -37,6 +43,7 @@ from typing import Any
 
 from print_shop.bench.limits import ARITHMETIC
 from print_shop.bench.regions import MARK as REGIONS_MARK
+from print_shop.bench.regions import VOLUME_MM3
 from print_shop.rounds import paths, transcript
 from print_shop.rounds.box import Box, Unanswered, answered
 from print_shop.rounds.judge import BY_TWEAK, ByGeometry
@@ -50,10 +57,6 @@ REGION = re.compile(
     rf"(?:(?P<file>[^:=]+):)?(?:(?P<name>[A-Za-z][A-Za-z0-9_.-]*)=)?"
     rf"(?P<box>{NUMBER}(?:,{NUMBER}){{5}})"
 )
-#: A stop's whole-part views show a region whose size, clipped to the file, is at least this share
-#: of the file's largest size: drawn that large it's there to see. A bolt's seat on a long apron
-#: is a few hundredths of it.
-SHOWN_SHARE = 0.1
 #: The helper's limit, in s: each changed file is two loads and a handful of booleans.
 COMPARE_S = 600
 #: The heading `done`'s reply and the stop give the tweak under.
@@ -271,24 +274,10 @@ def _cut_meets(text: str, region: Region) -> bool:
     return True
 
 
-def share(region: Region, box: Any) -> float | None:
-    """The region's largest size inside a file's box, over the file's largest size: None where
-    the file's box isn't known."""
-    if not box:
-        return None
-    low, high = box
-    size = max(hi - lo for lo, hi in zip(low, high, strict=True))
-    if size <= 0:
-        return None
-    inside = [
-        max(0.0, min(hi, r_hi) - max(lo, r_lo))
-        for lo, hi, r_lo, r_hi in zip(low, high, region.low, region.high, strict=True)
-    ]
-    return float(max(inside) / size)
-
-
-def showed(shown: Shown, region: Region, box: Any) -> str:
-    """How a stop showed a region of a file, in words, or empty where it didn't."""
+def showed(shown: Shown, region: Region, visible: dict[str, bool] | None) -> str:
+    """How a stop showed a region of a file, in words, or empty where it didn't: a close-up that
+    reaches it, a cut through it, or a whole view from which any of its surface faces the camera
+    unhidden (`visible`, the bench's reading). Where what a view sees isn't known, it showed it."""
     if not shown.known:
         return "what its sheet drew wasn't kept"
     for one in shown.close:
@@ -297,15 +286,9 @@ def showed(shown: Shown, region: Region, box: Any) -> str:
     for one in shown.cuts:
         if _cut_meets(one, region):
             return f"its cut `{one}` passes through it"
-    if shown.views:
-        drawn = share(region, box)
-        if drawn is None:
-            return "its whole views drew the file, whose size wasn't read"
-        if drawn >= SHOWN_SHARE:
-            return (
-                f"its whole views ({', '.join(shown.views)}) drew it at {drawn:.0%} of the file's "
-                f"size, at least {SHOWN_SHARE:.0%}"
-            )
+    seeing = [v for v in shown.views if visible is None or visible.get(v, True)]
+    if seeing:
+        return f"its whole {', '.join(seeing)} view(s) see it, unhidden by the part"
     return ""
 
 
@@ -322,18 +305,19 @@ class Compared:
     unread: str = ""
 
     @property
-    def noise(self) -> float:
-        """Volume a boolean's arithmetic leaves, in mm³: a millionth of the file's."""
-        return ARITHMETIC * max(float(self.read.get("volume_mm3") or 0.0), 1.0)
-
-    @property
     def same(self) -> bool:
+        """Nothing removed or added outside the regions past `VOLUME_MM3`, every face and edge
+        matched, and no point off its match."""
         if self.unread:
             return False
         outside, points = self.read["outside"], self.read["points"]
         return (
-            float(outside["removed_mm3"]) <= self.noise
-            and float(outside["added_mm3"]) <= self.noise
+            float(outside["removed_mm3"]) <= VOLUME_MM3
+            and float(outside["added_mm3"]) <= VOLUME_MM3
+            and all(
+                not self.read[kind]["unmatched_before"] and not self.read[kind]["unmatched_after"]
+                for kind in ("faces", "edges")
+            )
             and not points["off_after"]
             and not points["off_before"]
         )
@@ -343,7 +327,7 @@ class Compared:
         return [
             one["name"]
             for one in self.read.get("regions") or []
-            if float(one["removed_mm3"]) > self.noise or float(one["added_mm3"]) > self.noise
+            if float(one["removed_mm3"]) > VOLUME_MM3 or float(one["added_mm3"]) > VOLUME_MM3
         ]
 
     def where(self) -> list[str]:
@@ -355,10 +339,25 @@ class Compared:
         for key, what in (("removed", "the approved part had, and the tweak hasn't"),
                           ("added", "the tweak has, and the approved part hadn't")):  # fmt: skip
             volume = float(outside[f"{key}_mm3"])
-            if volume > self.noise:
+            if volume > VOLUME_MM3:
                 lines.append(
                     f"`{self.file}`: {volume:.3f} mm³ {what}, outside the regions, "
                     f"within {_span(outside.get(f'{key}_at'))}"
+                )
+        sides = (
+            ("approved_unmatched", "unmatched_before", "approved part's", "tweak"),
+            ("tweak_unmatched", "unmatched_after", "tweak's", "approved part"),
+        )
+        for kind, size in (("faces", "mm²"), ("edges", "mm")):
+            for key, counted, whose, other in sides:
+                count = self.read[kind][counted]
+                if not count:
+                    continue
+                first = self.read[kind][key][0]
+                lines.append(
+                    f"`{self.file}`: {count} of the {whose} {kind} outside the regions match none "
+                    f"of the {other}'s, the first a {str(first['kind']).lower()} "
+                    f"{kind[:-1]} of {float(first['size']):.4f} {size} at {_point(first['at'])}"
                 )
         ways = (
             ("approved_off_tweak", "off_after", "of the approved surface lie off the tweak's"),
@@ -381,10 +380,18 @@ class Compared:
         return (
             f"`{self.file}`: the same outside the regions: nothing removed or added there by "
             f"volume (their common {float(outside['common_mm3']):.3f} mm³ of "
-            f"{float(outside['before_mm3']):.3f}), and {points['read_before']} and "
-            f"{points['read_after']} points of each one's faces on the other's, within "
-            f"{points['within_mm']} mm"
+            f"{float(outside['before_mm3']):.3f}), each of its {self.read['faces']['before']} "
+            f"faces and {self.read['edges']['before']} edges matched, and "
+            f"{points['read_before']} and {points['read_after']} points of each one's faces and "
+            f"edges on its match, within {points['within_mm']} mm"
         )
+
+    def visible(self, region: str) -> dict[str, bool] | None:
+        """From which views the bench saw the region's surface, or None where it didn't say."""
+        for one in self.read.get("regions") or []:
+            if one["name"] == region and isinstance(one.get("visible"), dict):
+                return dict(one["visible"])
+        return None
 
     def plain(self) -> dict[str, Any]:
         return {"file": self.file, "same": self.same, "read": self.read, "unread": self.unread}
@@ -490,6 +497,48 @@ def compare(
         shutil.rmtree(scratch / folder, ignore_errors=True)
     (scratch / "outside.json").write_text(json.dumps(found.plain(), indent=1), encoding="utf-8")
     return found
+
+
+def shares(
+    box: Box, before: Path, files: list[str], regions: list[Region], scratch: Path
+) -> tuple[dict[str, float | None], str]:
+    """Each region's share of the approved part's volume, every file it applies to, by the
+    bench: None for each where a file's volume couldn't be read, and why."""
+    shutil.rmtree(scratch, ignore_errors=True)
+    asked = []
+    for k, name in enumerate(files):
+        copy = f"approved/{k}{Path(name).suffix.lower()}"
+        (scratch / copy).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(before / name, scratch / copy)
+        applying = [{"name": r.name, "box": r.box()} for r in regions if r.applies(name)]
+        asked.append({"name": name, "file": copy, "regions": applying})
+    ran = box.helper(
+        "regions", [json.dumps({"measure": asked, "answer": "shares.json"})],
+        timeout=COMPARE_S, where=scratch,
+    )  # fmt: skip
+    shutil.rmtree(scratch / "approved", ignore_errors=True)
+    try:
+        read = answered(ran, REGIONS_MARK, scratch).get("measure") or {}
+    except Unanswered as exc:
+        return dict.fromkeys((r.name for r in regions), None), str(exc)[:400]
+    unread = [
+        f"`{name}`: {(read.get(name) or {}).get('unread') or 'no answer'}"
+        for name in files
+        if not isinstance(read.get(name), dict) or "volume_mm3" not in read[name]
+    ]
+    if unread:
+        return dict.fromkeys((r.name for r in regions), None), "; ".join(unread)
+    whole = sum(float(read[name]["volume_mm3"]) for name in files)
+    found: dict[str, float | None] = {}
+    for region in regions:
+        inside = sum(
+            float(one["inside_mm3"])
+            for name in files
+            for one in read[name]["regions"]
+            if one["name"] == region.name
+        )
+        found[region.name] = inside / whole if whole > 0 else None
+    return found, "" if whole > 0 else "the part has no volume"
 
 
 # A tweak round's part of `done`
@@ -615,7 +664,7 @@ class Check:
             hows = [
                 (r, how)
                 for r in where
-                if (how := showed(shown, r, compared.read.get("box")))
+                if (how := showed(shown, r, compared.visible(r.name)))
             ]
             said = ", ".join(f"`{r.name}`" for r in where)
             if hows:
@@ -646,8 +695,11 @@ def said(check: Check, needs: list[Need], readings: list[Reading]) -> list[str]:
         "",
         f"Asked by {tweak['by_words']}, of approval {tweak['approval']}: {tweak['change']}",
         "",
-        "Only these regions may change:",
-        *[f"- {one.said()}" for one in check.regions],
+        "Only these regions may change, each with its share of the approved part's volume:",
+        *[
+            f"- {one.said()}, {_share_said(tweak.get('shares', {}).get(one.name))}"
+            for one in check.regions
+        ],
     ]
     outside = check.outside
     if outside is None:
@@ -688,6 +740,10 @@ def said(check: Check, needs: list[Need], readings: list[Reading]) -> list[str]:
     if picked:
         lines += ["", "Look picks:", *picked]
     return lines
+
+
+def _share_said(share: float | None) -> str:
+    return "its share not read" if share is None else f"{share:.1%} of the part's volume"
 
 
 def pictures(

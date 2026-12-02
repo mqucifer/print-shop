@@ -1572,6 +1572,23 @@ class Run:
         folder = self.folder / "tweaks" / str(n)
         if folder.exists():
             raise Refused(f"{folder} exists: a tweak's folder is made once")
+        # A region over its share of the part is the Sponsor's alone to ask for: a box round the
+        # whole part would hold nothing outside it.
+        shares, unread = tweaks.shares(self.box, judged, part, regions, folder / "shares")
+        limit = self.limits.tweak_region_share
+        large = []
+        for one in regions:
+            share = shares[one.name]
+            if share is None:
+                large.append(f"`{one.name}`'s share of the part couldn't be read: {unread}")
+            elif share > limit:
+                large.append(f"`{one.name}` is {share:.1%} of the part's volume")
+        if large and by != SPONSOR:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise Refused(
+                f"{'; '.join(large)}, where a region holds at most {limit:.0%} of it unless the "
+                f"Sponsor asks for it: --by {SPONSOR}"
+            )
         for name in hashes:
             target = folder / "before" / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1586,6 +1603,7 @@ class Run:
             "by_words": from_words(by),
             "change": change.strip(),
             "regions": [one.plain() for one in regions],
+            "shares": shares,
             "approval": approval,
             "decision": decision,
             "round": round_n,
