@@ -168,6 +168,30 @@ def test_a_face_mesh_1_mm_deep_asked_for_6_walls_is_refused_naming_1(tmp_path: P
     assert one.startswith("latch-faces is ") and one.endswith("holds at most 1 wall of 0.41 mm")
 
 
+@pytest.mark.parametrize("asked", [{"walls": 6}, {"infill": 25}])
+def test_a_section_sized_box_isnt_refused(tmp_path: Path, asked: dict[str, Any]) -> None:
+    """mqucifer/print-shop#481: the box the study sizes to the bar's section through a place,
+    40 mm along it and across its whole width and depth, asking 6 walls or 25% infill, is a
+    candidate; before, its depth read 0 mm, so its walls were refused and its infill, as
+    `loop._infill_room` reads it, too shallow to build."""
+    from print_shop.study.loop import _infill_room
+
+    shaper = Shaper(read_part(bar(tmp_path)), tmp_path / "meshes", None, _assembly(tmp_path),
+                    "bar")
+    box = [[35.0, -0.5, -0.5], [75.0, 20.5, 10.5]]
+    made = shaper.candidate("c1", {"regions": [{"name": "section", "box": box, **asked}]})
+    (region,) = made.regions
+    assert region.contains((55.0, 10.0, 5.0))
+    depth = walls_held(shaper.mesh, region, "z", None, 0.45, 0.2)
+    assert depth is not None and depth.holds >= 6, depth
+    if "walls" in asked:
+        assert made.notes and made.notes[0].startswith("section is "), made.notes
+    else:
+        part = type("Part", (), {"shaper": shaper, "defaults": Settings(line_width=0.45,
+                                                                        layer_height=0.2)})()
+        _infill_room(part, made, 3.43, 2)
+
+
 def test_the_models_regions_round_the_joints_are_held_to_their_depth(tmp_path: Path) -> None:
     shaper = Shaper(read_part(bar(tmp_path)), tmp_path / "meshes", None, _assembly(tmp_path),
                     "bar")

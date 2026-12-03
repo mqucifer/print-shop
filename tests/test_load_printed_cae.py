@@ -415,6 +415,72 @@ def test_a_short_box_between_the_part_s_sampled_layers_has_its_rings_held(cae: A
     assert latch["walls_mm"] == pytest.approx(as_printed.wall_thickness(4, 0.45, 0.2), abs=1e-3)
 
 
+#: The footed bar's load (mqucifer/print-shop#481, `make_fixtures.footed`): at its middle, spread
+#: over 10 mm, so it's bent there rather than pressed. At 27.3 kg the 60% cylinder there, read on
+#: the bar's own mesh as before, has its limit between its two meshes' figures. The bar round it
+#: fails elsewhere, its skin across its layers by its feet, whichever way it's read.
+FOOTED = ("--weight", "27.3", "--at", "60,10,15", "--over", "10")
+
+
+def _middle(answer: Answer) -> dict[str, Any]:
+    return dict({c["cell"]: c for c in answer.numbers["parts"]["bar"]["cores"]}["middle"])
+
+
+def _middle_agrees(answer: Answer) -> dict[str, Any]:
+    """The footed bar's cylinder read at its own scale: meshed 3 elements across its 6 mm on the
+    coarser mesh and 4.5 on the finer, said so; its two meshes on one side of its limit and
+    within `SECOND_AGREE`, never named either side of it."""
+    said = answer.text.splitlines()[0]
+    assert answer.verdict != "DISAGREE" or "core in middle" not in said, said
+    (meshed,) = answer.numbers["regions_meshed"]
+    assert meshed == {"part": "bar", "region": "middle", "width_mm": 6.0, "mesh_mm": 1.333,
+                      "coarse_mesh_mm": 2.0, "meshed_finer": True}
+    assert "bar's middle, 6 mm across, at 1.33 mm and 2 on the coarser mesh" in answer.text
+    region = _middle(answer)
+    for key, limit in (("stretch_pct", "stretch_limit_pct"),
+                       ("across_layers_pct", "across_limit_pct")):
+        fine, coarse = region[key], region[f"coarse_{key}"]
+        assert fine <= region[limit] and coarse <= region[limit], region
+        assert fine == pytest.approx(coarse, rel=SECOND_AGREE, abs=0.05), region
+    return region
+
+
+def test_a_small_denser_region_at_a_bent_bar_s_peak_is_read_at_its_own_scale(cae: Any) -> None:
+    """mqucifer/print-shop#481: a bar standing on two feet, bent at its middle, with a cylinder
+    of 60% there, 6 mm across, under its mesh's 7.5 mm, as a settings study's local fix is. Where
+    nothing meshes it again finer, as on a real part's study the core refinement didn't, read as
+    before it's one or two elements across, its figure the mesh's, and its two meshes read it
+    either side of its limit: DISAGREE, its core named. Meshed to its width, by that alone and
+    with everything else a read does, it agrees; and its stretch is no higher than the bar's own
+    at that place, the same cylinder at the bar's 20%, read the same way."""
+    today = forced(cae, "unrefined", "load", "load/footed-region.json", *FOOTED)
+    assert today.verdict == "DISAGREE", today.text
+    assert "the part bar's core in middle is stretched by" in today.text, today.text
+    assert "regions_meshed" not in today.numbers
+    alone = _middle_agrees(forced(cae, "regions-only", "load", "load/footed-region.json",
+                                  *FOOTED))  # fmt: skip
+    now = _middle_agrees(cae("load", "load/footed-region.json", *FOOTED))
+    for region, without in (
+            (alone, _middle(forced(cae, "regions-only", "load", "load/footed-probe.json",
+                                   *FOOTED))),
+            (now, _middle(cae("load", "load/footed-probe.json", *FOOTED)))):
+        assert region["density_pct"] == 60 and without["density_pct"] == 20
+        assert max(region["stretch_pct"], region["coarse_stretch_pct"]) <= min(
+            without["stretch_pct"], without["coarse_stretch_pct"]), (region, without)
+
+
+def test_a_region_too_thin_to_mesh_three_across_within_memory_is_no_answer_naming_it(
+    cae: Any,
+) -> None:
+    """mqucifer/print-shop#481: the beam's box of 4 walls 0.5 mm tall across it: 3 elements
+    across its 0.5 mm, on the coarser mesh, past the container's memory. It's said plainly,
+    before anything is meshed, and the read is NO ANSWER for it, never a figure."""
+    answer = cae("load", "load/printed-short-box.json", *TIP)
+    assert answer.verdict == "NO ANSWER", answer.text
+    assert "no figure for beam's region latch, 0.5 mm across at its narrowest" in answer.text
+    assert "Make it wider, across the section it's in" in answer.text, answer.text
+
+
 #: How near the iterative solver, balanced to `load.RESIDUAL`, reads a planted part to the
 #: direct one: a part in a hundred thousand, as at 1e-6 the 2-20 beam and the joined halves
 #: read every figure the same as direct to all six it prints (the Sponsor's choice on
