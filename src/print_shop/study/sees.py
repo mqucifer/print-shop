@@ -213,8 +213,11 @@ def _saved(job: BenchJob, done: JobResult) -> dict[str, Any]:
     found = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
     if not found:
         tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
+        # One that dumped core says where (mqucifer/print-shop#488).
+        said = done.crash.said() if done.crash is not None else " / ".join(tail)
         return {"verdict": "NO ANSWER", "numbers": {}, "files": [],
-                "why": f"the bench saved no reply (exit {done.returncode}): " + " / ".join(tail)}
+                "why": f"the bench saved no reply (exit {done.returncode}): {said}",
+                **({"crash": done.crash.plain()} if done.crash is not None else {})}
     record: dict[str, Any] = json.loads((job.folder / f"{found.group(1)}.json").read_text())
     return record
 

@@ -630,6 +630,17 @@ def test_a_commands_own_core_dump_there_is_its_result_and_the_host_runs_the_next
     done = there.run(_job(tmp_path / "crashed"), (0, 1))
     assert done.returncode == 139 and done.saved == () and done.host == "spark"
     assert "dumped core" in done.stderr
+    # Where it died, said and kept (mqucifer/print-shop#488): its step, the faulting thread's
+    # innermost frame, and each thread's stack, that one's first.
+    assert done.crash is not None
+    assert done.crash.step == fake_docker.CRASH_STEP.split(" ", 3)[3]
+    assert done.crash.frame == fake_docker.CRASH_FRAME
+    assert done.crash.stack.startswith("Fatal Python error: Segmentation fault")
+    assert done.crash.stack.index("Current thread") < done.crash.stack.index("Thread 0x")
+    assert "in beat" in done.crash.stack and "Extension modules" not in done.crash.stack
+    assert done.stdout.startswith("verdict: NO ANSWER: it dumped core (SIGSEGV) in reading "
+                                  "CalculiX's results back")
+    assert fake_docker.CRASH_FRAME in done.stdout and "(exit 139)" in done.stdout
     assert not list((root / "volumes").iterdir())
     again = there.run(_job(tmp_path / "next"), (0, 1))
     assert again.returncode == 0 and again.saved and again.host == "spark"
@@ -666,11 +677,21 @@ def test_a_reads_own_core_dump_is_its_no_answer_and_the_host_reads_the_rest(
     crashed = [c for c in cases if c.verdict == "NO ANSWER"]
     assert len(crashed) == 1, [c.why for c in cases]
     assert "exit 139 on spark" in crashed[0].why and "dumped core" in crashed[0].why
+    # Its why names the step and the innermost frame, and its stack is kept in the study's
+    # JSON (mqucifer/print-shop#488).
+    assert ("dumped core (SIGSEGV) in reading CalculiX's results back: 900 elements, 400 nodes, "
+            f"at {fake_docker.CRASH_FRAME}") in crashed[0].why
     assert len(cases) > 1 and {c.host for c in cases} == {"spark"}
     assert not [r.error for r in result.readings if r.error]
     assert not pool.places[1].down and "took no more jobs" not in pool.said()
     # Its cases, kept for its README to count a candidate's reads no host took by.
-    assert as_plain(result, "bar")["cases"] == [c.name for c in CASES]
+    plain = as_plain(result, "bar")
+    assert plain["cases"] == [c.name for c in CASES]
+    kept = [c["crash"] for r in plain["readings"] for c in r["cases"] if "crash" in c]
+    assert len(kept) == 1 and kept[0]["exit"] == 139 and kept[0]["signal"] == "SIGSEGV"
+    assert kept[0]["frame"] == fake_docker.CRASH_FRAME and "in beat" in kept[0]["stack"]
+    assert len(kept[0]["stack"].encode()) <= host.STACK_MOST
+    assert json.loads(json.dumps(kept[0])) == kept[0], "it's JSON as it is"
 
 
 def test_a_case_docker_refused_there_is_read_here_and_the_host_takes_no_more(

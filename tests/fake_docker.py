@@ -32,7 +32,8 @@ plants `stalls_capped` instead says nothing of meeting it, only its memory at it
 limit, and runs until it's killed, as a solve that slows at the cap (mqucifer/print-shop#423).
 `ROOT/capped` makes a command `ROOT/kill` kills say its memory at its container's limit first,
 with no `oom` event. `ROOT/crash` makes the next bench command dump core, as `timeout` says of
-it, and exit 139, the host still answering (mqucifer/print-shop#467). An assembly that plants
+it, and exit 139, the host still answering (mqucifer/print-shop#467), saying its step and
+faulthandler's dump first (`CRASH_DUMP`, mqucifer/print-shop#488). An assembly that plants
 `elements` gives its record that many (`numbers.elements`), as a mesh's.
 
 Standard library only, and nothing of the tests' own: it runs as a program of its own.
@@ -63,6 +64,24 @@ def _clock() -> float:
 
 
 PLENTY = "MemTotal: 127000000 kB\nMemFree: 40000000 kB\nMemAvailable: 90000000 kB\n"
+#: What a planted crash (`ROOT/crash`) says before it dumps core: the step it's in, and
+#: faulthandler's dump of its two threads, the memory's and the one that faulted
+#: (mqucifer/print-shop#488).
+CRASH_STEP = "bench: step 812.4 reading CalculiX's results back: 900 elements, 400 nodes"
+CRASH_FRAME = 'File "/opt/bench/bench/made_up.py", line 12 in read_back'
+CRASH_DUMP = f"""Fatal Python error: Segmentation fault
+
+Thread 0x00007f0000000001 (most recent call first):
+  File "/usr/lib/python3.12/threading.py", line 359 in wait
+  File "/opt/bench/bench/progress.py", line 163 in beat
+
+Current thread 0x00007f0000000002 (most recent call first):
+  {CRASH_FRAME}
+  File "/opt/bench/bench/made_up.py", line 30 in read
+  File "<string>", line 1 in <module>
+
+Extension modules: numpy.core._multiarray_umath, made_up._native (total: 2)
+"""
 
 
 def _mib(size: str) -> int:
@@ -302,7 +321,9 @@ def _run(argv: list[str], root: Path) -> int:
             return 137
         if _taken(root / "crash"):
             # Its own process dumped core, as `timeout` inside says of it: exit 139, no reply.
-            print("timeout: the monitored command dumped core", file=sys.stderr)
+            # Its step first, then faulthandler's dump (mqucifer/print-shop#488).
+            print(f"{CRASH_STEP}\n{CRASH_DUMP}timeout: the monitored command dumped core",
+                  file=sys.stderr)
             return 139
         raw = json.loads((mounts["/work"] / args[1]).read_text())
         on_the_way = met(args, mounts["/work"], memory, final=False)

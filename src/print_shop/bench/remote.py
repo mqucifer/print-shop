@@ -708,7 +708,8 @@ class Remote:
         """Run a job there, under `name` (`reserve`'s), pinned to `cores`: its files and the
         bench's code sent into volumes of its own, the same `docker run` as here, and what it
         saved brought back into its folder. Its volumes are removed as it ends. A command's own
-        exit, a core dump's included, is its result, as here (mqucifer/print-shop#467).
+        exit, a core dump's included, is its result, as here (mqucifer/print-shop#467), the
+        dump's step and stack with it (`JobResult.crash`, mqucifer/print-shop#488).
 
         Raises:
             FileNotFoundError: If its files aren't in its folder.
@@ -809,7 +810,8 @@ class Remote:
                 unpack(out.stdout, job.folder, saved)
             return JobResult(done.returncode, done.stdout, done.stderr, saved, self.name,
                              Met.of(said_as_it_went, self.name),
-                             memory=job.memory or host.memory_for(list(job.args)))
+                             memory=job.memory or host.memory_for(list(job.args)),
+                             crash=host.crashed(done.returncode, done.stderr, said_as_it_went))
         except HostLost as exc:
             if not exc.kind:
                 how = getattr(exc, "how", "")

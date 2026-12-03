@@ -24,7 +24,8 @@ def test_the_container_has_no_network_and_is_capped(monkeypatch: pytest.MonkeyPa
     assert pairs["--memory-swap"] == "3g", "no swap past the cap"
     assert "--read-only" in argv
     assert pairs["--cap-drop"] == "ALL"
-    assert argv[argv.index(host.IMAGE) + 1 :] == ["python", "-V"]
+    # Under `timeout`, with no limit, so it's never PID 1 (mqucifer/print-shop#488's review).
+    assert argv[argv.index(host.IMAGE) + 1 :] == ["timeout", "-s", "KILL", "0", "python", "-V"]
     assert f"{host.HERE}:{host.MOUNT}:ro" in argv, "the bench's own code is read-only to it"
     assert pairs["--log-driver"] == "none", "output mustn't fill Docker's disk through its log"
     assert pairs["--ulimit"] == f"fsize={host.MAX_FILE}", "/work has no quota of its own"
@@ -131,7 +132,7 @@ def test_the_second_image_s_container_has_the_same_limits(monkeypatch: pytest.Mo
     first = host.container(Path("/tmp/x"), ["python", "-V"], "n")
     second = host.container(Path("/tmp/x"), command, "n", image=host.CAE_IMAGE)
     cut = second.index(host.CAE_IMAGE)
-    assert second[cut + 1 :] == command
+    assert second[cut + 1 :] == ["timeout", "-s", "KILL", "0", *command]
     limits = [w for w in first[: first.index(host.IMAGE)] if not w.startswith("BENCH_IMAGE")]
     assert [w for w in second[:cut] if not w.startswith("BENCH_IMAGE")] == limits
     assert f"BENCH_IMAGE={host.CAE_IMAGE}" in second
@@ -358,3 +359,122 @@ def test_a_printed_read_of_an_assembly_with_a_through_joint_is_given_the_hour(
     assert host.timeout_for(["load", "glued.json", *words], tmp_path) == host.TWO_PASSES
     assert host.timeout_for(["load", "printed.json", *words]) == host.TIMEOUT
     assert host.memory_for(["load", "printed.json", *words]) == host.MEMORY
+
+
+# A command that dumps core says where (mqucifer/print-shop#488)
+
+
+def test_every_bench_command_and_script_runs_with_faulthandler_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`-I` ignores `PYTHONFAULTHANDLER`, so the bench's own commands and helpers, in either
+    image, ask for it by `-X`; anything else Python runs in a container, as a script, by the
+    setting."""
+    monkeypatch.setattr(host, "image_id", lambda image=host.IMAGE: "sha256:abc")
+    monkeypatch.setattr(host, "code_version", lambda: "abc")
+    for command in (host.bench_command(["info", "a.step"]),
+                    host.bench_command(["load", "a.json"]),
+                    host.helper("arm", []), host.helper("refine", [])):
+        flags = command[1 : command.index("-c")]
+        assert flags == ["-I", "-X", "faulthandler"], command
+    argv = host.container(Path("/tmp/x"), ["python", "make.py"], "n")
+    assert f"{host.FAULTS_ENV}=1" in argv
+
+
+def _dump(threads: int, frames: int = 3) -> str:
+    others = "".join(
+        f"Thread 0x{k:016x} (most recent call first):\n"
+        + "".join(f'  File "/opt/bench/bench/other_{k}.py", line {n} in waits_{n}\n'
+                  for n in range(frames)) + "\n"
+        for k in range(threads))
+    return ("Fatal Python error: Segmentation fault\n\n" + others
+            + "Current thread 0x00000000000000ff (most recent call first):\n"
+            '  File "/opt/conda/lib/made_up/reader.py", line 120 in read_back\n'
+            '  File "/opt/bench/bench/load.py", line 1836 in _results_back\n\n'
+            "Extension modules: numpy, made_up (total: 2)\n")
+
+
+def test_a_crash_keeps_the_faulting_thread_first_its_innermost_frame_and_at_most_4_kb() -> None:
+    stack, frame, native = host.fault_stack("partial output\n" + _dump(2))
+    assert not native
+    assert frame == 'File "/opt/conda/lib/made_up/reader.py", line 120 in read_back'
+    assert stack.startswith("Fatal Python error: Segmentation fault\n\nCurrent thread")
+    assert "waits_2" in stack and "Extension modules" not in stack
+    assert "partial output" not in stack
+    long, frame, _ = host.fault_stack(_dump(60, frames=20))
+    assert len(long.encode()) <= host.STACK_MOST and long.endswith("cut at 4096 bytes")
+    assert long.index("read_back") < long.index("Thread 0x"), "the faulting thread first"
+    assert frame.endswith("in read_back")
+    assert host.fault_stack("Segmentation fault (core dumped)\n") == ("", "", False)
+
+
+def test_a_fault_in_a_native_thread_says_the_main_threads_frame_and_says_it_was_native() -> None:
+    """A thread with no Python of its own, as gmsh's or OCCT's workers, that faults is named by
+    faulthandler as no thread: every one is `Thread 0x...`, the main thread last. Its innermost
+    frame is said in its place, and that the fault was in a native thread
+    (mqucifer/print-shop#488's review)."""
+    dump = ("Fatal Python error: Segmentation fault\n\n"
+            "Thread 0x0000000000000002 (most recent call first):\n"
+            '  File "/opt/bench/bench/progress.py", line 163 in beat\n'
+            '  File "/usr/lib/python3.12/threading.py", line 1032 in _bootstrap\n\n'
+            "Thread 0x0000000000000001 (most recent call first):\n"
+            '  File "/opt/bench/bench/cae.py", line 200 in gmsh\n'
+            '  File "<string>", line 1 in <module>\n')
+    stack, frame, native = host.fault_stack(dump)
+    assert native and frame == 'File "/opt/bench/bench/cae.py", line 200 in gmsh'
+    assert stack.index("in gmsh") < stack.index("in beat"), "the main thread first"
+    crash = host.crashed(139, dump, ["bench: step 2.0 gmsh meshing the joined parts"])
+    assert crash is not None and crash.native
+    assert crash.said() == ("it dumped core (SIGSEGV) in gmsh meshing the joined parts, in a "
+                            'native thread, its main thread at File "/opt/bench/bench/cae.py", '
+                            "line 200 in gmsh")
+    assert crash.plain()["native"] is True
+
+
+def test_a_command_that_dumps_core_keeps_its_exit_and_its_reply_says_where(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said = ("bench: step 3.0 meshing the part\nbench: memory 4.0 current=1 peak=2\n"
+            "bench: step 9.5 reading CalculiX's results back: 900 elements, 400 nodes\n")
+
+    def crashed(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 139, "partial\n", said + _dump(1))
+
+    monkeypatch.setattr(host, "image_id", lambda image=host.IMAGE: "sha256:abc")
+    monkeypatch.setattr(host, "code_version", lambda: "abc")
+    monkeypatch.setattr(subprocess, "run", crashed)
+    trace: list[str] = []
+    # Its limit given, so nothing longer is offered, and it's run by `subprocess.run`.
+    done = host.run(["load", "a.json"], Path("/tmp/x"), timeout=60, trace=trace)
+    assert done.returncode == 139, "its own exit, beside the stack"
+    assert done.stdout.startswith(
+        "partial\nverdict: NO ANSWER: it dumped core (SIGSEGV) in reading CalculiX's results "
+        'back: 900 elements, 400 nodes, at File "/opt/conda/lib/made_up/reader.py", line 120 in '
+        "read_back (exit 139)\nIts Python stack at the fault, each thread's:\n"
+        "Fatal Python error: Segmentation fault")
+    crash = host.crashed(done.returncode, done.stderr, trace)
+    assert crash is not None and crash.step.startswith("reading CalculiX's results back")
+    assert crash.plain()["signal"] == "SIGSEGV"
+
+
+def test_only_a_signal_faulthandler_says_a_stack_for_is_a_crash() -> None:
+    assert host.crashed(1, _dump(0), []) is None
+    assert host.crashed(host.KILLED, _dump(0), []) is None
+    found = host.crashed(134, "", ["bench: step 1.0 between steps, after joining the parts"])
+    assert found is not None and found.signal == "SIGABRT"
+    assert found.said() == ("it dumped core (SIGABRT) between steps, after joining the parts, "
+                            "with no Python stack said")
+
+
+def test_every_entry_in_the_second_image_puts_faulthandler_back_over_freecads() -> None:
+    """FreeCAD's own SIGSEGV handler ends the process with exit 1 and says nothing: each entry
+    there imports it first, then turns faulthandler off and on again, before anything else
+    (mqucifer/print-shop#488's review)."""
+    entries = [host.bench_command(["load", "a.json"]), host.helper("arm", [])]
+    for command in entries:
+        entry = command[command.index("-c") + 1]
+        assert entry.index(host.CAE_FAULTS) < entry.index("from bench"), entry
+    assert "faulthandler.disable(); faulthandler.enable(all_threads=True)" in host.CAE_FAULTS
+    assert host.CAE_FAULTS.startswith("import FreeCAD, ")
+    first = host.bench_command(["info", "a.step"])
+    assert host.CAE_FAULTS not in first[first.index("-c") + 1], "the first image has no FreeCAD"

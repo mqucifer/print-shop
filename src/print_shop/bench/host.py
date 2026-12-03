@@ -17,11 +17,13 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
 import uuid
 from collections.abc import Iterator
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 # By its own name: `scripts/check_addresses.py` reads a dotted `.local` as an mDNS host.
@@ -118,8 +120,27 @@ MOUNT = "/opt/bench/bench"
 ENTRY = "import sys; sys.path.insert(0, '/opt/bench'); from bench.cli import main; sys.exit(main())"
 #: The same in the second image, where FreeCAD's modules are beside its libraries.
 CAE_PYTHON = "/opt/conda/bin/python"
-CAE_ENTRY = "import sys; sys.path.append('/opt/conda/lib'); " + ENTRY
+#: FreeCAD, as it's first imported, puts a handler of its own on SIGSEGV over faulthandler's,
+#: which ends the process with exit 1 and says nothing (mqucifer/print-shop#488's review). So
+#: the second image's entries import it first, then turn faulthandler off, which puts back the
+#: handlers it found, the defaults, and on again: a fault then says its stack and dumps core.
+#: Its other modules, a document and the readings' libraries leave faulthandler's in place.
+CAE_PATH = "sys.path.append('/opt/conda/lib'); "
+CAE_FAULTS = ("import FreeCAD, faulthandler; faulthandler.disable(); "
+              "faulthandler.enable(all_threads=True); ")
+CAE_ENTRY = "import sys; " + CAE_PATH + CAE_FAULTS + ENTRY
 GB = 1_000_000_000
+#: Python's faulthandler, on for every bench command on every host (mqucifer/print-shop#488): a
+#: process that dumps core says each thread's Python stack on its stderr first. `-I` ignores
+#: every `PYTHON*` setting, so the bench's own commands and helpers ask for it by `-X`; anything
+#: else run with Python in its container, as a script, has it by `FAULTS_ENV`.
+FAULTS = ("-X", "faulthandler")
+FAULTS_ENV = "PYTHONFAULTHANDLER"
+#: The signals faulthandler says a stack for, by the exit a process they end gives, 128 and the
+#: signal's number, as Docker and `timeout` give it.
+CRASHES = {132: "SIGILL", 134: "SIGABRT", 135: "SIGBUS", 136: "SIGFPE", 139: "SIGSEGV"}
+#: The most of a crash's stack its reply and record keep, in bytes.
+STACK_MOST = 4096
 
 
 def _text(argv: list[str], timeout: int = 120) -> str:
@@ -198,15 +219,21 @@ def container(
     in place of `work` and this checkout's package, and `cpuset` the cores it's pinned to. It
     runs the image `by_id`, the ID checked here, never a tag that may since have moved; it's
     `labels`ed with its memory, so any process can count it without inspecting it; and a
-    `deadline` kills it inside its container (`timeout`), whatever became of this host. Where
+    `deadline` kills it inside its container (`timeout`), whatever became of this host. Every
+    command runs under `timeout`, with no limit where no `deadline` is given, so it's never PID 1
+    (mqucifer/print-shop#488's review). Where
     not `pull`, Docker never fetches an image it hasn't (`--pull never`)."""
     memory = MEMORY if memory is None else memory
     found_id = image_id(image)
     if by_id and found_id is None:
         raise RuntimeError(missing(image))
     run_as = found_id if by_id and found_id is not None else image
-    if deadline is not None:
-        command = ["timeout", "-s", "KILL", str(deadline), *command]
+    # Always under `timeout`, a `deadline` or none (0, which never stops it): so the command is
+    # never PID 1, which the kernel spares every signal it has no handler of its own for. As
+    # PID 1, an abort faulthandler had re-raised came to nothing, and the process went on to end
+    # as SIGTRAP's 133, where the same abort under `timeout` is SIGABRT's 134 with its stack
+    # (mqucifer/print-shop#488's review). The same wrapper on every host, in both images.
+    command = ["timeout", "-s", "KILL", str(0 if deadline is None else deadline), *command]
     marked = [word for key, value in (labels or {}).items()
               for word in ("--label", f"{key}={value}")]
     user = f"{os.getuid()}:{os.getgid()}"
@@ -252,6 +279,9 @@ def container(
         # What a script printed before it was stopped is what says where it had got to.
         "-e",
         "PYTHONUNBUFFERED=1",
+        # And where it dumped core, its Python stack (`FAULTS`, mqucifer/print-shop#488).
+        "-e",
+        f"{FAULTS_ENV}=1",
         "-e",
         f"BENCH_IMAGE={image}",
         "-e",
@@ -272,10 +302,10 @@ def container(
 
 def bench_command(args: list[str]) -> list[str]:
     """A bench command as its container runs it (`image_for` says which image that is). `-I` so
-    nothing in /work can shadow an import."""
+    nothing in /work can shadow an import; faulthandler on (`FAULTS`)."""
     if image_for(args) == CAE_IMAGE:
-        return [CAE_PYTHON, "-I", "-c", CAE_ENTRY, *args]
-    return ["python", "-I", "-c", ENTRY, *args]
+        return [CAE_PYTHON, "-I", *FAULTS, "-c", CAE_ENTRY, *args]
+    return ["python", "-I", *FAULTS, "-c", ENTRY, *args]
 
 
 def missing(image: str) -> str:
@@ -300,9 +330,9 @@ def helper(module: str, args: list[str]) -> list[str]:
     entry = f"import sys; sys.path.insert(0, '/opt/bench'); from bench.{module} import main; main()"
     if module in CAE_HELPERS:
         # FreeCAD's modules are beside its libraries there, as for `CAE_ENTRY`.
-        entry = entry.replace("import sys; ", "import sys; sys.path.append('/opt/conda/lib'); ", 1)
-        return [CAE_PYTHON, "-I", "-c", entry, *args]
-    return ["python", "-I", "-c", entry, *args]
+        entry = entry.replace("import sys; ", "import sys; " + CAE_PATH + CAE_FAULTS, 1)
+        return [CAE_PYTHON, "-I", *FAULTS, "-c", entry, *args]
+    return ["python", "-I", *FAULTS, "-c", entry, *args]
 
 
 def timeout_for(args: list[str], folder: Path | None = None) -> int:
@@ -413,13 +443,14 @@ def run(
     container: that many seconds past the longest it may run. `memory` is its container's
     memory, where it's given more than its own (`memory_for`): a `load` offered a host with more
     (mqucifer/print-shop#380). `longer` is the longer limit it's offered where `timeout` is
-    given, as a design round gives a `load` its own limit and offers it the hour."""
+    given, as a design round gives a `load` its own limit and offers it the hour. One that dumps
+    core keeps its own exit, and its reply says where (`crashed`, mqucifer/print-shop#488)."""
     name = name or f"print-bench-{uuid.uuid4().hex[:12]}"
     if timeout is None:
         timeout = TIMEOUT if python else timeout_for(args, work)
         longer = None if python else offered(args, work)
     if python and image == CAE_IMAGE:
-        start = "import sys, runpy; sys.path.append('/opt/conda/lib'); del sys.argv[0]; "
+        start = "import sys, runpy; " + CAE_PATH + CAE_FAULTS + "del sys.argv[0]; "
         start += "runpy.run_path(sys.argv[0], run_name='__main__')"
         command = [CAE_PYTHON, "-c", start, *args]
     else:
@@ -478,6 +509,10 @@ def run(
             # study's, is no memory met (mqucifer/print-shop#380).
             trace.append(killed_met(said, memory))
         return subprocess.CompletedProcess(argv, 2, done.stdout + killed(said, memory), err)
+    crash = crashed(done.returncode, err, said)
+    if crash is not None:
+        # It dumped core: its reply says where, beside its own exit (mqucifer/print-shop#488).
+        return subprocess.CompletedProcess(argv, done.returncode, done.stdout + crash.reply(), err)
     return subprocess.CompletedProcess(argv, done.returncode, done.stdout, err)
 
 
@@ -659,6 +694,106 @@ def _where(said: list[str]) -> str:
         return ""
     seconds, what = steps[-1]
     return f". Where it was: {what}, from {seconds} s in"
+
+
+@dataclass(frozen=True)
+class Crash:
+    """A command that dumped core (mqucifer/print-shop#488): its own `exit` and the `signal` that
+    ended it, the last `step` it said it was in (`STEP_LINE`), the innermost `frame` of the
+    thread that faulted, as faulthandler said it, and each thread's Python stack, that one's
+    first, at most `STACK_MOST` bytes. "" where unsaid. Where it faulted in a `native` thread,
+    one with no Python of its own, as gmsh's or OCCT's workers, faulthandler names no thread as
+    the one that faulted: `frame` is then the main thread's innermost, and its stack first."""
+
+    exit: int
+    signal: str
+    step: str
+    frame: str
+    stack: str
+    native: bool = False
+
+    def said(self) -> str:
+        """Where it died, in words: `it dumped core (SIGSEGV) in reading CalculiX's results
+        back, at File "...", line 120 in read_frd_result`; or, in a native thread, `..., in a
+        native thread, its main thread at File ...`."""
+        where = ("" if not self.step else f" {self.step}" if self.step.startswith("between steps")
+                 else f" in {self.step}")
+        if self.native:
+            at = (", in a native thread, its main thread at " + self.frame if self.frame
+                  else ", in a native thread, with no Python frame said")
+        else:
+            at = f", at {self.frame}" if self.frame else ", with no Python stack said"
+        return f"it dumped core ({self.signal}){where}{at}"
+
+    def reply(self) -> str:
+        """Its verdict, as a reply's lines, and its stack after."""
+        text = f"verdict: NO ANSWER: {self.said()} (exit {self.exit})\n"
+        if self.stack:
+            text += f"Its Python stack at the fault, each thread's:\n{self.stack}\n"
+        return text
+
+    def plain(self) -> dict[str, object]:
+        return asdict(self)
+
+
+#: Where faulthandler begins a thread's stack: `Current thread 0x... (most recent call first):`,
+#: `Thread 0x...` for each other, or `Stack` where it says only one.
+_THREAD = re.compile(r"^(Current thread|Thread|Stack)\b.*\(most recent call first\):\s*$")
+
+
+def crashed(code: int, stderr: str, said: list[str]) -> Crash | None:
+    """A command's crash, where its exit is a signal's that faulthandler says a stack for
+    (`CRASHES`), or None: its stack read from its `stderr`, its step from what it `said` as it
+    went (`STEP_LINE`)."""
+    signal = CRASHES.get(code)
+    if signal is None:
+        return None
+    steps = [line[len(STEP_LINE) + 1 :].split(" ", 1) for line in said
+             if line.startswith(STEP_LINE + " ")]
+    step = steps[-1][1] if steps and len(steps[-1]) == 2 else ""
+    stack, frame, native = fault_stack(stderr)
+    return Crash(code, signal, step, frame, stack, native)
+
+
+def fault_stack(stderr: str) -> tuple[str, str, bool]:
+    """faulthandler's dump in a command's stderr, the innermost frame of the thread that faulted,
+    and whether that was a native thread; "" and False where there's none. The dump is its first
+    line (`Fatal Python error: ...`) and each thread's stack, the faulting thread's first, cut at
+    `STACK_MOST` bytes; the list of extension modules after is left out. A fault in a native
+    thread, one with no Python of its own, names none `Current thread`: the main thread's, whose
+    outermost frame is a `<module>`'s (or, where none is, the last listed, the oldest), is put
+    first, and its innermost frame said in its place."""
+    lines = stderr.splitlines()
+    start = next((k for k, line in enumerate(lines) if line.startswith("Fatal Python error:")),
+                 None)
+    if start is None:
+        return "", "", False
+    head = [lines[start]]
+    blocks: list[list[str]] = []
+    for line in lines[start + 1 :]:
+        if _THREAD.match(line):
+            blocks.append([line])
+        elif line.startswith(" ") and blocks:
+            blocks[-1].append(line)
+        elif line.startswith(("Extension modules:", "timeout:")) and blocks:
+            break
+        elif line.strip() and not blocks:
+            head.append(line)
+    faulted = [b for b in blocks if b[0].startswith(("Current thread", "Stack"))]
+    native = bool(blocks) and not faulted
+    if native:
+        main = next((b for b in blocks if len(b) > 1 and b[-1].rstrip().endswith("in <module>")),
+                    blocks[-1])
+        faulted = [main]
+    rest = [b for b in blocks if b not in faulted]
+    frame = next((line.strip() for b in faulted for line in b[1:]
+                  if line.strip().startswith("File ")), "")
+    text = "\n\n".join("\n".join(part) for part in [head, *faulted, *rest])
+    data = text.encode()
+    if len(data) > STACK_MOST:
+        cut = f"\n… cut at {STACK_MOST} bytes"
+        text = data[: STACK_MOST - len(cut.encode())].decode(errors="ignore") + cut
+    return text, frame, native
 
 
 #: How a command stopped at its limit replies (`past`).
