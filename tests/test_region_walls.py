@@ -21,7 +21,7 @@ import trimesh
 
 from print_shop.bench.printed import Mesh, Printed, Region, Settings, read
 from print_shop.ingest.orientation import read_part
-from print_shop.slicer.regions import _held, slice_regions, walls_depth, walls_held
+from print_shop.slicer.regions import _held, chords, slice_regions, walls_depth, walls_held
 from print_shop.study.candidate import Candidate, Shaper, faces_mesh
 from print_shop.study.loop import StudyLoop, StudyPart, run
 from print_shop.study.reading import Sliced
@@ -114,6 +114,41 @@ def test_a_band_of_layers_is_as_deep_as_the_parts_own_section(tmp_path: Path) ->
     assert found is not None and found.holds >= 10
 
 
+@pytest.mark.parametrize("long", [20.0, 30.0, 40.0])
+def test_a_box_across_the_bar_is_as_deep_as_its_section_however_short(
+    tmp_path: Path, long: float,
+) -> None:
+    """mqucifer/print-shop#481: a box across the bar's whole 20 mm width, as the study sizes a
+    region to the section, 20 to 40 mm along it, clear of its hole: more than half the width
+    deep, and no more than the width, deeper as it's longer, as fewer of its outline's points
+    are near a corner. Its corners' circles are read too: before, a box no longer than about
+    twice its width had most of its outline reached by no circle on its ridge, and read 0
+    deep, so the study's own region there was refused."""
+    box = [[55.0 - long / 2, -0.5, -0.5], [55.0 + long / 2, 20.5, 10.5]]
+    region = read({"regions": [{"name": "section", "box": box, "infill": 25}]}).regions[0]
+    found = walls_held(read_part(bar(tmp_path)), region, "z", None, 0.45, 0.2)
+    assert found is not None
+    assert min(long, 20.0) / 2 < found.depth_mm <= 20.0, found
+
+
+def test_a_chord_through_a_place_runs_to_where_the_part_ends_each_way(tmp_path: Path) -> None:
+    """mqucifer/print-shop#481: the bar's chords through a place in it, along each of its own
+    axes, from face to face; from the hole's edge where the hole is in the way; through a place
+    on a face, the face's own; and none through a place off the part."""
+    mesh = read_part(bar(tmp_path))
+    # Clear of the hole's line, on a face, and at a corner: face to face each way.
+    whole = [0, 80, 0, 20, 0, 10]
+    for at in ((45.0, 2.0, 5.0), (45.0, 2.0, 10.0), (0.0, 0.0, 0.0)):
+        found = chords(mesh, at)
+        assert found is not None, at
+        assert [v for chord in found for v in chord] == pytest.approx(whole, abs=1e-4), at
+    # On the hole's line, along the bar from the hole's edge, 3 mm past its middle.
+    for at in ((45.0, HOLE[1], 5.0), (45.0, HOLE[1], 10.0)):
+        found = chords(mesh, at)
+        assert found is not None and found[0] == pytest.approx((HOLE[0] + 3, 80), abs=1e-4)
+    assert chords(mesh, (90.0, 10.0, 5.0)) is None
+
+
 # --------------------------------------------------------------------------
 # Refused before it's sliced, or said beside its reading
 # --------------------------------------------------------------------------
@@ -131,6 +166,30 @@ def test_a_face_mesh_1_mm_deep_asked_for_6_walls_is_refused_naming_1(tmp_path: P
     assert "so it isn't sliced" in said
     (one,) = shaper._depths([_face_mesh(tmp_path, 1.0, 1)], (0.0, 0.0, 0.0))
     assert one.startswith("latch-faces is ") and one.endswith("holds at most 1 wall of 0.41 mm")
+
+
+@pytest.mark.parametrize("asked", [{"walls": 6}, {"infill": 25}])
+def test_a_section_sized_box_isnt_refused(tmp_path: Path, asked: dict[str, Any]) -> None:
+    """mqucifer/print-shop#481: the box the study sizes to the bar's section through a place,
+    40 mm along it and across its whole width and depth, asking 6 walls or 25% infill, is a
+    candidate; before, its depth read 0 mm, so its walls were refused and its infill, as
+    `loop._infill_room` reads it, too shallow to build."""
+    from print_shop.study.loop import _infill_room
+
+    shaper = Shaper(read_part(bar(tmp_path)), tmp_path / "meshes", None, _assembly(tmp_path),
+                    "bar")
+    box = [[35.0, -0.5, -0.5], [75.0, 20.5, 10.5]]
+    made = shaper.candidate("c1", {"regions": [{"name": "section", "box": box, **asked}]})
+    (region,) = made.regions
+    assert region.contains((55.0, 10.0, 5.0))
+    depth = walls_held(shaper.mesh, region, "z", None, 0.45, 0.2)
+    assert depth is not None and depth.holds >= 6, depth
+    if "walls" in asked:
+        assert made.notes and made.notes[0].startswith("section is "), made.notes
+    else:
+        part = type("Part", (), {"shaper": shaper, "defaults": Settings(line_width=0.45,
+                                                                        layer_height=0.2)})()
+        _infill_room(part, made, 3.43, 2)
 
 
 def test_the_models_regions_round_the_joints_are_held_to_their_depth(tmp_path: Path) -> None:

@@ -576,9 +576,22 @@ def _typical(mask: np.ndarray, grid: gcode.Grid, segments: np.ndarray) -> float:
     depth = _eroded(mask)
     padded = np.pad(depth, 1)
     ny, nx = depth.shape
-    around = np.max([padded[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx]
-                     for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx], axis=0)
-    ridge_rows, ridge_cols = np.nonzero((depth > 0) & (depth >= around))
+
+    def moved(dy: int, dx: int) -> np.ndarray:
+        return np.asarray(padded[1 + dy:1 + dy + ny, 1 + dx:1 + dx + nx])
+
+    around = np.max([moved(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx],
+                    axis=0)
+    ridge = depth >= around
+    # And its branches to the convex corners: each cell as deep as both of an opposite pair of
+    # its neighbours and deeper than one, across the branch. Without them a box no longer than
+    # about twice its width had most of its outline reached by no circle, and read 0 deep
+    # (mqucifer/print-shop#481). Any cell's circle is one in the section, so more of them only
+    # find a larger circle where one reaches.
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        one, other = moved(dy, dx), moved(-dy, -dx)
+        ridge |= (depth >= one) & (depth >= other) & (depth > np.minimum(one, other))
+    ridge_rows, ridge_cols = np.nonzero((depth > 0) & ridge)
     edge_rows, edge_cols = np.nonzero(depth == 1)
     if len(ridge_rows) == 0 or len(edge_rows) == 0:
         return 0.0
@@ -668,6 +681,65 @@ def walls_held(part: trimesh.Trimesh, region: Region, layers: str, base: Path | 
     depth = round(float(np.median(found)), 2)
     return Depth(region.name, depth, _held(depth, spacing, width_mm), round(spacing, 4),
                  width_mm)
+
+
+#: How far a point may lie off the part and its chord still be read through it, in mm
+#: (`chords`): a figure's worst point may lie on a face.
+CHORD_REACH_MM = 0.5
+
+
+def _crossings(segments: np.ndarray, along: int, at: float) -> np.ndarray:
+    """Where a section's outline, `segments` (x0, y0, x1, y1) a row, crosses the line through
+    the section that runs along its coordinate `along` (0 or 1) at `at` on the other: sorted,
+    even-odd as `gcode.Grid.fill` counts them, a segment holding its lower end only."""
+    if len(segments) == 0:
+        return np.zeros(0)
+    seg = np.asarray(segments, dtype=float)
+    if along == 1:
+        seg = seg[:, [1, 0, 3, 2]]
+    lo, hi = np.minimum(seg[:, 1], seg[:, 3]), np.maximum(seg[:, 1], seg[:, 3])
+    hit = seg[(lo <= at) & (hi > at)]
+    t = (at - hit[:, 1]) / (hit[:, 3] - hit[:, 1])
+    return np.sort(hit[:, 0] + t * (hit[:, 2] - hit[:, 0]))
+
+
+def chords(part: trimesh.Trimesh, at: tuple[float, float, float]
+           ) -> tuple[tuple[float, float], ...] | None:
+    """The part's chord through `at` along each of its own axes, x, y and z, in its own axes:
+    from where the line through it along that axis enters the part to where it leaves, read
+    from the part's section in a plane holding that line (mqucifer/print-shop#481). None where
+    `at` lies more than `CHORD_REACH_MM` off the part along any of them."""
+    point = np.asarray(at, dtype=float)
+    found: list[tuple[float, float]] = []
+    for axis in range(3):
+        # A plane holding the line: square to the next axis, its section in the other two.
+        square = (axis + 1) % 3
+        order = _TO_UP["xyz"[square]]
+        body = _up_mesh(part, "xyz"[square])
+        along = order.index(axis)
+        other = order[1 - along]
+        chord = None
+        # A point on a face has its line along the face: moved in off it, a step at a time.
+        for step in _CHORD_STEPS:
+            segments = _segments(body, float(point[square]) + step)
+            ends = _crossings(segments, along, float(point[other]) + step)
+            if len(ends) < 2 or len(ends) % 2:
+                continue
+            spans = ends.reshape(-1, 2)
+            off = np.maximum(spans[:, 0] - point[axis], point[axis] - spans[:, 1]).clip(min=0)
+            best = int(np.argmin(off))
+            if off[best] <= CHORD_REACH_MM:
+                chord = (float(spans[best, 0]), float(spans[best, 1]))
+                break
+        if chord is None:
+            return None
+        found.append(chord)
+    return tuple(found)
+
+
+#: The steps a chord's plane and line are moved off a point by, in mm, the least first, where
+#: the point lies on a face (`chords`): within `CHORD_REACH_MM`.
+_CHORD_STEPS = (1e-6, -1e-6, 0.01, -0.01, 0.1, -0.1, CHORD_REACH_MM, -CHORD_REACH_MM)
 
 
 def regions_meet(first: Region, second: Region, layers: str, base: Path | None) -> bool:

@@ -35,6 +35,7 @@ FreeCAD's Part module, in the second image (`cae.py`).
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -316,6 +317,30 @@ def layer_core(
         if left.Area <= 1e-9:
             left = None
     return left, outline
+
+@dataclass(frozen=True)
+class Extent:
+    """What of a part a region holds, its cells (mqucifer/print-shop#481): their box in the
+    part's own axes, their narrowest width and their volume, in mm and mm³."""
+
+    low: tuple[float, float, float]
+    high: tuple[float, float, float]
+    width_mm: float
+    volume_mm3: float
+
+
+def extent(region: Region, shared: Any) -> Extent:
+    """A region's cells, `shared`, the part's solid within its shape, in the part's own axes:
+    their box, and their narrowest width, the least of that box's three sides, and a cylinder's
+    diameter where that's less, as a cylinder turned off the axes has a box wider than it."""
+    box = shared.BoundBox
+    low = (float(box.XMin), float(box.YMin), float(box.ZMin))
+    high = (float(box.XMax), float(box.YMax), float(box.ZMax))
+    width = min(float(box.XLength), float(box.YLength), float(box.ZLength))
+    if isinstance(region.shape, Cylinder):
+        width = min(width, 2 * region.shape.radius)
+    return Extent(low, high, width, float(shared.Volume))
+
 
 def region_solid(region: Region, part: Any, layers: int, folder: Path) -> Any:
     """A region's shape as a solid, in the part's own axes. A `layers` region is a slab across

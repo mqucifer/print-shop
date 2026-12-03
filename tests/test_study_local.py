@@ -125,7 +125,7 @@ def test_defaults_passing_with_one_hot_place_get_a_region_there_lighter_than_a_w
     part: StudyPart, tmp_path: Path,
 ) -> None:
     """The defaults' core is at 90% of its limit at one place under both cases: they pass,
-    thin. Before the model's first turn the study queues the defaults plus a cylinder there,
+    thin. Before the model's first turn the study queues the defaults plus a region there,
     their own pattern at 25%, a density its tests check; it gives the margin. The model reads
     the whole part's infill at 25% too, which passes with the margin but is heavier, so the rule
     recommends the defaults plus the region, the study tries no whole-part change of its own,
@@ -166,7 +166,10 @@ def test_defaults_passing_with_one_hot_place_get_a_region_there_lighter_than_a_w
         "### The alternative: the whole part changed")
     assert readme.index("## The choice") < local < whole < readme.index("| the lightest")
     first = readme[local:whole]
-    assert "**c1** (the profile's own; region study-1: a cylinder 5 mm in radius" in first
+    # Sized to the bar's section there, its whole width and depth, and along it 20 mm, its
+    # larger chord, either side, up to the hole (mqucifer/print-shop#481).
+    assert "**c1** (the profile's own; region study-1: from (22.5, -0.5, -0.5) to (60, 20.5, " \
+        "10.5)" in first
     assert "25% infill) (recommended): 20.5 g" in first and "against the defaults' 20 g" in first
     assert "- region study-1, 25% infill: at (40, 10, 5), its core (its infill) at 90% of its " \
         "limit in defaults under standing\n" in first

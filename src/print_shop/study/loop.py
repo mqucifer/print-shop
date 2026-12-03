@@ -88,7 +88,13 @@ from print_shop.bench.printed import Settings
 from print_shop.core.state import Orientation
 from print_shop.expert.client import CutOff, LLMConfig, Stopped, TimedOut, chat_with_tools
 from print_shop.setup.proposal import LoopCall
-from print_shop.slicer.regions import INFILL_LINES, infill_depth, walls_depth, walls_held
+from print_shop.slicer.regions import (
+    INFILL_LINES,
+    chords,
+    infill_depth,
+    walls_depth,
+    walls_held,
+)
 from print_shop.study.candidate import (
     DEFAULTS,
     OWN,
@@ -302,7 +308,11 @@ TOOLS: list[dict[str, Any]] = [
         "its own is walled round its own outline from every side, so it holds one wall for each "
         "two bead spacings of its depth in the part (a face mesh 1 mm deep holds 1): choose its "
         "depth (margin) and walls together. One asking more than it holds is refused before "
-        "it's sliced, saying what fits. Where the budget can't read every candidate queued, "
+        "it's sliced, saying what fits. A region at a place is read at least 3 of load's "
+        "elements across, or has no answer: size it to the section it's in, across its whole "
+        "width and depth through the place and along the part by at least its depth either "
+        "side, as a small patch barely lowers a bent section's strain. Where the budget can't "
+        "read every candidate queued, "
         "each is sliced and the reads go by `rank` (1 first: what most likely gains margin for "
         "each gram), then the lightest first.",
         {"why": _TEXT, "rank": {"type": "integer", "minimum": 1},
@@ -1595,9 +1605,12 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
     Where passing defaults are given regions first (mqucifer/print-shop#469), each region is on
     the defaults: at a place that keeps them from the margin, its skin's walls, or its core's
     own pattern denser, at a density the tests of that pattern check, and at the next step a
-    stronger pattern, gyroid (grid where the defaults are gyroid), at a checked density too;
-    its cylinder sized to the part's section there, the least of `RADII_MM` deep enough for its
-    infill. Combined, the regions of the passes that each gave their place the margin."""
+    stronger pattern, gyroid (grid where the defaults are gyroid), at a checked density too.
+    Combined, the regions of the passes that each gave their place the margin.
+
+    At a point, every such region is a box sized to the part's section there (`_section`,
+    mqucifer/print-shop#481); where that section can't be read, a cylinder, on passing defaults
+    the least of `RADII_MM` deep enough for its infill."""
     if target.kind == "combine":
         return [_combined(part, state, target)]
     thin_margin = loop.strategy.thin_margin if loop.strategy is not None else THIN_MARGIN
@@ -1690,6 +1703,15 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
             found.append((f"{on} with a region round {', '.join(named)}, {said}", region(
                 setting, value, [{"joints": named, "margin": margin, **extra}])))
         if first.at is None:
+            continue
+        # Sized to the part's section through the place (mqucifer/print-shop#481): a region
+        # smaller than load's mesh can't be read, and a small dense patch barely stiffens a bent
+        # section, so it spans the section and runs along the part.
+        section = _section(part, first.at)
+        if section is not None:
+            box, words = section
+            item = {"name": f"study-{len(state.built) + 1}", "box": box, **extra}
+            found.append((f"{on} with {words}, {said}", region(setting, value, [item])))
             continue
         radii = RADII_MM if local else (BOX_MM,)
         items = [{"name": f"study-{len(state.built) + 1}", "cylinder": cylinder, **extra}
@@ -1791,13 +1813,51 @@ def _infill_room(part: StudyPart, candidate: Candidate, room: float, walls: int)
                 "them, or Orca can't build it as asked")
 
 
+#: How far past the part's faces a region sized to its section reaches, in mm (`_section`): so
+#: it holds the whole section, its skin too, whatever Orca's outline rounds.
+SECTION_PAST_MM = 0.5
+
+
+def _section(part: StudyPart, at: tuple[float, float, float]
+             ) -> tuple[list[list[float]], str] | None:
+    """The region the study builds at a place, sized to the part's section through it
+    (mqucifer/print-shop#481), read from the part's own mesh (`regions.chords`): its chords
+    through the place along its own axes, the longest the way the part runs, its load path, and
+    the other two its section's width and depth. A box across the whole section, both ways,
+    `SECTION_PAST_MM` past its faces, and along the part by the section's larger chord either
+    side, so at least its depth whichever way it's bent, within the part's chord that way. A
+    region smaller than `load`'s mesh is one or two elements across and can't be read, and a
+    small dense patch barely changes a bent section's curvature, so barely lowers its strain:
+    one that spans the section over a length of the part stiffens it. Its grams and time are
+    what Orca slices. None where the place's section can't be read: the cylinders, as before.
+    The box and the words that say it."""
+    found = chords(part.shaper.mesh, at)
+    if found is None:
+        return None
+    lengths = [high - low for low, high in found]
+    path = max(range(3), key=lambda k: lengths[k])
+    across = [k for k in range(3) if k != path]
+    depth = max(lengths[k] for k in across)
+    low, high = [0.0] * 3, [0.0] * 3
+    for k in across:
+        low[k] = round(found[k][0] - SECTION_PAST_MM, 3)
+        high[k] = round(found[k][1] + SECTION_PAST_MM, 3)
+    start, end = found[path]
+    low[path] = round(max(at[path] - depth, start - SECTION_PAST_MM), 3)
+    high[path] = round(min(at[path] + depth, end + SECTION_PAST_MM), 3)
+    where = ", ".join(f"{v:g}" for v in at)
+    words = (f"a box across the section through ({where}), {lengths[across[0]]:.3g} mm along "
+             f"{'xyz'[across[0]]} by {lengths[across[1]]:.3g} along {'xyz'[across[1]]}, and "
+             f"{depth:.3g} mm either side along {'xyz'[path]}, the way the part runs, within it")
+    return [low, high], words
+
+
 def _round(part: StudyPart, at: tuple[float, float, float],
            turn: tuple[float, float, float], radius: float = BOX_MM) -> dict[str, Any] | None:
     """A cylinder `radius` round a place, along the layers' axis of the pose `turn`
     (the candidate's it's built on, which may not be the part's own) and `BOX_MM` each way
-    along it, within the part's own bounds: that place's region. A cylinder, not a box: the
-    reader of a region's depth (`regions.walls_held`) reads the circles on its section's ridge,
-    and a square's ridge is its middle alone. None where the pose stands no own axis up."""
+    along it, within the part's own bounds: that place's region where its section can't be read
+    (`_section`). None where the pose stands no own axis up."""
     from print_shop.slicer.regions import Pose
 
     axis = Pose.of(part.shaper.mesh, turn).layers() or ""

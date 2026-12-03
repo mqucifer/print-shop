@@ -125,6 +125,8 @@ class Layered:
     _islands: tuple[tuple[slices.Mesh, float], ...] | None = None
     _region_meshes: dict[str, slices.Mesh] = field(default_factory=dict)
     _shared: dict[str, tuple[float, float]] = field(default_factory=dict)
+    #: Each region's cells, by its name (`as_printed.extent`).
+    extents: dict[str, as_printed.Extent] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         settings = self.printed.settings
@@ -160,6 +162,9 @@ class Layered:
             self.regions.append((region, solid))
             #: Where it holds the part along its layers (`span`).
             self._shared[region.name] = as_printed._span(shared, self.layers)
+            #: Its cells' box, narrowest width and volume, which `load` meshes it to
+            #: (`load.resolved`, mqucifer/print-shop#481).
+            self.extents[region.name] = as_printed.extent(region, shared)
         self.line = float(settings.line_width or 0)
         #: One ring of an island's walls, a bead's spacing (`as_printed.wall_thickness`).
         self.ring = as_printed.wall_thickness(1, self.line, self.height)

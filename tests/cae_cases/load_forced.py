@@ -43,7 +43,15 @@ Nothing here changes how the bench reads anything else.
 - `mitred`: every square edge's wedges mitred, unrefined, the reference at an edge across the
   stress where the mitre stands, as at `load`'s own mesh;
 - `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
-  the operator's (a1): a read held to its formula at every mesh, refined or not);
+  the operator's (a1): a read held to its formula at every mesh, refined or not), and no region
+  meshed to its width (mqucifer/print-shop#481);
+- `cap:N`, or `cap:N,cells:X`: a read meshes again round N places at the most, as a part with
+  more places near its limit than `REFINE_MOST` does, each reaching X cells each way where
+  given (mqucifer/print-shop#481);
+- `regions-only`: no place meshed again finer for a core in doubt, each region meshed to its
+  width (mqucifer/print-shop#481);
+- `regions-unresolved`: each region meshed as the part round it, its other refinements as they
+  are, as before mqucifer/print-shop#481;
 - `ccx-corrections`: a direct solve's corrections each solved by CalculiX from scratch, as
   before mqucifer/print-shop#409, not on `load`'s own factor of its stiffness;
 - `stiffness`: `load`'s own K, assembled for its corrections' factor, compared with CalculiX's,
@@ -211,6 +219,23 @@ elif mode in ("indefinite-k", "singular-k", "wrong-k"):
     load._Model._stiffness = made_wrong
 elif mode == "unrefined":
     load.refined = lambda fine, coarse, size, rest=False: []
+    load.resolved = lambda assembly, cores: []
+elif mode.startswith("cap:"):
+    # A read meshes again round this many places at the most, where it's `REFINE_MOST`: a
+    # planted part with more places near its limit than that (mqucifer/print-shop#481).
+    # With `,cells:X`, each place reaches X of its cells each way, where it's `REFINE_CELLS`,
+    # `HELD_ZONE` at the least: small, so a worst meshed again round can move out again.
+    cap, _, cells = mode.removeprefix("cap:").partition(",cells:")
+    load.REFINE_MOST = int(cap)
+    if cells:
+        load.REFINE_CELLS = float(cells)
+elif mode == "regions-only":
+    # No place meshed again finer for a core in doubt, each region meshed to its width
+    # (mqucifer/print-shop#481): the regions' own resolving alone.
+    load.refined = lambda fine, coarse, size, rest=False: []
+elif mode == "regions-unresolved":
+    # Each region meshed as the part round it, as before mqucifer/print-shop#481.
+    load.resolved = lambda assembly, cores: []
 elif mode == "mitred":
     # The physical reference at an edge across the stress: every square edge mitred, as the
     # wedges stand it at `load`'s own mesh, read unrefined (mqucifer/print-shop#363).
