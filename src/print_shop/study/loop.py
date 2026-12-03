@@ -21,6 +21,12 @@ with tools, as the print loop is (`setup.loop`, mqucifer/print-shop#129), never 
   so far, which candidates no other beats on time, grams and margin at once;
 - **`past_studies`**: the lessons kept from studies of parts with the same traits and joints,
   and what those studies recommended (`study.lessons`);
+- **`measure`**: the part at points of its own axes, by the bench's `measure`: the section through
+  each, the nearest edges and corners with their radius and distance, and how deep each lies
+  against the defaults' skin (`study.sees`, mqucifer/print-shop#478). And, where it takes images,
+  the model is sent a cut through the part at each limiting place, the defaults' before its
+  first turn and each candidate's as it lands, the place marked with its load's way and the
+  candidate's regions drawn (`StudyPart.picturing`);
 - **`recommend`**: one candidate read, or none, with the reason, and what it found, as lessons
   for later parts. It ends the loop. Code refuses one that fails a case or has no answer under
   one, and one before the model has read `LEAST_OWN` candidates of its own: it's there to study
@@ -109,6 +115,19 @@ from print_shop.study.reading import (
     margin_said,
     provisional,
     unchecked,
+)
+from print_shop.study.sees import (
+    MOST_PICTURES,
+    MOST_POINTS,
+    SHOWN_BEFORE,
+    Measuring,
+    Picture,
+    Picturing,
+    Place,
+    measured_said,
+    merged,
+    message,
+    toward,
 )
 from print_shop.study.solid import (
     Depth,
@@ -228,6 +247,19 @@ _SYSTEM = (
     f"you found as lessons for later parts like this. Read at least {LEAST_OWN} candidates of "
     "your own first. Nothing is printed: the Sponsor decides at the gate."
 )
+#: When to look and to measure (mqucifer/print-shop#478), said where the study has them.
+_LOOK = (
+    " You're sent a cut through the part at each limiting place, the defaults' first and each "
+    "candidate's as it lands, the place ringed and its load's way drawn: look at it before you "
+    "propose a region there, for what the place is, a sharp inside corner, a rounded one, a thin "
+    "wall or a thick section."
+)
+_MEASURE = (
+    " `measure` a place before you propose a region at it: the section through it, the nearest "
+    "edge or corner with its radius and distance, and how deep it lies against the skin. Size "
+    "the region to the section measured, its radius and depth to what's there, and say in its "
+    "`why` what you measured."
+)
 
 
 def _fn(name: str, description: str, properties: dict[str, Any],
@@ -283,6 +315,13 @@ TOOLS: list[dict[str, Any]] = [
         "built in each region, and the trade-off so far.", {}, []),
     _fn("past_studies", "The lessons kept from studies of parts with this part's traits and "
         "joints, and what those studies recommended.", {}, []),
+    _fn("measure", "Measure the part at points of its own axes, as a region's are given: the "
+        "part's section through each, its shortest chord; the nearest edges and corners, inside "
+        "or outside, sharp or rounded, with their radius and distance; and how deep each lies "
+        "under its nearest face, in the defaults' skin or in their core. Measure a place before "
+        "you propose a region at it, and size the region to the section measured.",
+        {"points": {"type": "array", "items": _POINT, "minItems": 1, "maxItems": MOST_POINTS}},
+        ["points"]),
     _fn("recommend", "The candidate to print with, by its name (or \"none\" where none "
         "passes), why against the defaults, and what you found as lessons for later parts. "
         "Ends the study.",
@@ -309,6 +348,9 @@ class StudyLoop:
     #: The strategy the model proposes inside, where the part has load cases
     #: (`study.strategy`): None reads what the model asks, as before it.
     strategy: Strategy | None = field(default_factory=Strategy)
+    #: Whether the model takes images (mqucifer/print-shop#478): where it doesn't, no picture is
+    #: sent, the text says so, and the study runs as before.
+    sees: bool = True
 
 
 @dataclass
@@ -365,6 +407,11 @@ class StudyPart:
     #: the case's name, as the solid pass projects them past their own (`project`,
     #: mqucifer/print-shop#423): set by the run from its solid pass, none until then.
     larger: dict[str, int] = field(default_factory=dict)
+    #: How a candidate's limiting places are drawn (`sees.BenchRender`), and how the part is
+    #: measured (`sees.BenchMeasure`), mqucifer/print-shop#478: None draws none, and offers no
+    #: `measure`, as before.
+    picturing: Picturing | None = None
+    measuring: Measuring | None = None
 
 
 @dataclass
@@ -838,6 +885,10 @@ class _State:
     regions_first: bool = False
     limiting: list[GivesFirst] = field(default_factory=list)
     queued_first: list[str] = field(default_factory=list)
+    #: The readings landed and said whose limiting places aren't drawn for the model yet, by
+    #: name; and each `measure` asked, by its points, with what it said (mqucifer/print-shop#478).
+    to_show: list[str] = field(default_factory=list)
+    measured: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.ready = threading.Condition(self.lock)
@@ -2008,6 +2059,154 @@ def _explore_first(loop: StudyLoop, part: StudyPart, state: _State) -> str:
             + ". `wait` for them, then recommend again.")
 
 
+# --------------------------------------------------------------------------
+# What the model sees and measures (mqucifer/print-shop#478)
+# --------------------------------------------------------------------------
+
+
+#: The most pictures one message sends, the readings' in their order.
+MOST_SENT = 2 * MOST_PICTURES
+
+
+def _tools(part: StudyPart) -> list[dict[str, Any]]:
+    """The tools the model is given: `measure` only where the part can be measured."""
+    return [t for t in TOOLS if part.measuring is not None or t["function"]["name"] != "measure"]
+
+
+def _system(loop: StudyLoop, part: StudyPart) -> str:
+    """The instructions, with when to look and to measure where the study has them."""
+    return (_SYSTEM + (_LOOK if part.picturing is not None and loop.sees else "")
+            + (_MEASURE if part.measuring is not None else ""))
+
+
+def _way(part: StudyPart, case: Case | None, whose: str | None = None
+         ) -> tuple[float, float, float] | None:
+    """The way a case's load pulls, in the part's own axes: its `--toward` in the assembly's,
+    turned back as the assembly places the part, or `whose`, a part identical to it. None with
+    no case."""
+    if case is None:
+        return None
+    way = toward(case.args)
+    assembly, name = part.shaper.assembly, whose or part.shaper.part
+    if assembly is not None and name is not None:
+        with contextlib.suppress(KeyError, StopIteration, ValueError):
+            way = assembly.part(name).matrix().T @ way
+    return (round(float(way[0]), 4) + 0.0, round(float(way[1]), 4) + 0.0,
+            round(float(way[2]), 4) + 0.0)
+
+
+def _places(loop: StudyLoop, part: StudyPart, state: _State, reading: Reading) -> list[Place]:
+    """A reading's limiting places, in the part's own axes, the most loaded first
+    (`sees.merged`): each case's worst figure that says where; and for the defaults, each place
+    the strategy targets that has a point (`_aims`), where it holds the study."""
+    by_case = {c.name: c for c in part.cases}
+    name = reading.candidate.name
+    found: list[Place] = []
+    for case in reading.cases:
+        placed = [f for f in case.figures if f.where is not None and len(f.where) == 3
+                  and math.isfinite(f.share)]
+        worst = max(placed, key=lambda f: f.share, default=None)
+        if worst is None:
+            continue
+        whose = worst.name if worst.name and worst.name != part.name else None
+        assert worst.where is not None
+        at = _own(part, whose)((float(worst.where[0]), float(worst.where[1]),
+                                float(worst.where[2])))
+        way = f", {worst.way}" if worst.way else ""
+        found.append(Place(at, _way(part, by_case.get(case.case), whose),
+                           f"{name}'s worst under {case.case}, {worst.what} at "
+                           f"{100 * worst.share:.0f}% of its limit{way}", worst.share))
+    if name == DEFAULTS and loop.strategy is not None and part.cases:
+        with contextlib.suppress(Exception):
+            for aim in _aims(part, state):
+                if aim.at is None or aim.part:
+                    continue
+                found.append(Place(aim.at, _way(part, by_case.get(aim.case.split(", ")[0])),
+                                   aim.said(), aim.share))
+    return merged(found)
+
+
+def _show(loop: StudyLoop, part: StudyPart, state: _State, messages: list[dict[str, Any]],
+          names: list[str]) -> None:
+    """Each reading's limiting places drawn and sent to the model, as a message of their own
+    after its tools' replies: the pictures sent before are replaced by a note, as the design
+    rounds replace theirs. None where the model takes no images, or nothing draws them."""
+    state.to_show = [n for n in state.to_show if n not in names]
+    if part.picturing is None or not loop.sees or not names:
+        return
+    began = time.monotonic()
+    by_name = {r.candidate.name: r for r in state.readings}
+    drawn: list[Picture] = []
+    for name in names:
+        reading = by_name.get(name)
+        if reading is None or not reading.cases or len(drawn) >= MOST_SENT:
+            continue
+        places = _places(loop, part, state, reading)[:MOST_SENT - len(drawn)]
+        if not places:
+            continue
+        try:
+            drawn += part.picturing(reading.candidate, places, part.workdir / name / "pictures")
+        except Exception as exc:  # noqa: BLE001 - a picture that can't be drawn is said
+            why = f"{type(exc).__name__}: {exc}"[:300]
+            drawn += [Picture(p, "", p.said, error=why) for p in places]
+    if not drawn:
+        return
+    for index, sent in enumerate(messages):
+        if sent.get("role") == "user" and isinstance(sent.get("content"), list):
+            messages[index] = {**sent, "content": SHOWN_BEFORE}
+    shown = [p for p in drawn if p.path is not None]
+    header = (f"A cut through the part at each limiting place of {', '.join(names)}, in its own "
+              "axes, as a region's are given: what the place is, a sharp inside corner, a "
+              "rounded one, a thin wall or a thick section, before you propose a region there.")
+    messages.append(message(drawn, header))
+    state.calls.append(LoopCall(
+        tool="(pictures)", arguments={"of": names, "cuts": [p.cut for p in drawn]},
+        result=f"{len(shown)} of {len(drawn)} drawn and sent" + "".join(
+            f"; not drawn, {p.place.said}: {p.error}" for p in drawn if p.path is None)[:1200],
+        seconds=round(time.monotonic() - began, 2)))
+
+
+def _points(args: dict[str, Any]) -> list[tuple[float, float, float]]:
+    """`measure`'s points, as given.
+
+    Raises:
+        ValueError: Saying what a point is, where one isn't.
+    """
+    given = args.get("points")
+    if isinstance(given, list) and len(given) == 3 and all(
+            isinstance(v, int | float) for v in given):
+        given = [given]
+    if not isinstance(given, list) or not given:
+        raise ValueError("`points` is a list of points, each [x, y, z] in the part's own axes")
+    if len(given) > MOST_POINTS:
+        raise ValueError(f"measure takes {MOST_POINTS} points at the most, not {len(given)}")
+    found = []
+    for point in given:
+        if not (isinstance(point, list | tuple) and len(point) == 3 and all(
+                isinstance(v, int | float) and math.isfinite(v) for v in point)):
+            raise ValueError(f"a point is [x, y, z] in the part's own axes, not {point!r}")
+        found.append((float(point[0]), float(point[1]), float(point[2])))
+    return found
+
+
+def _measure(part: StudyPart, state: _State, args: dict[str, Any]) -> str:
+    """The part measured at the model's points (`sees.BenchMeasure`): each point measured once
+    a study."""
+    if part.measuring is None:
+        return "refused: this study can't measure the part: it has no STEP file to measure"
+    points = _points(args)
+    key = json.dumps([[round(v, 3) for v in p] for p in points])
+    if key in state.measured:
+        return f"measured before:\n{state.measured[key]}"
+    try:
+        record = part.measuring(points, part.workdir / "measure" / f"{len(state.measured) + 1}")
+    except Exception as exc:  # noqa: BLE001 - the bench failing is said, never a crash
+        return f"measure couldn't: {type(exc).__name__}: {exc}"[:400]
+    said = measured_said(record, part.defaults)
+    state.measured[key] = said
+    return said
+
+
 def _user(part: StudyPart, loop: StudyLoop, base: Reading,
           strategy_lines: list[str] | None = None) -> str:
     d = part.defaults
@@ -2045,6 +2244,10 @@ def _user(part: StudyPart, loop: StudyLoop, base: Reading,
     if part.lessons:
         lines += ["", "Kept lessons from studies of parts like this one:",
                   *(f"- {line}" for line in part.lessons)]
+    if part.picturing is not None and not loop.sees:
+        lines += ["", "No picture of the part is sent: the model here takes no images."
+                  + (" `measure` a place to see what it is." if part.measuring is not None
+                     else "")]
     return "\n".join(lines)
 
 
@@ -2100,7 +2303,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         state.finished.add(DEFAULTS)
     state.by_key[base.candidate.key()] = base
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _SYSTEM},
+        {"role": "system", "content": _system(loop, part)},
         {"role": "user", "content": _user(part, loop, base, _strategy_said(loop, part, state))},
     ]
     model_calls = 0
@@ -2158,6 +2361,15 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         except BaseException:
             _stop_all(part, state)
             raise
+    if not base.error:
+        try:
+            # The defaults' limiting places, drawn before the model's first turn
+            # (mqucifer/print-shop#478).
+            _show(loop, part, state, messages, [DEFAULTS])
+        except Exception as exc:  # noqa: BLE001 - pictures never end a study
+            state.calls.append(LoopCall(tool="(pictures)", arguments={"of": [DEFAULTS]},
+                                        result=f"not drawn: {type(exc).__name__}: {exc}"[:400],
+                                        seconds=0.0))
     if base.error:
         # The part and the profiles are every candidate's: what refuses the defaults, such as a
         # plate that won't take the filament, refuses them all. One no host could take, as one
@@ -2174,7 +2386,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
             if time.monotonic() - started > loop.max_seconds:
                 return ended(f"past its limit of {loop.max_seconds:g} s, with no recommendation")
             try:
-                message = loop.chat(messages, TOOLS)
+                message = loop.chat(messages, _tools(part))
             except CutOff as exc:
                 model_calls += 1
                 state.calls.append(LoopCall(tool="(model)", arguments={}, result=f"cut off: {exc}",
@@ -2220,6 +2432,16 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                                  "content": result})
                 if done is not None:
                     return ended("recommended", **done)
+            if state.to_show:
+                # The landed readings' places, after the turn's replies: a tool's reply can't
+                # carry an image (mqucifer/print-shop#478).
+                try:
+                    _show(loop, part, state, messages, list(state.to_show))
+                except Exception as exc:  # noqa: BLE001 - pictures never end a study
+                    state.to_show.clear()
+                    state.calls.append(LoopCall(
+                        tool="(pictures)", arguments={}, seconds=0.0,
+                        result=f"not drawn: {type(exc).__name__}: {exc}"[:400]))
     except BaseException as exc:
         # An interrupt, or what no tool answers for (a mesh that won't write, a full disk):
         # nothing is left running, and the table so far is written, before it's raised.
@@ -2258,6 +2480,8 @@ def _tool(loop: StudyLoop, part: StudyPart, state: _State, name: str, args: dict
         return _read(loop, part, state, args), None
     if name == "wait":
         return _wait(loop, state, started, stop, part), None
+    if name == "measure" and part.measuring is not None:
+        return _measure(part, state, args), None
     if name == "past_studies":
         lines = ["Kept lessons for parts with these keys "
                  f"({', '.join(part.keys) or 'no traits or joints'}):",
@@ -2276,7 +2500,8 @@ def _tool(loop: StudyLoop, part: StudyPart, state: _State, name: str, args: dict
                     "them in hand:\n" + "\n".join(
                         _landed_said(state, _strategy_said(loop, part, state))), None)
         return _recommend(loop, state, args, part)
-    return f"no tool {name!r}: published, read, wait, past_studies or recommend", None
+    offered = ", ".join(t["function"]["name"] for t in _tools(part))
+    return f"no tool {name!r}: {offered}", None
 
 
 def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any]) -> str:
@@ -2392,6 +2617,8 @@ def _landed_said(state: _State, strategy: list[str] | None = None) -> list[str]:
     order = {r.candidate.name: k for k, r in enumerate(state.readings)}
     names = sorted(state.unsaid, key=lambda n: order[n])
     state.unsaid.clear()
+    # Each drawn for the model once its turn's replies are in (mqucifer/print-shop#478).
+    state.to_show += [n for n in names if n not in state.to_show]
     lines = []
     for name in names:
         reading = state.readings[order[name]]

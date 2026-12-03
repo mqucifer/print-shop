@@ -420,3 +420,68 @@ def test_a_window_whose_edge_lies_on_a_face_draws(work: Path, cut: str) -> None:
         "--size", "256", "--renders-out", "edge",
     )  # fmt: skip
     assert record["verdict"] == "OK", text
+
+
+def test_a_marked_point_is_ringed_with_its_way_on_each_cut_through_it(work: Path) -> None:
+    """mqucifer/print-shop#478: a mark rings its point where the cut passes through it, an
+    arrow along its way as that lies in the plane, a cross where its way runs into the plane,
+    away from the viewer; and one off the plane is said, not drawn. Drawn after the checks: the
+    cut's verdict and areas are as without them."""
+    cut = "at=5,2,5,normal=0,-1,0,up=0,0,1"
+    text, record = ask(
+        work, "render", "cube.step", "--views", "--cut", cut, "--mark", "5,2,5,1,0,0",
+        "--mark", "8,2,8,0,1,0", "--mark", "5,7,5", "--size", str(SIZE), "--renders-out", "marks",
+    )  # fmt: skip
+    assert record["verdict"] == "OK", text
+    found = the_cut(record)
+    along, into, off = found["marks"]
+    scale = found["px_per_mm"]
+    margin = (SIZE - 10 * scale) / 2
+    # u is +x and v +z, from the point (5, 2, 5): the plane's middle.
+    assert along["px"] == pytest.approx([5 * scale + margin, SIZE - (5 * scale + margin)], abs=0.6)
+    assert along["way_drawn"] == "along the plane" and along["way_in_plane"] == pytest.approx(1.0)
+    assert into["way_drawn"] == "into the plane" and into["way_in_plane"] == pytest.approx(0.0)
+    assert into["px"][0] == pytest.approx(8 * scale + margin, abs=0.6)
+    assert off == {"at": [5.0, 7.0, 5.0], "off_mm": -5.0}
+    assert "mark 5,7,5 lies -5.00 mm off it, not drawn" in text, text
+    assert found["files"]["cube.step"]["area_mm2"] == pytest.approx(100.0, abs=0.05)
+    (picture,) = [f for f in record["files"] if "-cut-at-" in str(f)]
+    x, y = (round(v) for v in along["px"])
+    shaft, behind = read_pixels(work, f"{picture}:{x + 40},{y}", f"{picture}:{x - 40},{y}")
+    assert shaft == [200, 20, 20] and behind != [200, 20, 20]
+
+
+def test_a_mark_with_no_cut_says_so(work: Path) -> None:
+    text, record = ask(work, "render", "cube.step", "--views", "iso", "--mark", "5,5,5")
+    assert record["verdict"] == "NO ANSWER" and "give a --cut" in record["why"], text
+
+
+def test_an_outlined_file_is_its_ring_alone_over_the_others(work: Path) -> None:
+    """mqucifer/print-shop#478: the pin, outlined, over a corner of the cube: inside both, the
+    cube's own colour shows; inside the pin alone, nothing is painted; on its edge, its ring in
+    its colour. The painted check reads the cube alone, and passes."""
+    text, record = ask(
+        work, "render", "cube.step", "pin.step", "--views", "--cut", "z=2", "--outline",
+        "pin.step", "--look", "cube.step=blue", "--look", "pin.step=orange", "--size",
+        str(SIZE), "--renders-out", "outlined",
+    )  # fmt: skip
+    assert record["verdict"] == "OK", text
+    found = the_cut(record)
+    assert found["files"]["pin.step"]["area_mm2"] == pytest.approx(math.pi * 2.5**2, rel=0.01)
+    scale = found["px_per_mm"]
+    margin = (SIZE - 12.5 * scale) / 2
+    (picture,) = [f for f in record["files"] if "-cut-z" in str(f)]
+
+    def pixel(x: float, y: float) -> str:
+        return (f"{picture}:{round((x + 2.5) * scale + margin)},"
+                f"{round(SIZE - ((y + 2.5) * scale + margin))}")
+
+    both, pin_alone, ring = read_pixels(work, pixel(1.0, 1.0), pixel(-1.5, -1.5),
+                                        pixel(-2.5, 0.0))
+    assert both == [40, 90, 220] and pin_alone == [255, 255, 255] and ring == [245, 130, 30]
+
+
+def test_an_outline_of_a_file_not_drawn_says_so(work: Path) -> None:
+    text, record = ask(work, "render", "cube.step", "--views", "--cut", "z=2", "--outline",
+                       "pin.step")
+    assert record["verdict"] == "NO ANSWER" and "isn't drawn here" in record["why"], text
