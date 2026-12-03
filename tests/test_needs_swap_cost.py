@@ -10,7 +10,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from print_shop.bench import host
 from print_shop.rounds import faults, judge, paths
+from print_shop.rounds import run as run_module
 from print_shop.rounds.box import Ran
 from print_shop.rounds.needs import Need
 from print_shop.rounds.run import Run
@@ -236,8 +240,11 @@ class Placed:
 
 
 def test_a_reading_is_reused_only_for_the_same_command_as_placed_on_the_same_files(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    built = {"image": "sha256:one", "code": "abc123"}
+    monkeypatch.setattr(host, "image_id", lambda image=host.IMAGE: built["image"])
+    monkeypatch.setattr(host, "code_version", lambda: built["code"])
     (tmp_path / "bracket.step").write_text("the bracket")
     need = Need("holes", "x", "derived", "bench", command=OLD)
     box: Any = Placed()
@@ -255,11 +262,18 @@ def test_a_reading_is_reused_only_for_the_same_command_as_placed_on_the_same_fil
     (tmp_path / "bracket.step").write_text("the bracket, thicker")
     assert "as read at" not in read(4), "a file changed"
     assert len(box.asked) == 3
+    assert "as read at call 4" in read(5)
+    built["image"] = "sha256:two"
+    assert "as read at" not in read(6), "the image was built again"
+    built["code"] = "def456"
+    assert "as read at" not in read(7), "the bench code changed"
+    assert "as read at call 7" in read(8)
+    assert len(box.asked) == 5
     box.stop = True
     (tmp_path / "bracket.step").write_text("the bracket, again")
-    read(5)
-    read(6)
-    assert len(box.asked) == 5, "an answer stopped past its time limit isn't kept"
+    read(9)
+    read(10)
+    assert len(box.asked) == 7, "an answer stopped past its time limit isn't kept"
 
 
 def test_a_fix_first_naming_a_file_both_checks_read_is_no_reason(tmp_path: Path) -> None:
@@ -275,3 +289,51 @@ def test_a_fix_first_naming_a_file_both_checks_read_is_no_reason(tmp_path: Path)
     run.drive()
     assert needs_said(run)[-1]["why"] == "swapped_failing"
     assert asked(run) == [OLD]
+
+
+def test_a_file_both_checks_read_is_the_same_file_however_its_spelt(tmp_path: Path) -> None:
+    """Thickening `bracket.step` is no reason to move its check to `./bracket.step`. Spelt
+    `/work/...` or through `..`, the harness reads no file at all, so that check fails too."""
+    for spelt in ("./bracket.step", "/work/bracket.step", "parts/../bracket.step"):
+        check = Need("h", "x", "derived", "bench", command=f"wall {spelt} --hole-x 12")
+        assert run_module._check_files(check) == ["bracket.step"]
+    assert run_module._files_said("Thicken `./parts/../bracket.step`.") == {"bracket.step"}
+    moved = covered(
+        holes={"check": measured({"by": "bench", "command": "wall ./bracket.step --hole-x 12"})}
+    )
+    words = {"fault": "Thicken bracket.step at its holes.", "at": "the plate", "rule": "R2"}
+    run = again(
+        picked_with(tmp_path, [words]),
+        [tool("needs", needs=moved, against_note=MARKS)],
+        codes=(1,),
+    )
+    run.resume(reopen_needs=True)
+    run.drive()
+    assert needs_said(run)[-1]["why"] == "swapped_failing"
+    assert asked(run) == [OLD]
+    assert not run.state.swaps
+
+
+def test_a_fault_for_another_need_excuses_nothing_here_by_naming_a_file(tmp_path: Path) -> None:
+    """Its rule names `arm`: naming the new check's file doesn't make it `holes`' reason."""
+    moved = covered(
+        holes={
+            "check": measured({"by": "bench", "command": "wall plates/bracket.step --hole-x 10"})
+        }
+    )
+    words = {
+        "fault": "Read the arm on plates/bracket.step.",
+        "at": "the arm",
+        "rule": "the need `arm`",
+    }
+    run = again(
+        picked_with(tmp_path, [words]),
+        [tool("needs", needs=moved, against_note=MARKS)],
+        codes=(1,),
+    )
+    (run.work / "plates").mkdir()
+    (run.work / "plates" / "bracket.step").write_text("the bracket, moved")
+    run.resume(reopen_needs=True)
+    run.drive()
+    assert needs_said(run)[-1]["why"] == "swapped_failing"
+    assert asked(run) == [OLD], "refused before the new check was read"

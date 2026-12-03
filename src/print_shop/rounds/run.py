@@ -22,6 +22,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -652,7 +653,25 @@ def _check_files(need: Need) -> list[str]:
     except ValueError:
         return []
     values = [w.split("=", 1)[-1] for w in words]
-    return list(dict.fromkeys(w for w in values if A_FILE.fullmatch(w)))
+    return list(dict.fromkeys(_a_path(w) for w in values if A_FILE.fullmatch(w)))
+
+
+def _a_path(word: str) -> str:
+    """A file as the run's folder has it, however it's spelt: `./lid.step`, `/work/lid.step`
+    and `parts/../lid.step` are all `lid.step`."""
+    return posixpath.normpath(word.removeprefix("/work/"))
+
+
+def _files_said(text: str) -> set[str]:
+    """Each file words name, as the run's folder has it (`_a_path`)."""
+    words = (w.rstrip(".") for w in re.findall(r"[\w./-]+", text))
+    return {_a_path(w) for w in words if A_FILE.fullmatch(w)}
+
+
+def _file_named(said: set[str], file: str) -> bool:
+    """Whether a file is among those words name: by its path, or by its name alone where the
+    words give no folder."""
+    return file in said or posixpath.basename(file) in {f for f in said if "/" not in f}
 
 
 def _swap_what(instead: Need | None, passes: bool = False) -> str:
@@ -4264,12 +4283,13 @@ class Run:
             return [], []
         old_readings = self._read_now(changed)
         failing = [(n, r) for n, r in zip(changed, old_readings, strict=True) if not r.passed]
+        ids = {n.id for n in old} | set(kept)
         reasons: dict[str, tuple[str, faults.Fault | None]] = {}
         unreasoned: list[tuple[Need, Reading]] = []
         for need, reading in failing:
             instead = kept.get(need.id)
             given = str(why_changed.get(need.id) or "").strip()
-            fault = None if given else self._fix_first_naming(need, instead)
+            fault = None if given else self._fix_first_naming(need, instead, ids)
             if given:
                 reasons[need.id] = (given, None)
             elif fault is not None:
@@ -4324,20 +4344,30 @@ class Run:
             swaps.append(swap)
         return ([], refused) if refused else (swaps, [])
 
-    def _fix_first_naming(self, need: Need, instead: Need | None) -> faults.Fault | None:
+    def _fix_first_naming(
+        self, need: Need, instead: Need | None, ids: set[str]
+    ) -> faults.Fault | None:
         """The standing fault of a pick's fix-first that names this change: its rule names the
         need, or its words name a file the new check reads and the old one didn't
         (mqucifer/print-shop#482). On an assembly run the stand-in's fix-first moved the assembly
         file, asking for each need on the new one, and `needs` was refused for wanting that said
-        again. A file both checks read isn't the change: "thicken `lid.step`" is no reason to
-        loosen the check on `lid.step`."""
+        again.
+
+        A file both checks read isn't the change: "thicken `lid.step`" is no reason to loosen
+        the check on `lid.step`, however its path is spelt (`./lid.step`, `parts/../lid.step`).
+        And a fault's file counts only where its rule names this need or no need of `ids`: a
+        fault for another need excuses nothing here by naming a file."""
         was = set(_check_files(need))
         files = [f for f in _check_files(instead) if f not in was] if instead is not None else []
         for one in self._faults():
             if not one.stands:
                 continue
-            said = " ".join((one.fault, one.at, one.rule))
-            if faults.names(one.rule, need.id) or any(faults.names(said, f) for f in files):
+            if faults.names(one.rule, need.id):
+                return one
+            if any(faults.names(one.rule, other) for other in ids):
+                continue
+            said = _files_said(" ".join((one.fault, one.at, one.rule)))
+            if any(_file_named(said, f) for f in files):
                 return one
         return None
 

@@ -176,11 +176,15 @@ def _keep(kept: Path, need: Need, output: str, record: dict[str, Any] | None) ->
 
 
 def _key(box: Box, need: Need, judged: Path) -> tuple[str, ...]:
-    """A need's command as the box runs it: placed by the run's assembly file or its own bench
-    calls, as well as by its files (`placing.py`). What `Again` keeps an answer by."""
+    """What `Again` keeps an answer by: the image it runs in and the bench code's version, as
+    the container gets both, and the need's command as the box runs it, placed by the run's
+    assembly file or its own bench calls as well as by its files (`placing.py`). A rebuilt
+    image or changed bench code reads it again."""
     words = read_argv(need)
     placing = getattr(box, "placing", None)
-    return tuple(placing(list(words), judged) if placing is not None else words)
+    placed = placing(list(words), judged) if placing is not None else words
+    image = host.image_for(placed)
+    return (image, str(host.image_id(image)), host.code_version(), *placed)
 
 
 def read_free(
