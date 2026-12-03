@@ -183,6 +183,31 @@ def brief(given: Any) -> str:
     return " ".join(f"{str(e.get('fault')).rstrip('. ')} (at {e.get('at')})." for e in found)
 
 
+def names(text: str, name: str) -> bool:
+    """Whether words name a need's id or a file as a whole word: `holes`, or `assembly.json` at a
+    sentence's end, and never `holes-x` or `old-assembly.json`. A file is named by its path or
+    its name alone."""
+    if not name:
+        return False
+    whole = [name, name.rsplit("/", 1)[-1]]
+    return any(
+        re.search(rf"(?<![\w./-]){re.escape(one)}(?![\w/-]|\.\w)", text) for one in whole if one
+    )
+
+
+def as_reason(one: Fault) -> str:
+    """A fault as the reason a need whose check failed was changed, saying it's a fix-first's
+    and whose (mqucifer/print-shop#482): what the ledger and the next stop keep."""
+    return f"the fix-first at ask {one.ask}, by {one.by}: {words(one)}"
+
+
+def whose_reason(swap: dict[str, Any]) -> str:
+    """A changed need's reason as a stop says it: the model's, or a pick's fix-first's."""
+    if swap.get("fault"):
+        return f"the reason, from {swap['reason']}"
+    return f"the model's reason: {swap['reason']}"
+
+
 def told(found: list[Fault]) -> str:
     """Said to whoever resumed: how the run holds each fault of the list they wrote."""
     out = []

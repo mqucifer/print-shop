@@ -261,12 +261,15 @@ def test_a_need_expecting_an_overlap_with_a_given_part_stands_only_on_a_persons_
                 overlap={"need": "clips", "command": FIT},
             )
         ],
+        # The clips moved into the fan's frame: the same check on unchanged files would be
+        # answered as before, unread (mqucifer/print-shop#482).
+        [tool("write", path="make.py", content="# the clips moved in\n")],
         [asked],
         [tool("send_ask", says="The lid in its colour, over the fan in grey.")],
         verdicts=("CLEAR", "INTERFERE"),
     )
     assert run.drive().name == "ask"
-    refused, clear, drawn, sent = told(run)[1:5]
+    refused, clear, _, drawn, sent = told(run)[1:6]
     assert refused["why"] == "overlap_with_bought"
     assert "expects INTERFERE with `references/fan.step`, a part you were given" in refused["reply"]
     assert "An overlap with a bought part can't hold it" in refused["reply"]

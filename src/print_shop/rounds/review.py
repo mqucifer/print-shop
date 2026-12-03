@@ -20,7 +20,7 @@ import string
 from pathlib import Path
 from typing import Any
 
-from print_shop.rounds import paths
+from print_shop.rounds import faults, paths
 from print_shop.rounds.judge import Standing
 from print_shop.rounds.needs import BED, Need, Reading
 
@@ -217,11 +217,12 @@ def write(
             lines.append(f"- `thin` had no answer to rely on for `{one.file}`: {one.why}")
     for swap in swaps:
         new = swap.get("new") or {}
+        whose = faults.whose_reason(swap)
         lines.append(
             f"- **{swap['need']}** was changed while its check failed: it was "
             f"`{swap['old'].get('command')}` ({swap['old_reading']}), and is "
-            f"{'`' + str(new.get('command')) + '`' if new.get('command') else 'gone'}. The model's "
-            f"reason: {swap['reason']}"
+            f"{'`' + str(new.get('command')) + '`' if new.get('command') else 'gone'}. "
+            f"{whose[0].upper()}{whose[1:]}"
         )
     lines += [
         "- Nothing here has been sliced or printed: the refinement pass comes after approval.",

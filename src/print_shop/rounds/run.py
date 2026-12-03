@@ -635,6 +635,39 @@ def _same_check(a: Need, b: Need) -> bool:
     ) and (a.file, a.side) == (b.file, b.side)
 
 
+#: A word of a command that's a file: a name with an extension of letters, as `assembly.json` or
+#: `parts/lid.step`, and never a figure such as `0.2`.
+A_FILE = re.compile(r"[^\s=]*[A-Za-z_][^\s=]*\.[A-Za-z][A-Za-z0-9]*")
+
+
+def _check_files(need: Need) -> list[str]:
+    """The files a check names: a bench command's file words, each option's value with them, or
+    a bed need's file. None for the Sponsor's eye."""
+    if need.by == needs.BED:
+        return [need.file] if need.file else []
+    if need.by != "bench":
+        return []
+    try:
+        words = need.argv()[1:]
+    except ValueError:
+        return []
+    values = [w.split("=", 1)[-1] for w in words]
+    return list(dict.fromkeys(w for w in values if A_FILE.fullmatch(w)))
+
+
+def _swap_what(instead: Need | None, passes: bool = False) -> str:
+    """What a set does to a need whose check fails: where it's a bench check that's read, that it
+    passes; where the reason is asked for first, nothing is read of it."""
+    if instead is None:
+        return "drops it"
+    if instead.by == "eye":
+        return "gives it to the Sponsor's eye"
+    if instead.by == needs.BED:
+        return f"checks it by `on_bed`, as `{needs.check_said(instead)}`"
+    said = f"changes its check to `{instead.command}` ({instead.limit()})"
+    return f"{said}, which passes" if passes else said
+
+
 def _toolset_key(toolset: toolsets.Toolset) -> str:
     """A toolset as the state keeps it: its kind, or `core`."""
     return toolset.kind or "core"
@@ -705,6 +738,10 @@ class Run:
         # Each JSON file's reading as an assembly file, by its size and time, so `progress`
         # doesn't parse one unchanged again (mqucifer/print-shop#444).
         self._assemblies_seen: assembled.Seen = {}
+        # Each bench command's last answer on the files as they stand, by its words, with the
+        # files it ran on: `_read_now` doesn't read it again on the same files
+        # (mqucifer/print-shop#482).
+        self._answers: dict[tuple[str, ...], judge.Answer] = {}
         # Under the ask-only lock, the stage's own way to a stop stays open
         # (mqucifer/print-shop#192).
         self.session.stage_open = self.stage_open
@@ -4070,7 +4107,10 @@ class Run:
                 f"The needs weren't taken:\n{said}\nA need is what the work is checked against, "
                 "so one whose check fails can't be swapped for one that passes without a reason a "
                 "person will read: give it in `why_changed`, by the old need's id. The swap is "
-                "shown at the next stop, beside both checks."
+                "shown at the next stop, beside both checks. The reason is asked for before what "
+                "takes its place is read, so give one whether or not that passes. A pick's "
+                "fix-first whose rule names the need, or whose words name a file its new check "
+                "reads in place of the old one's, is a reason already."
             )
             return Judged("needs", "failed", reply, "swapped_failing")
         self.state.needs = needs.dump(found)
@@ -4095,11 +4135,20 @@ class Run:
             self._start_round()
         self.save()
         reply = f"The needs are settled. Round {self.state.round} starts now."
-        if swaps:
-            named = ", ".join(f"`{swap['need']}`" for swap in swaps)
+        yours = [swap for swap in swaps if not swap.get("fault")]
+        if yours:
+            named = ", ".join(f"`{swap['need']}`" for swap in yours)
             reply += (
                 f" {named} changed while the old check failed: the person at the next stop sees "
                 "both checks and your reason."
+            )
+        theirs = [swap for swap in swaps if swap.get("fault")]
+        if theirs:
+            named = ", ".join(f"`{swap['need']}` (`{swap['fault']}`)" for swap in theirs)
+            reply += (
+                f" {named} changed while the old check failed, as the pick's fix-first names: "
+                "its words are the reason, and the person at the next stop sees both checks "
+                "beside them."
             )
         return Judged("needs", "ok", reply)
 
@@ -4163,11 +4212,35 @@ class Run:
 
     def _read_now(self, found: list[Need]) -> list[Reading]:
         """Each bench need's check against the files as they stand, on a copy, with no clean run
-        first: what a check says of what's there now."""
+        first: what a check says of what's there now. A command read before on files of the
+        same hashes, every one the copy holds, is judged from that answer and says the call it
+        was read at (mqucifer/print-shop#482)."""
+        if not found:
+            return []
+        with self._now() as (scratch, again):
+            kept = scratch / ".kept"
+            return [judge.read_need(self.box, n, scratch, kept, again) for n in found]
+
+    def _read_free(self, found: list[Need]) -> dict[str, Reading]:
+        """Each bench need's reading on the files as they stand where it costs no bench call, by
+        its id: a file it names isn't there, or its command was read on the same files."""
+        if not found:
+            return {}
+        with self._now() as (scratch, again):
+            kept = scratch / ".kept"
+            read = [judge.read_free(self.box, n, scratch, kept, again) for n in found]
+        return {n.id: r for n, r in zip(found, read, strict=True) if r is not None}
+
+    @contextlib.contextmanager
+    def _now(self) -> Iterator[tuple[Path, judge.Again]]:
+        """A copy of the files as they stand, as a clean run starts from, and the run's answers
+        to read it from, by the hash of every file the copy holds; taken away after."""
         scratch = self.folder / f".now-{uuid.uuid4().hex[:12]}"
         try:
             paths.copy_plain(self.work, scratch, skip_made=True)
-            return [judge.read_need(self.box, n, scratch, scratch / ".kept") for n in found]
+            yield scratch, judge.Again(
+                self._answers, paths.folder_hash(scratch), self.session.requests
+            )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
@@ -4177,7 +4250,12 @@ class Run:
         """Each bench need changed or dropped while its check fails on the files as they stand,
         where what takes its place passes or there's nothing: on `cup-1` `capture` was swapped
         for `clearance`, and `pause` pointed at a file with no pockets, so both passed. Each
-        needs its reason, and what's refused says which."""
+        needs its reason, and what's refused says which.
+
+        The reason is asked for before what takes its place is read (mqucifer/print-shop#482):
+        on an assembly each replacement is a whole-assembly `load`, read for hours only to learn
+        the set was refused. Where the open pick's fix-first names the change, its words are the
+        reason, recorded as the fix-first's: a person wrote it."""
         kept = {n.id: n for n in new}
         changed = [
             n for n in old if n.by == "bench" and not (n.id in kept and _same_check(n, kept[n.id]))
@@ -4186,43 +4264,82 @@ class Run:
             return [], []
         old_readings = self._read_now(changed)
         failing = [(n, r) for n, r in zip(changed, old_readings, strict=True) if not r.passed]
+        reasons: dict[str, tuple[str, faults.Fault | None]] = {}
+        unreasoned: list[tuple[Need, Reading]] = []
+        for need, reading in failing:
+            instead = kept.get(need.id)
+            given = str(why_changed.get(need.id) or "").strip()
+            fault = None if given else self._fix_first_naming(need, instead)
+            if given:
+                reasons[need.id] = (given, None)
+            elif fault is not None:
+                reasons[need.id] = (faults.as_reason(fault), fault)
+            else:
+                unreasoned.append((need, reading))
+        # What takes the place of one with no reason is read only where that costs no bench call:
+        # a file it names isn't there yet, or it was read on the same files. Where it fails too,
+        # nothing was weakened, as before; anything else is refused unread.
+        benched = [kept[n.id] for n, _ in unreasoned if n.id in kept and kept[n.id].by == "bench"]
+        free = self._read_free(benched)
+        refused: list[str] = []
+        for need, reading in unreasoned:
+            after = free.get(need.id)
+            if after is not None and not after.passed:
+                continue
+            passes = after is not None
+            refused.append(
+                f"`{need.id}`'s check, `{need.command}` ({need.limit()}), fails on your files "
+                f"as they stand: {reading.why}. This set {_swap_what(kept.get(need.id), passes)}"
+            )
+        if refused:
+            return [], refused
         replacing = [kept[n.id] for n, _ in failing if n.id in kept and kept[n.id].by == "bench"]
         new_readings = {r.need: r for r in self._read_now(replacing)}
         swaps: list[dict[str, Any]] = []
-        refused: list[str] = []
         for need, reading in failing:
             instead = kept.get(need.id)
             after = new_readings.get(need.id)
             if after is not None and not after.passed:
                 # What takes its place fails too, so nothing was weakened to pass.
                 continue
-            reason = str(why_changed.get(need.id) or "").strip()
-            if instead is None:
-                what = "drops it"
-            elif instead.by == "eye":
-                what = "gives it to the Sponsor's eye"
-            elif instead.by == needs.BED:
-                what = f"checks it by `on_bed`, as `{needs.check_said(instead)}`"
-            else:
-                what = f"changes its check to `{instead.command}` ({instead.limit()}), which passes"
-            if not reason:
+            if need.id not in reasons:
+                # Read failing for free a moment ago, and passing now: never a swap unsaid.
                 refused.append(
-                    f"`{need.id}`'s check, `{need.command}` ({need.limit()}), fails on your files "
-                    f"as they stand: {reading.why}. This set {what}"
+                    f"`{need.id}`'s check, `{need.command}` ({need.limit()}), fails on your "
+                    f"files as they stand: {reading.why}. This set {_swap_what(instead, True)}"
                 )
                 continue
-            swaps.append(
-                {
-                    "need": need.id,
-                    "old": need.plain(),
-                    "old_reading": reading.why,
-                    "new": instead.plain() if instead else None,
-                    "new_reading": after.why if after is not None else None,
-                    "reason": reason,
-                    "what": what,
-                }
-            )
-        return swaps, refused
+            reason, fault = reasons[need.id]
+            swap: dict[str, Any] = {
+                "need": need.id,
+                "old": need.plain(),
+                "old_reading": reading.why,
+                "new": instead.plain() if instead else None,
+                "new_reading": after.why if after is not None else None,
+                "reason": reason,
+                "what": _swap_what(instead, passes=True),
+            }
+            if fault is not None:
+                swap.update(fault=fault.id, ask=fault.ask, by=fault.by)
+            swaps.append(swap)
+        return ([], refused) if refused else (swaps, [])
+
+    def _fix_first_naming(self, need: Need, instead: Need | None) -> faults.Fault | None:
+        """The standing fault of a pick's fix-first that names this change: its rule names the
+        need, or its words name a file the new check reads and the old one didn't
+        (mqucifer/print-shop#482). On an assembly run the stand-in's fix-first moved the assembly
+        file, asking for each need on the new one, and `needs` was refused for wanting that said
+        again. A file both checks read isn't the change: "thicken `lid.step`" is no reason to
+        loosen the check on `lid.step`."""
+        was = set(_check_files(need))
+        files = [f for f in _check_files(instead) if f not in was] if instead is not None else []
+        for one in self._faults():
+            if not one.stands:
+                continue
+            said = " ".join((one.fault, one.at, one.rule))
+            if faults.names(one.rule, need.id) or any(faults.names(said, f) for f in files):
+                return one
+        return None
 
     def _swaps_said(self) -> list[str]:
         """The needs swapped while their check failed, for the person at a stop."""
@@ -4240,7 +4357,7 @@ class Run:
                 lines.append(f"  - is now `{check}`{then}")
             else:
                 lines.append("  - is now gone")
-            lines.append(f"  - the model's reason: {swap['reason']}")
+            lines.append(f"  - {faults.whose_reason(swap)}")
         return [*lines, ""]
 
     def _try_needs(self, found: list[Need], wrong: list[str] | None = None) -> Judged:
