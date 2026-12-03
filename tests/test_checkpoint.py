@@ -25,9 +25,12 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
+import sqlite3
 import subprocess
 import sys
+import threading
 import typing
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +108,37 @@ def test_checkpointer_keeps_its_connection_open(tmp_path: Path) -> None:
         assert saver.serde is not None
     finally:
         conn.close()
+
+
+def test_a_fresh_file_written_meanwhile_is_waited_on_never_locked(tmp_path: Path) -> None:
+    """The queue's own table shares the file (`WaitingJobs`), and writes it while a job's
+    first prepare opens the checkpointer. Switching a fresh file to WAL upgrades SQLite's own
+    read to a write, which never waits on the busy timeout: it failed at once, "database is
+    locked", and the job ended (mqucifer/print-shop#486). It waits for the write, and the
+    file is WAL from the start."""
+    path = tmp_path / "jobs.sqlite"
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("CREATE TABLE waiting_jobs (job_id TEXT)")
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("INSERT INTO waiting_jobs VALUES ('held')")
+    failed: list[BaseException] = []
+
+    def first_prepare() -> None:
+        try:
+            saver, conn = open_checkpointer(path)
+            with closing(conn):
+                saver.get_tuple({"configurable": {"thread_id": "a-job", "checkpoint_ns": ""}})
+                assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        except BaseException as exc:  # noqa: BLE001 - said by the test's own thread
+            failed.append(exc)
+
+    opening = threading.Thread(target=first_prepare)
+    opening.start()
+    opening.join(0.5)  # it waits on the write meanwhile
+    other.execute("COMMIT")
+    other.close()
+    opening.join(30)
+    assert not opening.is_alive() and failed == []
 
 
 @pytest.mark.slicer

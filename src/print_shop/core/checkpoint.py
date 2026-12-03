@@ -24,6 +24,7 @@ walks the state's types and fails on one left out.
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -174,6 +175,11 @@ _ALLOWLIST: tuple[tuple[str, str], ...] = tuple(
 )
 
 
+#: How long a checkpointer waits on the file while another connection writes it: as long as
+#: the queue's own table waits (`WaitingJobs`).
+WAIT_S = 30.0
+
+
 def open_checkpointer(db_path: Path | str) -> tuple[SqliteSaver, sqlite3.Connection]:
     """Open an on-disk checkpointer, returning it with its live connection.
 
@@ -186,8 +192,33 @@ def open_checkpointer(db_path: Path | str) -> tuple[SqliteSaver, sqlite3.Connect
 
     which closed the connection on leaving the block and left the graph
     holding a dead handle (`CODE_REVIEW.md` P0-3).
+
+    Its tables are made, and the file turned WAL, here, before the graph runs, and while the
+    file is written meanwhile, it waits as long as `WaitingJobs` waits on it.
     """
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, check_same_thread=False)
-    return SqliteSaver(conn, serde=make_serializer()), conn
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=WAIT_S)
+    saver = SqliteSaver(conn, serde=make_serializer())
+    _set_up(saver)
+    return saver, conn
+
+
+def _set_up(saver: SqliteSaver) -> None:
+    """The saver's own setup, tried again while the file is written meanwhile.
+
+    The queue's table shares the file (`WaitingJobs`). Left to the saver, its setup ran at
+    the first job's first read, while the queue wrote the file; on a fresh file it turns it
+    WAL, and that upgrades SQLite's own read to a write, which never waits on the busy
+    timeout: "database is locked" at once, and the job ended (mqucifer/print-shop#486).
+    Done once a file is WAL, so only a fresh file waits here."""
+    end = time.monotonic() + WAIT_S
+    while True:
+        try:
+            with saver.lock:
+                saver.setup()
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
