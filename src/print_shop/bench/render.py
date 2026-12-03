@@ -741,8 +741,11 @@ def _cut_column(
     report: Report,
     name: str,
     gaps: bool = False,
+    points: list[cut_module.Mark] | None = None,
+    outlines: frozenset[str] = frozenset(),
 ) -> tuple[np.ndarray, list[str]]:
-    drawn = cut_module.draw([(s.name, s.parts, s.rgb) for s in shown], cut, size, gaps)
+    drawn = cut_module.draw([(s.name, s.parts, s.rgb) for s in shown], cut, size, gaps,
+                            points or [], {s.name for s in shown if _file_of(s) in outlines})
     for line in drawn.seconds:
         report.second(f"{name}{line}")
     for line in drawn.notes:
@@ -750,6 +753,29 @@ def _cut_column(
     report.numbers.setdefault("cuts", {})[f"{name}{cut.label}"] = drawn.numbers
     marks = [(shown[k].mark, x, y) for k, x, y in drawn.marks]
     return _numbered(drawn.pixels, marks), [f"{name}{p}" for p in drawn.problems]
+
+
+def _file_of(one: Shown) -> str:
+    """The file a drawn copy is of: a placed copy's name is `FILE as PART`."""
+    return one.name.split(" as ", 1)[0]
+
+
+def _outlines(args: Any, files: list[str]) -> frozenset[str]:
+    """The files each cut draws as their outline alone (mqucifer/print-shop#478)."""
+    given = frozenset(getattr(args, "outlines", None) or [])
+    if given and not args.cuts:
+        raise NoAnswer("--outline draws a file's outline on a cut: give a --cut")
+    if unknown := sorted(given - set(files)):
+        raise NoAnswer(f"--outline names {unknown[0]}, which isn't drawn here")
+    return given
+
+
+def _points(args: Any) -> list[cut_module.Mark]:
+    """The points each cut marks (mqucifer/print-shop#478): only on a cut."""
+    found = [cut_module.parse_mark(text) for text in getattr(args, "marks", None) or []]
+    if found and not args.cuts:
+        raise NoAnswer("--mark rings a point on a cut through it: give a --cut")
+    return found
 
 
 def _gaps(args: Any) -> bool:
@@ -767,6 +793,8 @@ def run_variants(args: Any, report: Report) -> None:
     closes = [_close(text) for text in args.close]
     cuts = _cuts(args.cuts)
     gaps = _gaps(args)
+    ringed = _points(args)
+    outlined = _outlines(args, [f for _, files in variants for f in files])
     for _, files in variants:
         _not_both(files, args.test_pieces)
     pieces = _test_pieces(args.test_pieces, report)
@@ -838,7 +866,8 @@ def run_variants(args: Any, report: Report) -> None:
                 problems.append(f"{name} {view}: {problem}")
         for k, cut in enumerate(cuts):
             column = len(args.views) + len(closes) + k
-            pixels, found = _cut_column(shown, cut, size, report, f"{name} ", gaps)
+            pixels, found = _cut_column(shown, cut, size, report, f"{name} ", gaps, ringed,
+                                         outlined)
             problems += found
             pixels = _stamped(pixels, *scratch) if scratch else pixels
             sheet.paste(Image.fromarray(pixels), (column * size, row * size))
@@ -891,6 +920,8 @@ def run(args: Any, report: Report) -> None:
     closes = [_close(text) for text in args.close]
     cuts = _cuts(args.cuts)
     gaps = _gaps(args)
+    ringed = _points(args)
+    outlined = _outlines(args, list(args.files))
     shown = _shown(args.files, _looks(args.looks))
     # A part built flat is drawn where it sits among the others (mqucifer/print-shop#201).
     given = getattr(args, "placed", None)
@@ -987,7 +1018,7 @@ def run(args: Any, report: Report) -> None:
         if problem:
             problems.append(f"close {k + 1}: {problem}")
     for cut in cuts:
-        pixels, found = _cut_column(shown, cut, args.size, report, "", gaps)
+        pixels, found = _cut_column(shown, cut, args.size, report, "", gaps, ringed, outlined)
         problems += found
         pixels = _stamped(pixels, *scratch) if scratch else pixels
         path = out / f"{names}-{slug(cut.name)}.png"

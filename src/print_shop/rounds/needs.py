@@ -52,6 +52,7 @@ COMMANDS = (
     "load",
     "optimise",
     "fit-bed",
+    "measure",
 )
 #: A bench command that's a reference for a design round, never a part: `optimise`, where a part's
 #: load goes (mqucifer/print-shop#286). No need is checked by it: the part a run makes is read by

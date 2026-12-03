@@ -81,7 +81,7 @@ import trimesh
 
 from print_shop.arming import ALLOW_HARDWARE_ENV
 from print_shop.bench import remote
-from print_shop.bench.assembly import MATERIALS, Assembly
+from print_shop.bench.assembly import MATERIALS, Assembly, PartAt
 from print_shop.bench.assembly import read as read_assembly
 from print_shop.bench.budget import Budget, Slots, megabytes, others_mb, reserved
 from print_shop.bench.host import memory_for
@@ -95,6 +95,7 @@ from print_shop.ledger import Ledger, ledger_path
 from print_shop.orchestrator.sending import Adding
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.lessons import Refused
+from print_shop.rounds.send import Sender
 from print_shop.runtime import WORK_DIR, bed_type, job_profiles, send_files
 from print_shop.setup.context import read_context
 from print_shop.setup.model import setup_llm
@@ -114,6 +115,7 @@ from print_shop.study.reading import (
     check_names,
     defaults,
 )
+from print_shop.study.sees import BenchMeasure, BenchRender
 from print_shop.study.strategy import MOST_READS, Strategy
 from print_shop.study.table import as_plain, table
 
@@ -291,6 +293,31 @@ def _twins_unlike(assembly: Assembly, path: Path, part: str, also: tuple[str, ..
     return ""
 
 
+def _vision(config: LLMConfig) -> tuple[bool | None, str]:
+    """Whether the study's model takes images, by LiteLLM's model info (`Sender.vision`), and
+    where that was read; None, and why, where it can't be told."""
+    try:
+        sender = Sender(config.api_key.get_secret_value(), config.base_url)
+    except LookupError as exc:
+        return None, str(exc)
+    try:
+        return sender.vision(config.model)
+    finally:
+        sender.close()
+
+
+def _measuring(assembly_path: Path | None, placed: PartAt | None,
+               up: str | None) -> BenchMeasure | None:
+    """`measure` on the part's STEP file, as its assembly names it, its layers along `up`: None
+    with no assembly, or a part file that isn't a STEP, which has no edges to measure from."""
+    if assembly_path is None or placed is None or not up:
+        return None
+    step = assembly_path.parent / str(placed.file)
+    if step.suffix.lower() not in (".step", ".stp") or not step.is_file():
+        return None
+    return BenchMeasure(step, up)
+
+
 def study(args: argparse.Namespace) -> int:
     stl: Path = args.stl.resolve()
     part_name: str = args.part or stl.stem
@@ -392,9 +419,17 @@ def study(args: argparse.Namespace) -> int:
         print(exc, file=sys.stderr)
         return 2
     config = setup_llm(LLMConfig.from_settings(), env)
+    # Whether the model takes images, as LiteLLM says (mqucifer/print-shop#478): where it can't
+    # be told, pictures are sent, and a model that rejects them goes on with none.
+    seeing, seen_from = (False, "--model-sees-no-images") if args.model_sees_no_images \
+        else _vision(config)
+    if seeing is None and not args.no_pictures:
+        print(f"whether {config.model} takes images isn't known ({seen_from}): pictures are "
+              "sent, and dropped if it rejects them", flush=True)
     loop = StudyLoop(chat=llm_chat(config), model=config.model,
                      max_candidates=args.max_candidates, max_seconds=args.max_hours * 3600,
-                     strategy=Strategy(most_reads=args.most_reads))
+                     strategy=Strategy(most_reads=args.most_reads),
+                     sees=seeing is not False, sees_why=seen_from if seeing is False else "")
     meshes = out / "meshes"
     own = defaults(profiles, stl, turn)
     started = datetime.now(UTC).isoformat(timespec="seconds")
@@ -424,6 +459,10 @@ def study(args: argparse.Namespace) -> int:
         # A case read before on the same file and settings, by this study or another, is
         # taken as it was read (`study.known`).
         known=LedgerKnown(where), also=also, may_turn=not args.keep_pose,
+        # A cut through each limiting place, drawn by the bench's `render`, and `measure` on the
+        # part's STEP, in its own axes (mqucifer/print-shop#478): each here, a short read.
+        picturing=None if args.no_pictures else BenchRender(stl),
+        measuring=None if args.no_measure else _measuring(assembly_path, placed, own.up),
     )
     shared = f", shared by {', '.join(also)}, identical to it" if also else ""
     print(f"studying {part_name}{shared} turned {degrees_said(turn)} under {len(cases)} load "
@@ -677,6 +716,13 @@ def _parser() -> argparse.ArgumentParser:
                     help="a part of the assembly identical to it, which shares its study")
     go.add_argument("--keep-pose", action="store_true",
                     help="the request fixes the side it lies on: no turn is a candidate")
+    go.add_argument("--no-pictures", action="store_true",
+                    help="draw no cut through each limiting place for the model, as before "
+                         "mqucifer/print-shop#478")
+    go.add_argument("--no-measure", action="store_true",
+                    help="give the model no `measure` tool, as before mqucifer/print-shop#478")
+    go.add_argument("--model-sees-no-images", action="store_true",
+                    help="the model takes no images: no picture is sent, and the text says so")
     go.add_argument("--review", type=Path, default=review.REVIEW_DIR,
                     help="where it's put out for review as it ends: ~/print-shop/review")
     go.add_argument("--notices", type=Path,
