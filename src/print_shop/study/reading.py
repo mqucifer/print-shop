@@ -251,6 +251,9 @@ class CaseRead:
     #: The parts whose verdict rests on `load`'s corner rule (mqucifer/print-shop#407): a figure
     #: at a sharp inside corner over its own limit and within that times the factor.
     cornered: list[str] = field(default_factory=list)
+    #: Where its `load` dumped core, as its record keeps it: its exit, signal, step, innermost
+    #: frame and stack (`host.Crash`, mqucifer/print-shop#488); None where it didn't.
+    crash: dict[str, Any] | None = None
 
     def where_said(self) -> str:
         """Where it was read, the most its container held of its memory, and how long it took:
@@ -281,7 +284,8 @@ class CaseRead:
                 "figures": [f.plain() for f in self.figures], "notes": self.notes,
                 "seconds": self.seconds, "host": self.host, "reused": self.reused,
                 "memory_mb": self.memory_mb, "peak_mb": self.peak_mb, "offered": self.offered,
-                "elements": self.elements, "cornered": self.cornered}
+                "elements": self.elements, "cornered": self.cornered,
+                **({"crash": self.crash} if self.crash is not None else {})}
 
 
 @dataclass
@@ -574,7 +578,8 @@ def figures(record: dict[str, Any], part: str, case: Case,
                     str(record.get("why", "")), seconds=record.get("seconds"),
                     host=str(on) if on else None, memory_mb=_mib(ran.get("memory_max")),
                     peak_mb=_mib(ran.get("memory_peak")), offered=bool(ran.get("offered")),
-                    elements=elements if isinstance(elements, int) else None)
+                    elements=elements if isinstance(elements, int) else None,
+                    crash=record["crash"] if isinstance(record.get("crash"), dict) else None)
     names = (part, *also)
     read.cornered = [str(n) for n in numbers.get("corner_rule") or () if n in names]
     for each in names:
@@ -841,13 +846,17 @@ class BenchLoad:
             # Its exit and host said, as a command's own crash there, a core dump's 139, is its
             # own NO ANSWER, never the host's (mqucifer/print-shop#467).
             how = f"exit {done.returncode} on {done.host}"
+            # One that dumped core says its step and innermost frame, and keeps its stack
+            # (mqucifer/print-shop#488).
+            said = done.crash.said() if done.crash is not None else " / ".join(tail)
             return {"verdict": "NO ANSWER",
-                    "why": f"the bench saved no reply ({how}): " + " / ".join(tail),
+                    "why": f"the bench saved no reply ({how}): {said}",
                     "numbers": {}, "seconds": round(time.monotonic() - began, 1),
                     "ran": {"host": done.host,
                             "memory_max": str(megabytes(memory) * 2**20),
                             "memory_peak": (str(done.met.peak) if done.met is not None
-                                            and done.met.peak is not None else None)}}
+                                            and done.met.peak is not None else None)},
+                    **({"crash": done.crash.plain()} if done.crash is not None else {})}
         record: dict[str, Any] = json.loads(
             (job.folder / f"{found.group(1)}.json").read_text())
         return record

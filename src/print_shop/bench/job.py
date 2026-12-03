@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from . import host
+from .host import Crash
 
 __all__ = ["HERE", "OFFERED", "READS", "BenchJob", "HostLost", "JobResult", "Met", "Runner",
            "Stopped", "load_files", "reads", "run_here", "running_here", "saved_files",
@@ -258,6 +259,9 @@ class JobResult:
     #: The memory its container was given, as `docker run --memory` takes it: "" where unsaid
     #: (mqucifer/print-shop#423).
     memory: str = ""
+    #: Where it dumped core, its step, frame and stack, or None (`host.crashed`,
+    #: mqucifer/print-shop#488). By its own name: `host` here is the field's.
+    crash: Crash | None = None
 
 
 #: Runs a job and returns its result, with what it saved in the job's folder.
@@ -285,7 +289,8 @@ def run_here(job: BenchJob) -> JobResult:
             _RUNNING.discard(name)
     return JobResult(done.returncode, done.stdout, done.stderr, saved_files(done.stdout),
                      met=Met.of(said, ended=not done.stdout.startswith(host.RAN_PAST)),
-                     memory=job.memory or host.memory_for(list(job.args)))
+                     memory=job.memory or host.memory_for(list(job.args)),
+                     crash=host.crashed(done.returncode, done.stderr, said))
 
 
 def running_here() -> set[str]:

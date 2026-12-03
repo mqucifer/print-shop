@@ -358,3 +358,84 @@ def test_a_printed_read_of_an_assembly_with_a_through_joint_is_given_the_hour(
     assert host.timeout_for(["load", "glued.json", *words], tmp_path) == host.TWO_PASSES
     assert host.timeout_for(["load", "printed.json", *words]) == host.TIMEOUT
     assert host.memory_for(["load", "printed.json", *words]) == host.MEMORY
+
+
+# A command that dumps core says where (mqucifer/print-shop#488)
+
+
+def test_every_bench_command_and_script_runs_with_faulthandler_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`-I` ignores `PYTHONFAULTHANDLER`, so the bench's own commands and helpers, in either
+    image, ask for it by `-X`; anything else Python runs in a container, as a script, by the
+    setting."""
+    monkeypatch.setattr(host, "image_id", lambda image=host.IMAGE: "sha256:abc")
+    monkeypatch.setattr(host, "code_version", lambda: "abc")
+    for command in (host.bench_command(["info", "a.step"]),
+                    host.bench_command(["load", "a.json"]),
+                    host.helper("arm", []), host.helper("refine", [])):
+        flags = command[1 : command.index("-c")]
+        assert flags == ["-I", "-X", "faulthandler"], command
+    argv = host.container(Path("/tmp/x"), ["python", "make.py"], "n")
+    assert f"{host.FAULTS_ENV}=1" in argv
+
+
+def _dump(threads: int, frames: int = 3) -> str:
+    others = "".join(
+        f"Thread 0x{k:016x} (most recent call first):\n"
+        + "".join(f'  File "/opt/bench/bench/other_{k}.py", line {n} in waits_{n}\n'
+                  for n in range(frames)) + "\n"
+        for k in range(threads))
+    return ("Fatal Python error: Segmentation fault\n\n" + others
+            + "Current thread 0x00000000000000ff (most recent call first):\n"
+            '  File "/opt/conda/lib/made_up/reader.py", line 120 in read_back\n'
+            '  File "/opt/bench/bench/load.py", line 1836 in _results_back\n\n'
+            "Extension modules: numpy, made_up (total: 2)\n")
+
+
+def test_a_crash_keeps_the_faulting_thread_first_its_innermost_frame_and_at_most_4_kb() -> None:
+    stack, frame = host.fault_stack("partial output\n" + _dump(2))
+    assert frame == 'File "/opt/conda/lib/made_up/reader.py", line 120 in read_back'
+    assert stack.startswith("Fatal Python error: Segmentation fault\n\nCurrent thread")
+    assert "waits_2" in stack and "Extension modules" not in stack
+    assert "partial output" not in stack
+    long, frame = host.fault_stack(_dump(60, frames=20))
+    assert len(long.encode()) <= host.STACK_MOST and long.endswith("cut at 4096 bytes")
+    assert long.index("read_back") < long.index("Thread 0x"), "the faulting thread first"
+    assert frame.endswith("in read_back")
+    assert host.fault_stack("Segmentation fault (core dumped)\n") == ("", "")
+
+
+def test_a_command_that_dumps_core_keeps_its_exit_and_its_reply_says_where(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said = ("bench: step 3.0 meshing the part\nbench: memory 4.0 current=1 peak=2\n"
+            "bench: step 9.5 reading CalculiX's results back: 900 elements, 400 nodes\n")
+
+    def crashed(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 139, "partial\n", said + _dump(1))
+
+    monkeypatch.setattr(host, "image_id", lambda image=host.IMAGE: "sha256:abc")
+    monkeypatch.setattr(host, "code_version", lambda: "abc")
+    monkeypatch.setattr(subprocess, "run", crashed)
+    trace: list[str] = []
+    # Its limit given, so nothing longer is offered, and it's run by `subprocess.run`.
+    done = host.run(["load", "a.json"], Path("/tmp/x"), timeout=60, trace=trace)
+    assert done.returncode == 139, "its own exit, beside the stack"
+    assert done.stdout.startswith(
+        "partial\nverdict: NO ANSWER: it dumped core (SIGSEGV) in reading CalculiX's results "
+        'back: 900 elements, 400 nodes, at File "/opt/conda/lib/made_up/reader.py", line 120 in '
+        "read_back (exit 139)\nIts Python stack at the fault, each thread's:\n"
+        "Fatal Python error: Segmentation fault")
+    crash = host.crashed(done.returncode, done.stderr, trace)
+    assert crash is not None and crash.step.startswith("reading CalculiX's results back")
+    assert crash.plain()["signal"] == "SIGSEGV"
+
+
+def test_only_a_signal_faulthandler_says_a_stack_for_is_a_crash() -> None:
+    assert host.crashed(1, _dump(0), []) is None
+    assert host.crashed(host.KILLED, _dump(0), []) is None
+    found = host.crashed(134, "", ["bench: step 1.0 between steps, after joining the parts"])
+    assert found is not None and found.signal == "SIGABRT"
+    assert found.said() == ("it dumped core (SIGABRT) between steps, after joining the parts, "
+                            "with no Python stack said")
