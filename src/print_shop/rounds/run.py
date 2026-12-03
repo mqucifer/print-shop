@@ -127,6 +127,9 @@ OVERLAP_FILE_S = 5
 OVERLAP_PAIR_S = 2
 #: A call, ask or round's number in a refusal, which moves while the refusal is the same.
 NUMBERED = re.compile(r"\b(calls?|asks?|rounds?) \d+")
+#: A swapped need's old reading where `needs` didn't read it, as it had its reason
+#: (mqucifer/print-shop#494).
+NOT_READ = "not read: a reason was given"
 #: Who a note is from, unless a person says.
 NOTE_FROM = "the people running this"
 #: Each check's latest tries a conversation started again from the record is given: the rest
@@ -232,7 +235,8 @@ class State:
     # Relayed notes: a source of their own, and kept for a conversation that starts from the record.
     notes: list[str] = field(default_factory=list)
     approvals: int = 0
-    # Needs changed while their old check failed, with the model's reason: shown at the next stop.
+    # Needs changed while their old check failed, or with their reason before it was read again
+    # (mqucifer/print-shop#494), with the reason: shown at the next stop.
     swaps: list[dict[str, Any]] = field(default_factory=list)
     # An ask drawn and shown to the model, which hasn't said what's in it yet, so it hasn't gone.
     draft: dict[str, Any] | None = None
@@ -4155,20 +4159,22 @@ class Run:
             self._start_round()
         self.save()
         reply = f"The needs are settled. Round {self.state.round} starts now."
+        # Read failing, or not read as its reason was given (mqucifer/print-shop#494).
         yours = [swap for swap in swaps if not swap.get("fault")]
         if yours:
             named = ", ".join(f"`{swap['need']}`" for swap in yours)
             reply += (
-                f" {named} changed while the old check failed: the person at the next stop sees "
-                "both checks and your reason."
+                f" {named} changed with your reason, its old check failing or not read again: "
+                "the person at the next stop sees both checks and your reason. `done` reads the "
+                "new checks."
             )
         theirs = [swap for swap in swaps if swap.get("fault")]
         if theirs:
             named = ", ".join(f"`{swap['need']}` (`{swap['fault']}`)" for swap in theirs)
             reply += (
-                f" {named} changed while the old check failed, as the pick's fix-first names: "
-                "its words are the reason, and the person at the next stop sees both checks "
-                "beside them."
+                f" {named} changed as the pick's fix-first names, its old check failing or not "
+                "read again: its words are the reason, and the person at the next stop sees "
+                "both checks beside them. `done` reads the new checks."
             )
         return Judged("needs", "ok", reply)
 
@@ -4280,35 +4286,42 @@ class Run:
         The reason is asked for before what takes its place is read (mqucifer/print-shop#482):
         on an assembly each replacement is a whole-assembly `load`, read for hours only to learn
         the set was refused. Where the open pick's fix-first names the change, its words are the
-        reason, recorded as the fix-first's: a person wrote it."""
+        reason, recorded as the fix-first's: a person wrote it.
+
+        One that has its reason isn't read at all, old check or new, where that costs a bench call
+        (mqucifer/print-shop#494): the reading could only decide whether to ask for the reason
+        it already has. On an assembly run a note dropped the whole-assembly `load` needs, each
+        with its reason, and `needs` read each old one for up to an hour to learn it failed. It's
+        recorded as a swap with its last reading on these files where there is one, or
+        `NOT_READ`, and shown at the next stop beside both checks; `done` reads the new ones as
+        always. An old check read free that passes is no swap, and a new one read free that fails
+        too weakens nothing, as before."""
         kept = {n.id: n for n in new}
         changed = [
             n for n in old if n.by == "bench" and not (n.id in kept and _same_check(n, kept[n.id]))
         ]
         if not changed:
             return [], []
-        old_readings = self._read_now(changed)
-        failing = [(n, r) for n, r in zip(changed, old_readings, strict=True) if not r.passed]
         ids = {n.id for n in old} | set(kept)
         reasons: dict[str, tuple[str, faults.Fault | None]] = {}
-        unreasoned: list[tuple[Need, Reading]] = []
-        for need, reading in failing:
-            instead = kept.get(need.id)
+        for need in changed:
             given = str(why_changed.get(need.id) or "").strip()
-            fault = None if given else self._fix_first_naming(need, instead, ids)
+            fault = None if given else self._fix_first_naming(need, kept.get(need.id), ids)
             if given:
                 reasons[need.id] = (given, None)
             elif fault is not None:
                 reasons[need.id] = (faults.as_reason(fault), fault)
-            else:
-                unreasoned.append((need, reading))
+        # One with no reason is read, as it may need one (mqucifer/print-shop#483).
+        unreasoned = [n for n in changed if n.id not in reasons]
+        read = zip(unreasoned, self._read_now(unreasoned), strict=True)
+        failing = [(n, r) for n, r in read if not r.passed]
         # What takes the place of one with no reason is read only where that costs no bench call:
         # a file it names isn't there yet, or it was read on the same files. Where it fails too,
         # nothing was weakened, as before; anything else is refused unread.
-        benched = [kept[n.id] for n, _ in unreasoned if n.id in kept and kept[n.id].by == "bench"]
+        benched = [kept[n.id] for n, _ in failing if n.id in kept and kept[n.id].by == "bench"]
         free = self._read_free(benched)
         refused: list[str] = []
-        for need, reading in unreasoned:
+        for need, reading in failing:
             after = free.get(need.id)
             if after is not None and not after.passed:
                 continue
@@ -4319,36 +4332,36 @@ class Run:
             )
         if refused:
             return [], refused
-        replacing = [kept[n.id] for n, _ in failing if n.id in kept and kept[n.id].by == "bench"]
-        new_readings = {r.need: r for r in self._read_now(replacing)}
+        reasoned = [n for n in changed if n.id in reasons]
+        was = self._read_free(reasoned)
+        replacing = [kept[n.id] for n in reasoned if n.id in kept and kept[n.id].by == "bench"]
+        now = self._read_free(replacing)
         swaps: list[dict[str, Any]] = []
-        for need, reading in failing:
+        for need in reasoned:
             instead = kept.get(need.id)
-            after = new_readings.get(need.id)
+            last, after = was.get(need.id), now.get(need.id)
+            if last is not None and last.passed:
+                # Its old check passes, so nothing that failed was changed.
+                continue
             if after is not None and not after.passed:
                 # What takes its place fails too, so nothing was weakened to pass.
-                continue
-            if need.id not in reasons:
-                # Read failing for free a moment ago, and passing now: never a swap unsaid.
-                refused.append(
-                    f"`{need.id}`'s check, `{need.command}` ({need.limit()}), fails on your "
-                    f"files as they stand: {reading.why}. This set {_swap_what(instead, True)}"
-                )
                 continue
             reason, fault = reasons[need.id]
             swap: dict[str, Any] = {
                 "need": need.id,
                 "old": need.plain(),
-                "old_reading": reading.why,
+                "old_reading": last.why if last is not None else NOT_READ,
                 "new": instead.plain() if instead else None,
                 "new_reading": after.why if after is not None else None,
                 "reason": reason,
-                "what": _swap_what(instead, passes=True),
+                "what": _swap_what(instead, passes=after is not None),
             }
+            if last is None:
+                swap["unread"] = True
             if fault is not None:
                 swap.update(fault=fault.id, ask=fault.ask, by=fault.by)
             swaps.append(swap)
-        return ([], refused) if refused else (swaps, [])
+        return swaps, []
 
     def _fix_first_naming(
         self, need: Need, instead: Need | None, ids: set[str]
@@ -4378,15 +4391,19 @@ class Run:
         return None
 
     def _swaps_said(self) -> list[str]:
-        """The needs swapped while their check failed, for the person at a stop."""
+        """The needs swapped while their check failed, or with a reason before it was read again
+        (mqucifer/print-shop#494), for the person at a stop."""
         if not self.state.swaps:
             return []
-        lines = ["## Needs changed while their old check failed", ""]
+        lines = ["## Needs changed while their old check failed, or with a reason", ""]
         for swap in self.state.swaps:
             old = swap["old"]
             new = swap.get("new")
             lines.append(f"- **{swap['need']}** (needs version {swap['version']}):")
-            lines.append(f"  - was `{old.get('command')}`, which read: {swap['old_reading']}")
+            if swap.get("unread"):
+                lines.append(f"  - was `{old.get('command')}`, {swap['old_reading']}")
+            else:
+                lines.append(f"  - was `{old.get('command')}`, which read: {swap['old_reading']}")
             if new:
                 check = needs.check_said(Need(**new))
                 then = f", which read: {swap['new_reading']}" if swap.get("new_reading") else ""
