@@ -1,12 +1,14 @@
 """A swap of a failing check is asked its reason before anything takes its place is read, a pick's
 fix-first that names the change is that reason, and a check read on unchanged files isn't read
-again (mqucifer/print-shop#482). No Docker: a scripted model drives the made-up bracket's run, and
-a box answers each bench command and runs nothing, counting what it was asked.
+again (mqucifer/print-shop#482), across a resume too (mqucifer/print-shop#492). No Docker: a
+scripted model drives the made-up bracket's run, and a box answers each bench command and runs
+nothing, counting what it was asked.
 """
 
 from __future__ import annotations
 
 import json
+import platform
 from pathlib import Path
 from typing import Any
 
@@ -274,6 +276,95 @@ def test_a_reading_is_reused_only_for_the_same_command_as_placed_on_the_same_fil
     read(9)
     read(10)
     assert len(box.asked) == 7, "an answer stopped past its time limit isn't kept"
+
+
+@pytest.fixture
+def built(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """A bench image known by its id, and bench code at a commit with nothing changed: what an
+    answer needs to hold past its process (mqucifer/print-shop#492)."""
+    found = {"image": "sha256:one", "code": "abc123"}
+    monkeypatch.setattr(host, "image_id", lambda image=host.IMAGE: found["image"])
+    monkeypatch.setattr(host, "code_version", lambda: found["code"])
+    return found
+
+
+def refused_again(run: Run, **codes: Any) -> Run:
+    """The same moved set, refused again in a resumed process of the run."""
+    resumed = again(run, [tool("needs", needs=MOVED)], **codes)
+    resumed.resume(reopen_needs=True)
+    resumed.drive()
+    assert needs_said(resumed)[-1]["why"] == "swapped_failing"
+    return resumed
+
+
+def test_a_resumed_runs_needs_reads_no_check_read_before_the_resume(
+    tmp_path: Path, built: dict[str, str]
+) -> None:
+    first = refused_again(settled(tmp_path), codes=(1,))
+    assert asked(first) == [OLD]
+    # The refused `needs`, and the model's last call blocks.
+    at = first.session.requests - 1
+    said = f"(as read at call {at}, before the resume: nothing it can read has changed since)"
+    second = refused_again(first)
+    assert asked(second) == [], "read before the resume, on the same files and code"
+    assert said in needs_said(second)[-1]["reply"]
+    third = refused_again(second)
+    assert asked(third) == [], "and again after another resume"
+    assert said in needs_said(third)[-1]["reply"]
+
+
+@pytest.mark.parametrize("change", ["file", "image", "code"])
+def test_a_check_read_before_the_resume_is_read_again_on_any_change(
+    tmp_path: Path, built: dict[str, str], change: str
+) -> None:
+    first = refused_again(settled(tmp_path), codes=(1,))
+    assert asked(first) == [OLD]
+    if change == "file":
+        (first.work / "bracket.step").write_text("the bracket, thicker")
+    else:
+        built[change] += "-rebuilt" if change == "image" else "0"
+    second = refused_again(first, codes=(1,))
+    assert asked(second) == [OLD]
+    assert "before the resume" not in needs_said(second)[-1]["reply"]
+
+
+def test_only_an_answer_that_holds_past_its_process_is_kept_in_the_runs_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, built: dict[str, str]
+) -> None:
+    """Another machine reads it again; so does a changed checkout, whose `+changes` says nothing
+    of what changed, though it's reused within its process; and an answer stopped past its time
+    limit is kept nowhere."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "bracket.step").write_text("the bracket")
+    kept = tmp_path / judge.ANSWERS
+    need = Need("holes", "x", "derived", "bench", command=OLD)
+    box: Any = Placed()
+
+    def read(call: int, last: dict[tuple[str, ...], judge.Answer]) -> str:
+        again = judge.Again(last, paths.folder_hash(work), call, kept)
+        return judge.read_need(box, need, work, tmp_path / "readings", again).why
+
+    assert judge.answers_kept(kept) == {}, "a new run has none"
+    read(1, {})
+    assert "(as read at call 1, before the resume: " in read(2, judge.answers_kept(kept))
+    assert len(box.asked) == 1
+    monkeypatch.setattr(platform, "node", lambda: "another machine")
+    assert "as read at" not in read(3, judge.answers_kept(kept)), "read from another machine"
+    assert len(box.asked) == 2
+    built["code"] = "abc123+changes"
+    last = judge.answers_kept(kept)
+    read(4, last)
+    assert "(as read at call 4: " in read(5, last), "within its process, as before"
+    assert "as read at" not in read(6, judge.answers_kept(kept)), "not past it"
+    assert len(box.asked) == 4
+    built["code"] = "abc124"
+    box.stop = True
+    read(7, {})
+    assert "as read at" not in read(8, judge.answers_kept(kept)), "a stopped answer isn't kept"
+    assert len(box.asked) == 6
+    kept.write_text("{not json")
+    assert judge.answers_kept(kept) == {}, "an unreadable file is read again, not refused"
 
 
 def test_a_fix_first_naming_a_file_both_checks_read_is_no_reason(tmp_path: Path) -> None:

@@ -30,6 +30,7 @@ the hold as before.
 from __future__ import annotations
 
 import json
+import platform
 import re
 import shlex
 import shutil
@@ -144,13 +145,15 @@ def stopped(ran: Ran) -> str:
 @dataclass
 class Answer:
     """A bench command's answer, as a reading is judged from it, with the files it ran on (their
-    `folder_hash`) and the call it was read at."""
+    `folder_hash`) and the call it was read at. `earlier` is one an earlier process of the run
+    read, before the resume (mqucifer/print-shop#492)."""
 
     files: str
     at_call: int
     code: int
     output: str
     record: dict[str, Any] | None
+    earlier: bool = False
 
 
 @dataclass
@@ -160,11 +163,77 @@ class Again:
     the hash of every file the copy holds, which is every file a command there can read, an
     assembly file's parts and all. A command whose last answer ran on files of the same hashes
     isn't run again. On an assembly run a refused `needs` read whole-assembly `load`s for hours,
-    and the next `needs` read them all again on the same files."""
+    and the next `needs` read them all again on the same files.
+
+    `kept` is where the run keeps `last` in its folder, written again at each new answer, so a
+    resumed run reads none of them again (`ANSWERS`, mqucifer/print-shop#492)."""
 
     last: dict[tuple[str, ...], Answer]
     files: str
     at_call: int
+    kept: Path | None = None
+
+
+#: The run's answers, in its folder, each by its key (`_key`): what a resumed run starts its
+#: `Again.last` from (mqucifer/print-shop#492). A pick on an assembly run restated the load needs
+#: and the run was resumed to settle them: `needs` read each old whole-assembly `load` again, for
+#: up to an hour each, on the files it had read them on hours before.
+ANSWERS = "answers.json"
+
+
+def _lasting(key: tuple[str, ...]) -> bool:
+    """Whether an answer by this key holds past its process: its image is known by its id, and
+    the bench code by a commit with nothing changed since. A changed checkout says `+changes`
+    whatever the change, so one such process's answer says nothing of the next's code."""
+    image_id, code = key[1], key[2]
+    return image_id != str(None) and code != "unknown" and not code.endswith("+changes")
+
+
+def answers_kept(path: Path) -> dict[tuple[str, ...], Answer]:
+    """The answers a run kept in its folder (`ANSWERS`), each as read before the resume. Where
+    the file can't be read, or an answer in it, that's read again."""
+    try:
+        kept = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    found: dict[tuple[str, ...], Answer] = {}
+    for one in kept.get("answers") or [] if isinstance(kept, dict) else []:
+        try:
+            key = tuple(str(word) for word in one["key"])
+            record = one.get("record")
+            answer = Answer(
+                str(one["files"]),
+                int(one["at_call"]),
+                int(one["code"]),
+                str(one["output"]),
+                record if isinstance(record, dict) else None,
+                earlier=True,
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if len(key) > 2 and _lasting(key):
+            found[key] = answer
+    return found
+
+
+def keep_answers(path: Path, last: dict[tuple[str, ...], Answer]) -> None:
+    """Each answer that holds past its process (`_lasting`), written whole into the run's folder,
+    by way of a file beside it so a process killed mid-write leaves the last one."""
+    kept = [
+        {
+            "key": list(key),
+            "files": one.files,
+            "at_call": one.at_call,
+            "code": one.code,
+            "output": one.output,
+            "record": one.record,
+        }
+        for key, one in last.items()
+        if _lasting(key)
+    ]
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    temporary.write_text(json.dumps({"answers": kept}), encoding="utf-8")
+    temporary.replace(path)
 
 
 def _keep(kept: Path, need: Need, output: str, record: dict[str, Any] | None) -> None:
@@ -177,14 +246,14 @@ def _keep(kept: Path, need: Need, output: str, record: dict[str, Any] | None) ->
 
 def _key(box: Box, need: Need, judged: Path) -> tuple[str, ...]:
     """What `Again` keeps an answer by: the image it runs in and the bench code's version, as
-    the container gets both, and the need's command as the box runs it, placed by the run's
-    assembly file or its own bench calls as well as by its files (`placing.py`). A rebuilt
-    image or changed bench code reads it again."""
+    the container gets both, the machine it's read from, and the need's command as the box runs
+    it, placed by the run's assembly file or its own bench calls as well as by its files
+    (`placing.py`). A rebuilt image, changed bench code or another machine reads it again."""
     words = read_argv(need)
     placing = getattr(box, "placing", None)
     placed = placing(list(words), judged) if placing is not None else words
     image = host.image_for(placed)
-    return (image, str(host.image_id(image)), host.code_version(), *placed)
+    return (image, str(host.image_id(image)), host.code_version(), platform.node(), *placed)
 
 
 def read_free(
@@ -203,7 +272,10 @@ def read_free(
     if was is None or was.files != again.files:
         return None
     reading = judge(need, was.code, was.output, was.record)
-    reading.why += f" (as read at call {was.at_call}: nothing it can read has changed since)"
+    before = ", before the resume" if was.earlier else ""
+    reading.why += (
+        f" (as read at call {was.at_call}{before}: nothing it can read has changed since)"
+    )
     _keep(kept, need, was.output, was.record)
     reading.text = SAVED.sub(f"saved: readings/{need.id}.txt and .json", was.output)
     return reading
@@ -239,6 +311,8 @@ def read_need(
         # that couldn't run, is cheap to ask again or may answer next time.
         if again is not None and not reading.stopped and ran.code != 3:
             again.last[key] = Answer(again.files, again.at_call, ran.code, ran.output, record)
+            if again.kept is not None:
+                keep_answers(again.kept, again.last)
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
