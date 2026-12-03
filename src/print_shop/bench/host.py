@@ -124,7 +124,11 @@ CAE_PYTHON = "/opt/conda/bin/python"
 #: which ends the process with exit 1 and says nothing (mqucifer/print-shop#488's review). So
 #: the second image's entries import it first, then turn faulthandler off, which puts back the
 #: handlers it found, the defaults, and on again: a fault then says its stack and dumps core.
-#: Its other modules, a document and the readings' libraries leave faulthandler's in place.
+#: Its other modules, a document and the readings' libraries leave faulthandler's in place. Not
+#: only at import: FreeCAD puts a handler of its own round each 2D offset, `makeOffset2D`, too,
+#: and puts faulthandler's back after, but a fault it catches there leaves SIGSEGV blocked, so
+#: the next would end the process with no stack. `as_printed._offset_2d`, the bench's only such
+#: call, unblocks it after one and doesn't ask OCCT's 2D offset again (mqucifer/print-shop#490).
 CAE_PATH = "sys.path.append('/opt/conda/lib'); "
 CAE_FAULTS = ("import FreeCAD, faulthandler; faulthandler.disable(); "
               "faulthandler.enable(all_threads=True); ")

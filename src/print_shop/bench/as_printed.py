@@ -9,6 +9,14 @@ failing that, by its common with 32 copies of itself (`_offset_2d`). OCCT's 2D o
 face's own way round, and a section across a part's own y came the other way, so its walls were
 offset out, not in: which way it went is read from its area.
 
+**A crash in OCCT's 2D offset** (mqucifer/print-shop#490). OCCT's 2D offset can fault on a
+section of B-spline edges. FreeCAD guards it with a SIGSEGV handler of its own that throws out of
+the handler, so the fault comes back as an exception, but the throw leaves SIGSEGV blocked, and
+the next fault would end the process with no handler at all, silently. So after a fault it's
+unblocked (`unblock_faults`), and OCCT's 2D offset isn't asked again in that process: each later
+face is offset as its polygon in GEOS (`_geos_offset`), erring to the larger core, and the reply
+says how many layers were (`OFFSETS`).
+
 **Too thin for infill.** Orca opens the area inside the walls before it lays sparse infill, by
 half of 0.6 of a solid infill line's spacing (`open_radius`, `opened`): where it's narrower
 than that, about 0.24 mm, it lays none, and the walls and gap fill make it solid.
@@ -35,10 +43,12 @@ FreeCAD's Part module, in the second image (`cae.py`).
 from __future__ import annotations
 
 import math
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import slices
 from .printed import Cylinder, Layers, Mesh, Region
 from .report import NoAnswer
 
@@ -160,12 +170,129 @@ def _polygonal(face: Any, layers: int | None = None, at: float | None = None) ->
         wires.append(Part.makePolygon(points))
     return Part.makeFace(wires, "Part::FaceMakerBullseye").Faces[0]
 
-def _offset_2d(face: Any, by: float, layers: int, join: int = 0) -> list[Any]:
+#: The signals a fault inside OCCT may raise, which FreeCAD's guard can leave blocked
+#: (`unblock_faults`).
+FAULTS = (signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL)
+
+
+@dataclass
+class Offsets:
+    """OCCT's 2D offset in this process (mqucifer/print-shop#490): where it crashed, what it
+    said, after which it isn't asked again; and how many faces have been offset as polygons in
+    GEOS since (`_geos_offset`), counted so a read can say how many of its layers were."""
+
+    crashed: str | None = None
+    by_polygon: int = 0
+
+
+OFFSETS = Offsets()
+
+
+def unblock_faults() -> list[str]:
+    """The fault signals blocked in this thread, unblocked, by name (mqucifer/print-shop#490).
+
+    FreeCAD guards an OCCT call it fears may crash with a SIGSEGV handler of its own, which
+    throws a C++ exception out of the handler: the fault comes back to Python as an exception,
+    but a handler left by a throw never returns, so the signal it took stays blocked, and the
+    next fault ends the process with no handler, faulthandler's neither, exit 139 and no stack.
+    Of the calls the bench makes, FreeCAD 1.1.3's `Part.so` guards only the 2D offset,
+    `makeOffset2D`, in `_offset_2d` alone (its booleans, extrusions and fillets as document
+    features, which the bench doesn't use, are guarded too): it's unblocked there."""
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    held = [s for s in FAULTS if s in blocked]
+    if held:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
+    return [s.name for s in held]
+
+
+def _occt_offset(given: Any, by: float) -> Any | None:
+    """OCCT's 2D offset of a face, `by`, rounded at its corners; None where it fails. Where it
+    crashes, caught by FreeCAD's guard, the fault signals are unblocked and the crash is noted
+    in `OFFSETS`, so OCCT's 2D offset isn't asked again in this process: one that has faulted
+    inside OCCT, its state left as the fault found it, isn't trusted to offset again."""
+    try:
+        return given.makeOffset2D(by, 0, False, False, False)
+    except Exception as exc:  # noqa: BLE001 - OCCT raises for a face it can't offset, or that's gone
+        held = unblock_faults()
+        if held or "crashed" in str(exc):
+            said = " ".join(str(exc).split())[:200]
+            OFFSETS.crashed = (f"OCCT's 2D offset crashed in this process ({said}), "
+                               + (f"{' and '.join(held)} unblocked after it"
+                                  if held else "no signal left blocked"))
+        return None
+
+
+def _flat(face: Any, layers: int) -> Any:
+    """A face in a layer's plane as a Shapely geometry in the layer's two axes, in order, its
+    wires as polygons `POLYGON` from their curves at most, by the even-odd rule."""
+    import shapely
+
+    first, second = (a for a in range(3) if a != layers)
+    found: Any = shapely.Polygon()
+    for wire in face.Wires:
+        points = wire.discretize(Deflection=POLYGON)
+        ring = [((p.x, p.y, p.z)[first], (p.x, p.y, p.z)[second]) for p in points]
+        found = found.symmetric_difference(shapely.Polygon(ring).buffer(0))
+    return found
+
+
+def _faces_of(flat: Any, layers: int, at: float) -> list[Any]:
+    """A Shapely geometry in a layer's two axes as OCCT's flat faces in its plane, `at` along
+    its layers (`_flat`)."""
+    import FreeCAD as App
+    import Part
+    import shapely
+
+    first, second = (a for a in range(3) if a != layers)
+
+    def point(x: float, y: float) -> Any:
+        where = [0.0, 0.0, 0.0]
+        where[first], where[second], where[layers] = x, y, at
+        return App.Vector(*where)
+
+    faces = []
+    for polygon in shapely.get_parts(flat):
+        if polygon.geom_type != "Polygon" or polygon.area <= slices.SLIVER_MM2:
+            continue
+        wires = [Part.makePolygon([point(x, y) for x, y in ring.coords])
+                 for ring in (polygon.exterior, *polygon.interiors)]
+        faces += [f for f in Part.makeFace(wires, "Part::FaceMakerBullseye").Faces
+                  if f.Area > 1e-9]
+    return faces
+
+
+def polygon_error(by: float) -> float:
+    """The most a face's polygon offset in GEOS (`_geos_offset`) may be from OCCT's offset of
+    its curves, in mm: its polygon `POLYGON` from them at most, and each round corner GEOS
+    makes a polygon of `slices.QUAD` sides a quarter inside its arc, by its sag."""
+    return POLYGON + abs(by) * (1 - math.cos(math.pi / (4 * slices.QUAD)))
+
+
+def _geos_offset(face: Any, by: float, layers: int, larger: bool) -> list[Any]:
+    """A face in a layer's plane offset `by` as its polygon in GEOS, rounded at its corners at
+    `slices.QUAD` sides a quarter (`_flat`), as faces in its plane, nothing where it's thinner
+    than twice `-by`: where OCCT's 2D offset has crashed in this process (`OFFSETS`). Its
+    polygon and its round corners may each put it on either side of OCCT's offset of its
+    curves, so it's offset `polygon_error` further toward the safe side: `larger`, at least as
+    large as OCCT's, where that leaves the core larger, and so weaker; else at most as large.
+    That safe side's cost is about `polygon_error`'s distance round its outline, a few
+    microns."""
+    at = sum(_span(face, layers)) / 2
+    shift = polygon_error(by)
+    made = _flat(face, layers).buffer(by + (shift if larger else -shift),
+                                      quad_segs=slices.QUAD)
+    OFFSETS.by_polygon += 1
+    return _faces_of(made, layers, at)
+
+
+def _offset_2d(face: Any, by: float, layers: int, larger: bool = True) -> list[Any]:
     """A face in a layer's plane grown by `by`, or with `by` under naught shrunk, as faces:
     OCCT's 2D offset, rounded at its corners; where that fails, OCCT's 2D offset of the face's
     polygon (`_polygonal`); and where that fails too and it's shrunk, its common with
     `ROUND_2D` copies of it moved `by` round in its plane, flat faces' booleans, which hold.
-    Nothing where it's thinner than twice `-by`.
+    Nothing where it's thinner than twice `-by`. Where OCCT's 2D offset has crashed in this
+    process, it isn't asked again, and the face is offset as its polygon in GEOS, erring
+    `larger` or not, whichever leaves the core larger (`_geos_offset`).
 
     Raises:
         _Unread: Where none can be made.
@@ -175,20 +302,26 @@ def _offset_2d(face: Any, by: float, layers: int, join: int = 0) -> list[Any]:
     if by == 0:
         return [face]
     for shape in (face, None):
+        if OFFSETS.crashed is not None:
+            return _geos_offset(face, by, layers, larger)
         try:
             given = face if shape is not None else _polygonal(face)
-            made = given.makeOffset2D(by, join, False, False, join != 0)
+            made = _occt_offset(given, by)
+            if made is None:
+                continue
             # OCCT offsets by the face's own way round: a section across a part's layers along
             # its own y comes the other way, and an offset in by `by` there grew it
             # (mqucifer/print-shop#363's probe of a real tile and leg). Which way it went is
             # read from its area, and where it's the wrong one it's offset the other way.
             if (made.Area > given.Area) != (by > 0):
-                made = given.makeOffset2D(-by, join, False, False, join != 0)
-                if (made.Area > given.Area) != (by > 0):
+                made = _occt_offset(given, -by)
+                if made is None or (made.Area > given.Area) != (by > 0):
                     continue
             return [f for f in made.Faces if f.Area > 1e-9]
         except Exception:  # noqa: BLE001 - OCCT raises for a face it can't offset, or that's gone
             continue
+    if OFFSETS.crashed is not None:
+        return _geos_offset(face, by, layers, larger)
     if by > 0:
         raise _Unread("OCCT couldn't grow a face in a layer's plane, nor its polygon")
     first, second = (a for a in range(3) if a != layers)
@@ -271,8 +404,10 @@ def _exposed(
     if not exposed:
         return []
     joined = exposed[0].fuse(exposed[1:]).removeSplitter() if len(exposed) > 1 else exposed[0]
-    grown = ([g for f in joined.Faces for g in _offset_2d(f, margin, layers)] if margin
-             else list(joined.Faces))  # fmt: skip
+    # Grown no larger by GEOS's polygons, where they're read (`_geos_offset`): what the
+    # shells take is cut from the core, so they err to the larger core.
+    grown = ([g for f in joined.Faces for g in _offset_2d(f, margin, layers, larger=False)]
+             if margin else list(joined.Faces))  # fmt: skip
     return [Part.makeCompound(grown)] if grown else []
 
 def layer_core(

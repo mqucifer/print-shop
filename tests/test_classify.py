@@ -357,6 +357,51 @@ def test_a_parts_rings_are_held_to_the_b_rep_by_their_farthest_gap_and_its_area(
     assert classify.RingsCheck(12, 0.03, 0.4, None, 0.03, 1.2).fails() is not None
 
 
+def test_layers_offset_as_geos_polygons_after_an_occt_crash_are_said() -> None:
+    """mqucifer/print-shop#490: where OCCT's 2D offset crashed in the process, a part's layers
+    whose offsets were GEOS's polygons are counted, and said with why, in a refusal as in a
+    reply, a cell's refusal too; none, and nothing is said."""
+    crash = "OCCT's 2D offset crashed in this process (it has crashed!), SIGSEGV unblocked after it"
+    said = classify.polygons_said(7, 12, crash)
+    assert said is not None and said.startswith("7 of its 12 layers") and crash in said
+    assert "GEOS" in said and "larger core" in said
+    assert classify.polygons_said(0, 12, crash) is None
+    held = classify.RingsCheck(12, 0.011, 1.28, None, 0.0054, 0.2, by_polygon=7,
+                               offset_crash=crash)
+    assert held.fails() is None and held.polygons() == said
+    lost = classify.RingsCheck(12, 1.151, 4.38, None, 0.34, 4.3, by_polygon=7, offset_crash=crash)
+    assert str(lost.fails()).endswith(said)
+    bad = classify.RingsCheck(12, 0.0, 0.0, None, cells={"latch": classify._Held().check(
+        "latch", 5.0)}, by_polygon=3, offset_crash=crash)  # fmt: skip
+    assert "at no layer" in str(bad.fails()) and "3 of its 12 layers" in str(bad.fails())
+
+
+def test_fault_signals_left_blocked_by_freecad_s_guard_are_unblocked() -> None:
+    """mqucifer/print-shop#490: FreeCAD's guard round `makeOffset2D` throws out of its SIGSEGV
+    handler, leaving the signal blocked in the thread, so the next fault would end the process
+    with no stack. `unblock_faults` unblocks each fault signal left so, and says which; in a
+    thread of its own, so this process's mask is untouched."""
+    import signal
+    import threading
+
+    from print_shop.bench import as_printed
+
+    said: list[list[str]] = []
+    left: list[set[int]] = []
+
+    def blocked_then_unblocked() -> None:
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGSEGV, signal.SIGBUS])
+        said.append(as_printed.unblock_faults())
+        left.append(set(signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+        said.append(as_printed.unblock_faults())
+
+    thread = threading.Thread(target=blocked_then_unblocked)
+    thread.start()
+    thread.join()
+    assert said == [["SIGSEGV", "SIGBUS"], []]
+    assert not {signal.SIGSEGV, signal.SIGBUS} & left[0]
+
+
 def test_a_region_s_rings_are_held_where_they_re_read_as_tight_as_the_whole_layer() -> None:
     """mqucifer/print-shop#441: a region's rings are held within its place, not over the whole
     layer, where nothing is read by them. A piece one side keeps and the other doesn't, far

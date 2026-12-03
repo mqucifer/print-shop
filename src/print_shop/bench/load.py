@@ -1160,6 +1160,11 @@ class _Model:
                     "rings_unchecked": rings.unchecked,
                     "rings_reach_mm": None if own_rings.reach_mm is None
                     else round(own_rings.reach_mm, 3),
+                    # The part's layers whose offsets were GEOS's polygons, OCCT's 2D offset
+                    # having crashed in this process, and why (mqucifer/print-shop#490).
+                    "rings_by_polygon": rings.by_polygon,
+                    "rings_all_layers": rings.layers,
+                    "rings_offset_crash": rings.offset_crash,
                 })
             self.printed_cells[part.name] = said
         self.element_step = steps
@@ -6138,6 +6143,9 @@ def _as_printed(assembly: Assembly, report: Report, printed: dict[str, list[dict
                    f"{cell['rings_area_pct']:.2f}% apart in area" if not cell.get(
                        "rings_unchecked") else
                    f"; its layers' rings not held to OCCT's B-rep, as {cell['rings_unchecked']}")
+                + (f"; {polygons}" if (polygons := classify.polygons_said(
+                    cell.get("rings_by_polygon", 0), cell.get("rings_all_layers", 0),
+                    cell.get("rings_offset_crash"))) else "")
                 + "; "
                 + "its skin's strain read at its wedges' and "
                 "its elements' own points, and its core's at its elements' own points, each "
