@@ -440,7 +440,7 @@ class Layered:
                           max([c.area_pct for c in worst], default=0.0), None,
                           max([c.apart_mm for c in worst], default=0.0),
                           max([c.area_of_bound for c in worst], default=0.0), cells,
-                          by_polygon=by_polygon,
+                          by_polygon=by_polygon, read_layers=read,
                           offset_crash=as_printed.OFFSETS.crashed if by_polygon else None)
 
     def span(self, cell: Cell) -> tuple[int, int] | None:
@@ -1452,8 +1452,9 @@ RINGS_FARTHEST_MM = 0.04
 
 
 def polygons_said(by_polygon: int, layers: int, crash: str | None) -> str | None:
-    """How many of a part's `layers` held to OCCT's B-rep had an offset made as GEOS's polygon,
-    `by_polygon`, and why, `crash`, in words (`RingsCheck.polygons`); None where none had."""
+    """How many of the `layers` of a part held to OCCT's B-rep, for any of its cells, had an
+    offset made as GEOS's polygon, `by_polygon`, and why, `crash`, in words
+    (`RingsCheck.polygons`); None where none had."""
     if not by_polygon:
         return None
     return (f"{by_polygon} of its {layers} layers held to OCCT's B-rep had their walls, opening "
@@ -1489,13 +1490,17 @@ class RingsCheck:
     one_sided: str | None = None
     #: How many of its layers had an offset made as GEOS's polygon, not by OCCT's 2D offset, as
     #: that crashed in this process, and what it said (`as_printed.OFFSETS`,
-    #: mqucifer/print-shop#490): the part's, not a cell's.
+    #: mqucifer/print-shop#490): the part's, not a cell's; of how many layers were held for any
+    #: of its cells, a region's over its own span as the part's over its height, which may be
+    #: more than any one cell's `layers`.
     by_polygon: int = 0
     offset_crash: str | None = None
+    read_layers: int = 0
 
     def polygons(self) -> str | None:
-        """Its layers offset as GEOS's polygons, in words, or None where none were."""
-        return polygons_said(self.by_polygon, self.layers, self.offset_crash)
+        """Its layers offset as GEOS's polygons, in words, or None where none were: of all its
+        layers held, for any cell."""
+        return polygons_said(self.by_polygon, self.read_layers or self.layers, self.offset_crash)
 
     def fails(self) -> str | None:
         """Why its rings aren't the B-rep's, or None where they are or it isn't checked: a

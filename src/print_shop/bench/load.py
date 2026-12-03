@@ -1163,7 +1163,7 @@ class _Model:
                     # The part's layers whose offsets were GEOS's polygons, OCCT's 2D offset
                     # having crashed in this process, and why (mqucifer/print-shop#490).
                     "rings_by_polygon": rings.by_polygon,
-                    "rings_all_layers": rings.layers,
+                    "rings_all_layers": rings.read_layers or rings.layers,
                     "rings_offset_crash": rings.offset_crash,
                 })
             self.printed_cells[part.name] = said

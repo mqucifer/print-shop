@@ -376,6 +376,41 @@ def test_layers_offset_as_geos_polygons_after_an_occt_crash_are_said() -> None:
     assert "at no layer" in str(bad.fails()) and "3 of its 12 layers" in str(bad.fails())
 
 
+def test_layers_offset_as_geos_polygons_are_counted_of_every_layer_held_a_region_s_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mqucifer/print-shop#490, the operator's review: a part with a region's cell is held at
+    the part's 12 layers over its height and at 12 over the region's own span, so more layers
+    are held than any one cell's 12. With OCCT's 2D offset crashed, each layer held is counted
+    once, of all of them: never "24 of its 12 layers". OCCT stood in for, as no FreeCAD's here:
+    each layer's core read offsets one face as GEOS's polygon."""
+    import shapely
+
+    def read_once(*_: object, **__: object) -> None:
+        as_printed.OFFSETS.by_polygon += 1
+
+    crash = "OCCT's 2D offset crashed in this process (planted), SIGSEGV unblocked after it"
+    monkeypatch.setattr(as_printed, "OFFSETS", as_printed.Offsets(crashed=crash))
+    monkeypatch.setattr(as_printed, "layer_core", read_once)
+    print_ = {"line_width": 0.45, "layer_height": 0.2, "top": 5, "bottom": 3}
+    part = classify.Cell("the part", Settings(walls=2, **print_), ())  # type: ignore[arg-type]
+    latch = classify.Cell("latch", Settings(walls=4, **print_), ("latch",))  # type: ignore[arg-type]
+    layered = object.__new__(classify.Layered)
+    layered.cells, layered.regions = [part, latch], []
+    layered.line, layered.height, layered.low, layered.up, layered.count = 0.45, 0.2, 0.0, 1.0, 60
+    monkeypatch.setattr(layered, "_turned_to_z", lambda: (None, [], 1.0))
+    monkeypatch.setattr(layered, "span", lambda cell: (40, 50))
+    monkeypatch.setattr(layered, "sparse", lambda k, cell: [])
+    monkeypatch.setattr(layered, "place", lambda k, cell, reach: (
+        None if not cell.regions else shapely.box(0, 0, 5, 5)))
+    rings = layered.against_brep(1.0)
+    held = {int(k) for k in np.linspace(0, 59, 12)} | {int(k) for k in np.linspace(40, 50, 12)}
+    assert rings.by_polygon == rings.read_layers == len(held) > rings.layers == 12
+    said = rings.polygons()
+    assert said is not None and said.startswith(f"{len(held)} of its {len(held)} layers")
+    assert rings.offset_crash == crash
+
+
 def test_fault_signals_left_blocked_by_freecad_s_guard_are_unblocked() -> None:
     """mqucifer/print-shop#490: FreeCAD's guard round `makeOffset2D` throws out of its SIGSEGV
     handler, leaving the signal blocked in the thread, so the next fault would end the process
