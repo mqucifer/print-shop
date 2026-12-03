@@ -451,6 +451,9 @@ REPORTS: dict[str, tuple[str, ...]] = {
         # Where a printed core's worst cells were read in coarse elements near their limit,
         # the places meshed again finer and what each read first (mqucifer/print-shop#363).
         "refined",
+        # Each printed part's region, its cells' narrowest width and the mesh within them on
+        # each mesh, at least 3 elements across on the coarser (mqucifer/print-shop#481).
+        "regions_meshed",
         "solve_s",
         # Each solve's own times and counts, in the order they ran, whether the read ends or
         # not: its mesh, its printed parts' elements read by their layers, its solves and its

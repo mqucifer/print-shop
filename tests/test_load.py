@@ -1787,6 +1787,99 @@ def test_a_held_face_s_coarser_mesh_is_coarser_there_too() -> None:
     assert deep_coarse == pytest.approx(deep)
 
 
+def _regions_read(width: float, low: tuple[float, float, float] = (55.0, 7.0, 0.0),
+                  turn: np.ndarray | None = None, at: tuple[float, float, float] = (0, 0, 0)
+                  ) -> tuple[Any, dict[str, Any]]:
+    """An assembly of one printed part, `turn`ed and placed `at`, with one region whose cells
+    are `width` mm across at their narrowest, from `low` in its own axes: as `load.resolved`
+    asks of them."""
+    from types import SimpleNamespace
+
+    from print_shop.bench.as_printed import Extent
+
+    high = (low[0] + 3 * width, low[1] + width, low[2] + 10.0)
+    region = SimpleNamespace(name="middle")
+    part = SimpleNamespace(name="bar", at=at,
+                           matrix=lambda: np.eye(3) if turn is None else turn)
+    layered = SimpleNamespace(regions=[(region, None)], extents={
+        "middle": Extent(low, high, width, 3 * width * width * 10.0)})
+    return SimpleNamespace(parts=[part]), {"bar": layered}
+
+
+def test_each_region_is_meshed_three_elements_across_on_the_coarser_mesh() -> None:
+    """mqucifer/print-shop#481: a region smaller than the mesh was one or two elements across,
+    its figure the mesh's, and its two meshes read it apart, DISAGREE. Each region's cells are
+    meshed `REGION_ACROSS` elements across their narrowest width on the coarser mesh and
+    `COARSER` times finer on the finer, within their box, an element past it each way, turned
+    and placed as the part is; graded out to the mesh's own and never coarser: gmsh's least of
+    that and every other size. One the mesh already resolves keeps the mesh's own."""
+    from types import SimpleNamespace
+
+    assembly, cores = _regions_read(3.0)
+    (one,) = load.resolved(assembly, cores)
+    near = 3.0 / (load.REGION_ACROSS * load.COARSER)
+    assert (one.part, one.region, one.width_mm) == ("bar", "middle", 3.0)
+    assert one.mesh_mm == pytest.approx(near)
+    assert one.low == pytest.approx((55 - near, 7 - near, -near))
+    assert one.high == pytest.approx((64 + near, 10 + near, 10 + near))
+    (rough,) = load.coarser_resolve([one])
+    assert rough.mesh_mm == pytest.approx(3.0 / load.REGION_ACROSS)
+    # Turned a quarter about z and moved: its box where the part is.
+    quarter = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    (turned,) = load.resolved(*_regions_read(3.0, turn=quarter, at=(100.0, 0.0, 0.0)))
+    assert turned.low == pytest.approx((90 - near, 55 - near, -near))
+    assert turned.high == pytest.approx((93 + near, 64 + near, 10 + near))
+
+    def model(size: float, places: list[Any]) -> Any:
+        return SimpleNamespace(size=size, held_mesh=lambda: None, fixed=[], standing={},
+                               refine_at=[], resolve_at=places)
+
+    sizes = load._Model._held_fine(model(5.0, [one]), "")
+    assert "the region middle, 3 elements across" in sizes
+    assert f"VIn = {near:.6g};" in sizes and "VOut = 5;" in sizes
+    assert "Background Field = 1;" in sizes
+    coarse = load._Model._held_fine(model(7.5, [rough]), "")
+    assert "VIn = 1;" in coarse and "VOut = 7.5;" in coarse
+    # Among the mesh's other sizes, the least of them all.
+    joined = load._Model._held_fine(model(5.0, [one]), (
+        "Field[1] = Constant;\nField[2] = Min;\nField[2].FieldsList = {1};\n"))
+    assert "Field[2].FieldsList = {1, 3};" in joined
+    # A region 30 mm across is resolved by a 5 mm mesh: nothing's added, and it's said so.
+    (wide,) = load.resolved(*_regions_read(30.0))
+    assert load._Model._held_fine(model(5.0, [wide]), "") == ""
+    assert wide.plain(5.0) == {"part": "bar", "region": "middle", "width_mm": 30.0,
+                               "mesh_mm": 5.0, "coarse_mesh_mm": 7.5, "meshed_finer": False}
+    assert "middle, 30 mm across, at the mesh's own" in load.regions_said([wide], 5.0)
+    said = load.regions_said([one], 5.0)
+    assert "middle, 3 mm across, at 0.667 mm and 1 on the coarser mesh" in said
+
+
+def test_a_region_meshed_to_its_width_past_the_memory_is_no_answer_naming_it() -> None:
+    """mqucifer/print-shop#481: a region that can't be meshed `REGION_ACROSS` elements across
+    within the container's memory is said plainly, and the read is NO ANSWER for it, never a
+    figure, before anything is meshed: its elements, the region's at its size and the rest at
+    the mesh's, against the room. Where it fits, or off the container, it's read."""
+    from types import SimpleNamespace
+
+    placed = [SimpleNamespace(Volume=24_000.0)]
+    (thin,) = load.resolved(*_regions_read(0.5))
+    near = 0.5 / (load.REGION_ACROSS * load.COARSER)
+    elements = load.TETS_PER_CUBE * ((24_000 - thin.volume_mm3) / 125 + thin.volume_mm3 / near**3)
+    need = 0.9 * elements * load.READ_ELEMENT
+    with pytest.raises(NoAnswer) as said:
+        load.regions_fit([thin], placed, 5.0, room=need - 1)
+    text = str(said.value)
+    assert text.startswith("no figure for bar's region middle, 0.5 mm across at its narrowest, "
+                           "meshed at 0.111 mm and 0.167 mm on the coarser mesh"), text
+    assert "under the mesh's 5 mm is one or two elements across" in text
+    assert f"about {elements:,.0f} elements" in text and "mqucifer/print-shop#481" in text
+    assert "Make it wider, across the section it's in" in text
+    load.regions_fit([thin], placed, 5.0, room=need + 1)
+    # A region the mesh resolves asks nothing more, whatever the room.
+    (wide,) = load.resolved(*_regions_read(30.0))
+    load.regions_fit([wide], placed, 5.0, room=0)
+
+
 def _inverted_model(banded: bool, leading: tuple[list[str], int] | Exception) -> Any:
     """A model as far as `_Model._inverted_read` asks: its size, its parts, banded or not, and
     which of the elements turned inside out its `_leading` puts in a band's leading."""

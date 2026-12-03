@@ -21,7 +21,7 @@ import trimesh
 
 from print_shop.bench.printed import Mesh, Printed, Region, Settings, read
 from print_shop.ingest.orientation import read_part
-from print_shop.slicer.regions import _held, slice_regions, walls_depth, walls_held
+from print_shop.slicer.regions import _held, chords, slice_regions, walls_depth, walls_held
 from print_shop.study.candidate import Candidate, Shaper, faces_mesh
 from print_shop.study.loop import StudyLoop, StudyPart, run
 from print_shop.study.reading import Sliced
@@ -112,6 +112,41 @@ def test_a_band_of_layers_is_as_deep_as_the_parts_own_section(tmp_path: Path) ->
     band = read({"regions": [{"name": "band", "layers": [3, 5], "walls": 3}]}).regions[0]
     found = walls_held(mesh, band, "z", None, 0.45, 0.2)
     assert found is not None and found.holds >= 10
+
+
+@pytest.mark.parametrize("long", [20.0, 30.0, 40.0])
+def test_a_box_across_the_bar_is_as_deep_as_its_section_however_short(
+    tmp_path: Path, long: float,
+) -> None:
+    """mqucifer/print-shop#481: a box across the bar's whole 20 mm width, as the study sizes a
+    region to the section, 20 to 40 mm along it, clear of its hole: more than half the width
+    deep, and no more than the width, deeper as it's longer, as fewer of its outline's points
+    are near a corner. Its corners' circles are read too: before, a box no longer than about
+    twice its width had most of its outline reached by no circle on its ridge, and read 0
+    deep, so the study's own region there was refused."""
+    box = [[55.0 - long / 2, -0.5, -0.5], [55.0 + long / 2, 20.5, 10.5]]
+    region = read({"regions": [{"name": "section", "box": box, "infill": 25}]}).regions[0]
+    found = walls_held(read_part(bar(tmp_path)), region, "z", None, 0.45, 0.2)
+    assert found is not None
+    assert min(long, 20.0) / 2 < found.depth_mm <= 20.0, found
+
+
+def test_a_chord_through_a_place_runs_to_where_the_part_ends_each_way(tmp_path: Path) -> None:
+    """mqucifer/print-shop#481: the bar's chords through a place in it, along each of its own
+    axes, from face to face; from the hole's edge where the hole is in the way; through a place
+    on a face, the face's own; and none through a place off the part."""
+    mesh = read_part(bar(tmp_path))
+    # Clear of the hole's line, on a face, and at a corner: face to face each way.
+    whole = [0, 80, 0, 20, 0, 10]
+    for at in ((45.0, 2.0, 5.0), (45.0, 2.0, 10.0), (0.0, 0.0, 0.0)):
+        found = chords(mesh, at)
+        assert found is not None, at
+        assert [v for chord in found for v in chord] == pytest.approx(whole, abs=1e-4), at
+    # On the hole's line, along the bar from the hole's edge, 3 mm past its middle.
+    for at in ((45.0, HOLE[1], 5.0), (45.0, HOLE[1], 10.0)):
+        found = chords(mesh, at)
+        assert found is not None and found[0] == pytest.approx((HOLE[0] + 3, 80), abs=1e-4)
+    assert chords(mesh, (90.0, 10.0, 5.0)) is None
 
 
 # --------------------------------------------------------------------------

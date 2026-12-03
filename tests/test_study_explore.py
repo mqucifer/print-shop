@@ -449,14 +449,14 @@ def test_the_choice_and_the_readme_say_an_unchecked_figure() -> None:
     assert "50%, unchecked by any test, so not counted" in lightest
 
 
-def test_the_studys_own_modifier_lies_along_the_layers_of_the_pose_it_builds_on(
-    part: StudyPart,
-) -> None:
-    """The lightest pass prints on its side, turned 90 degrees about x, its layers along its own
-    y: the study's cylinder at a deep place runs along y, in that pose, not along the part's own
-    pose's z."""
+def test_the_studys_own_modifier_spans_the_section_through_its_place(part: StudyPart) -> None:
+    """mqucifer/print-shop#481: a region smaller than load's mesh can't be read, and a small
+    dense patch barely stiffens a bent section, so the study's own region at a deep place is a
+    box across the bar's whole section there, 20 by 10 mm, and along the bar, the way it runs,
+    20 mm, its larger chord, either side, up to the bar's hole; in the pose it builds on, the
+    lightest pass's on its side, its box in the part's own axes all the same."""
     from print_shop.slicer.regions import Pose
-    from print_shop.study.loop import _proposals, _State, _Target
+    from print_shop.study.loop import SECTION_PAST_MM, _proposals, _State, _Target
     from print_shop.study.solid import SOLID
     from print_shop.study.strategy import GivesFirst
 
@@ -469,11 +469,17 @@ def test_the_studys_own_modifier_lies_along_the_layers_of_the_pose_it_builds_on(
     place = GivesFirst(SOLID, "core", "along", "standing", 0.8, "one", DEEP, solid=True)
     said, make = _proposals(StudyLoop(chat=Script()), part, state,
                             _Target("modifier at deep", "modifier", 0.8, (place,)))[0]
-    assert said.startswith("c1 with a cylinder 5 mm in radius round (40, 10, 5), infill 25")
+    assert said.startswith("c1 with a box across the section through (40, 10, 5), 20 mm along y "
+                           "by 10 along z, and 20 mm either side along x, the way the part runs, "
+                           "within it, infill 25"), said
     made = make("c2")
     (region,) = made.regions
-    assert made.turn == turn and region.shape.axis == (0.0, 1.0, 0.0)  # type: ignore[union-attr]
-    assert region.contains(DEEP)
+    assert made.turn == turn and region.contains(DEEP)
+    low, high = region.shape  # type: ignore[misc]
+    past = SECTION_PAST_MM
+    # Its whole width and depth, and from the hole's edge at 23 mm to 20 mm past the place.
+    assert low == pytest.approx((23 - past, -past, -past))
+    assert high == pytest.approx((60, 20 + past, 10 + past))
 
 
 # --------------------------------------------------------------------------

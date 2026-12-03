@@ -43,7 +43,10 @@ Nothing here changes how the bench reads anything else.
 - `mitred`: every square edge's wedges mitred, unrefined, the reference at an edge across the
   stress where the mitre stands, as at `load`'s own mesh;
 - `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
-  the operator's (a1): a read held to its formula at every mesh, refined or not);
+  the operator's (a1): a read held to its formula at every mesh, refined or not), and no region
+  meshed to its width (mqucifer/print-shop#481);
+- `regions-unresolved`: each region meshed as the part round it, its other refinements as they
+  are, as before mqucifer/print-shop#481;
 - `ccx-corrections`: a direct solve's corrections each solved by CalculiX from scratch, as
   before mqucifer/print-shop#409, not on `load`'s own factor of its stiffness;
 - `stiffness`: `load`'s own K, assembled for its corrections' factor, compared with CalculiX's,
@@ -211,6 +214,10 @@ elif mode in ("indefinite-k", "singular-k", "wrong-k"):
     load._Model._stiffness = made_wrong
 elif mode == "unrefined":
     load.refined = lambda fine, coarse, size, rest=False: []
+    load.resolved = lambda assembly, cores: []
+elif mode == "regions-unresolved":
+    # Each region meshed as the part round it, as before mqucifer/print-shop#481.
+    load.resolved = lambda assembly, cores: []
 elif mode == "mitred":
     # The physical reference at an edge across the stress: every square edge mitred, as the
     # wedges stand it at `load`'s own mesh, read unrefined (mqucifer/print-shop#363).

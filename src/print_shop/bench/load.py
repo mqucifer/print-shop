@@ -107,7 +107,12 @@ against its limit times `limits.CORNER_FACTOR`, on both meshes, never `DISAGREE`
 meshes straddling its own limit there; and the reply advises rounding it. A core's figure, under
 its skin, is the corner's within the same reach of the edge or of the skin's inner corner
 line, where the read's wedges take the edge in (mqucifer/print-shop#468). Every other figure
-keeps its limit.
+keeps its limit. Each of a printed part's regions is meshed at least `REGION_ACROSS` elements
+across its cells' narrowest width on the coarser mesh, and `COARSER` times finer on the finer,
+graded out to the mesh's own past it and never coarser anywhere (mqucifer/print-shop#481): a
+region smaller than the mesh is one or two elements across, its figure the mesh's, and its two
+meshes read it apart. A region that can't be meshed so within the container's memory is
+`NO ANSWER`, naming it, never a figure.
 
 **What it can't read:** a part's walls and infill where it has no `print` (it's solid, so a
 sparse part is less stiff and less strong than this), a part read solid's stiffness the other
@@ -688,6 +693,9 @@ class _Model:
         #: worst cell held too few elements for its reading to be its cell's (`refined`,
         #: mqucifer/print-shop#363).
         self.refine_at: list[Refine] = []
+        #: Each printed part's region meshed at least `REGION_ACROSS` elements across its
+        #: narrowest width (`resolved`, mqucifer/print-shop#481), at this mesh's size there.
+        self.resolve_at: list[Resolve] = []
         #: The first read's direct solve, its seconds and elements, where this is a refined
         #: read (`too_slow`); and why it's solved iteratively, where it is for that.
         self.first_solve: tuple[float, int] | None = None
@@ -864,8 +872,9 @@ class _Model:
 
     def _held_fine(self, sizes: str) -> str:
         """gmsh's local sizes, `sizes`, and the held faces of an assembly with a printed part
-        meshed finer (`held_mesh`), and each place in `refine_at` (`refined`), each growing
-        to the mesh's own past its zone: the least of them all."""
+        meshed finer (`held_mesh`), each place in `refine_at` (`refined`), and each region in
+        `resolve_at` (`resolved`), each growing to the mesh's own past its zone: the least of
+        them all."""
         fine = self.held_mesh()
         held = [*self.fixed, *sum(self.standing.values(), [])]
         taken = [int(n) for n in re.findall(r"^Field\[(\d+)\]", sizes, re.M)]
@@ -905,6 +914,23 @@ class _Model:
                   f"Field[{number}].{axis}Max = {middle[k] + half:.6g};"
                   for k, axis in enumerate("XYZ")),
                 f"Field[{number}].Thickness = {close_faces.GRADE * (self.size - near):.6g};",
+            ]
+            least_of.append(number)
+            number += 1
+        for one in getattr(self, "resolve_at", []):
+            if one.mesh_mm >= self.size:
+                continue
+            lines += [
+                f"// the region {one.region}, {REGION_ACROSS:g} elements across "
+                "(mqucifer/print-shop#481)",
+                f"Field[{number}] = Box;",
+                f"Field[{number}].VIn = {one.mesh_mm:.6g};",
+                f"Field[{number}].VOut = {self.size:.6g};",
+                *(f"Field[{number}].{axis}Min = {one.low[k]:.6g};\n"
+                  f"Field[{number}].{axis}Max = {one.high[k]:.6g};"
+                  for k, axis in enumerate("XYZ")),
+                f"Field[{number}].Thickness = "
+                f"{close_faces.GRADE * (self.size - one.mesh_mm):.6g};",
             ]
             least_of.append(number)
             number += 1
@@ -3859,8 +3885,7 @@ def _mesh_size(placed: list[Any], given: float | None) -> float:
         return float(given)
     thin = min(min(s.BoundBox.XLength, s.BoundBox.YLength, s.BoundBox.ZLength) for s in placed)
     volume = sum(s.Volume for s in placed)
-    # About 8.5 tetrahedra fill a cube of their own edge.
-    budget = (8.5 * volume / ELEMENTS) ** (1 / 3)
+    budget = (TETS_PER_CUBE * volume / ELEMENTS) ** (1 / 3)
     return float(round(max(MESH_LEAST, budget, thin / ACROSS), 3))
 
 
@@ -4458,9 +4483,11 @@ def _solved(
     coarser_of: tuple[list[Any], int] | None = None,
     refine: list[Refine] | None = None,
     first: tuple[float, int] | None = None,
+    regions: list[Resolve] | None = None,
 ) -> dict[str, Any]:
     """One solve at one mesh, and everything read from it, meshed finer round each place in
-    `refine` (`refined`). Where gmsh can't curve every
+    `refine` (`refined`) and within each region in `regions` (`resolved`). Where gmsh can't curve
+    every
     element's sides onto the parts' faces without turning one inside out, as on a traced
     glass frame's many small curves and sharp corners (mqucifer/print-shop#295), it's meshed
     again with them straight, and `straight` says why: every mesh that solves curved is as it
@@ -4474,6 +4501,7 @@ def _solved(
     def model(straight: bool) -> _Model:
         made = _Model(assembly, placed, args, size, straight, two_pass, spread, cores)
         made.refine_at = list(refine or [])
+        made.resolve_at = list(regions or [])
         made.first_solve = first
 
         if weighed is not None:
@@ -4721,6 +4749,140 @@ def coarser_refine(places: list[Refine]) -> list[Refine]:
     return [(at, REFINE_COARSER * near, half, why) for at, near, half, why in places]
 
 
+#: A printed part's region is meshed at least this many elements across its cells' narrowest
+#: width on the coarser mesh, and `COARSER` times finer on the finer one, so both resolve it
+#: (`resolved`, mqucifer/print-shop#481). Smaller than the mesh, a region was one or two elements
+#: across, its figure the mesh's: a small denser box at a real part's weakest place read a third
+#: higher on one mesh than the other, where the part round it agreed, and so `DISAGREE`.
+REGION_ACROSS = 3.0
+#: About this many tetrahedra fill a cube of their own edge (`_mesh_size`, `regions_fit`).
+TETS_PER_CUBE = 8.5
+
+
+@dataclasses.dataclass(frozen=True)
+class Resolve:
+    """A printed part's region meshed finer, so it's read at its own scale, not the mesh's
+    (`resolved`, mqucifer/print-shop#481): its part and name, its cells' narrowest width, the
+    mesh within them on the finer mesh, the box that's meshed so, in the assembly's axes, and
+    their volume. The coarser mesh is `COARSER` times this within it (`coarser_resolve`)."""
+
+    part: str
+    region: str
+    width_mm: float
+    mesh_mm: float
+    low: tuple[float, float, float]
+    high: tuple[float, float, float]
+    volume_mm3: float
+
+    def plain(self, size: float) -> dict[str, Any]:
+        """As the saved numbers keep it, at a read whose mesh is `size`."""
+        finer = self.mesh_mm < size
+        return {"part": self.part, "region": self.region, "width_mm": round(self.width_mm, 3),
+                "mesh_mm": round(self.mesh_mm, 3) if finer else size,
+                "coarse_mesh_mm": round(COARSER * self.mesh_mm, 3) if finer
+                else round(COARSER * size, 3), "meshed_finer": finer}
+
+
+def resolved(assembly: Assembly, cores: dict[str, Any]) -> list[Resolve]:
+    """Each printed part's region, meshed `REGION_ACROSS` elements across its cells' narrowest
+    width on the coarser mesh, and so `REGION_ACROSS` times `COARSER` on the finer
+    (mqucifer/print-shop#481): as the corner and joint refinements are, a box round its cells
+    meshed at that size, one element's size past them each way, and graded out to the mesh's own
+    past it, never coarser anywhere. One its mesh already resolves keeps the mesh's own
+    (`_Model._held_fine`). Its cells are the part's solid within its shape (`as_printed.
+    extent`), their box turned and placed as the assembly places the part."""
+    found = []
+    for part in assembly.parts:
+        layered = cores.get(part.name)
+        if layered is None:
+            continue
+        turn, at = part.matrix(), np.array(part.at, dtype=float)
+        for region, _ in layered.regions:
+            extent = layered.extents[region.name]
+            near = extent.width_mm / (REGION_ACROSS * COARSER)
+            low, high = np.array(extent.low), np.array(extent.high)
+            corners = np.array([[(low, high)[(k >> a) & 1][a] for a in range(3)]
+                                for k in range(8)])
+            placed = corners @ turn.T + at
+            first, last = placed.min(axis=0) - near, placed.max(axis=0) + near
+            found.append(Resolve(part.name, region.name, extent.width_mm, near,
+                                 (float(first[0]), float(first[1]), float(first[2])),
+                                 (float(last[0]), float(last[1]), float(last[2])),
+                                 extent.volume_mm3))
+    return found
+
+
+def coarser_resolve(places: list[Resolve]) -> list[Resolve]:
+    """The regions a read's coarser mesh is meshed finer within: the finer's, at `COARSER`
+    times its size there, `REGION_ACROSS` elements across, as the coarser mesh is coarser
+    elsewhere."""
+    return [dataclasses.replace(p, mesh_mm=COARSER * p.mesh_mm) for p in places]
+
+
+def regions_fit(places: list[Resolve], placed: list[Any], size: float,
+                room: float | None = None) -> None:
+    """Whether a read with its regions meshed finer (`resolved`) fits the container's memory,
+    before anything is meshed (mqucifer/print-shop#481): its elements, about `TETS_PER_CUBE` to
+    each cube of their size, the regions' cells at theirs and the rest at the mesh's, read back
+    in `load`'s own process at the least measured an element (`READ_ELEMENT`, a tenth under, as
+    `_solve_need` holds it), against the container's room (`cae.room`). Where it won't fit, the
+    read is `NO ANSWER` for each region meshed finer, said with its width, its mesh and the
+    memory, never a figure: a region under the mesh's size can't be read. Off the container,
+    nothing's asked; a read that fits this and meets the memory later is said the same way
+    (`region_unread`).
+
+    Raises:
+        NoAnswer: Naming each region, what its mesh needs and what the container has.
+    """
+    finer = [p for p in places if p.mesh_mm < size]
+    if not finer:
+        return
+    left = cae.room() if room is None else room
+    if left is None:
+        return
+    whole = sum(float(s.Volume) for s in placed)
+    inside = sum(p.volume_mm3 for p in finer)
+    elements = TETS_PER_CUBE * (max(whole - inside, 0.0) / size**3
+                                + sum(p.volume_mm3 / p.mesh_mm**3 for p in finer))
+    need = 0.9 * elements * READ_ELEMENT
+    if need <= left:
+        return
+    progress.met(need, max(left, 0))
+    raise NoAnswer(region_unread(
+        finer, size, f"its mesh would be about {elements:,.0f} elements, which take about "
+        f"{need / 2**30:.2f} GiB to read back in load's own process, and the container's memory "
+        f"has {max(left, 0) / 2**30:.2f} GiB left, by its own count, so nothing is meshed"))
+
+
+def region_unread(places: list[Resolve], size: float, evidence: str) -> str:
+    """What the reply says where a read with its regions meshed finer (`resolved`) is past the
+    container's memory (mqucifer/print-shop#481): each region, its width and its two meshes,
+    and that it has no figure."""
+    each = "; ".join(
+        f"{p.part}'s region {p.region}, {p.width_mm:.3g} mm across at its narrowest, meshed at "
+        f"{p.mesh_mm:.3g} mm and {COARSER * p.mesh_mm:.3g} mm on the coarser mesh"
+        for p in places if p.mesh_mm < size)
+    return (f"no figure for {each}: each is meshed {REGION_ACROSS:g} elements across on the "
+            f"coarser mesh, as a region under the mesh's {size:g} mm is one or two elements "
+            "across, its figure the mesh's and not the part's, and its two meshes read it apart "
+            f"(mqucifer/print-shop#481); {evidence}. Make it wider, across the section it's in, "
+            "or read it on a host with more memory")
+
+
+def regions_said(places: list[Resolve], size: float) -> str:
+    """What the reply says of a read's regions, each meshed to its width (`resolved`)."""
+    if not places:
+        return ""
+    each = ", ".join(
+        f"{p.part}'s {p.region}, {p.width_mm:.3g} mm across, "
+        + (f"at {p.mesh_mm:.3g} mm and {COARSER * p.mesh_mm:.3g} on the coarser mesh"
+           if p.mesh_mm < size else "at the mesh's own")
+        for p in places)
+    return (f"; each region meshed at least {REGION_ACROSS:g} elements across its narrowest "
+            f"width on the coarser mesh, and {COARSER:g} times finer on this one, so both read "
+            f"it at its own scale (mqucifer/print-shop#481): {each}")
+
+
 #: What a reading at a sharp inside corner keeps of its figures (`_corner_read`).
 CORNER_KEYS = ("across_layers_pct", "across_at", "stretch_pct", "stretch_is", "stretch_at",
                "stretch_from_layers_deg", "stretch_from_lines_deg")
@@ -4913,7 +5075,10 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
     mesh = f"a mesh of at most {size:g} mm" + (STRAIGHT if model.straight else "")
     # Its own times, kept whether it ends or not (`_steps`).
     entry: dict[str, Any] = {"mesh_mm": size, "straight": bool(model.straight),
-                             "refined_places": len(getattr(model, "refine_at", []) or [])}
+                             "refined_places": len(getattr(model, "refine_at", []) or []),
+                             "regions_meshed_finer": len([
+                                 p for p in getattr(model, "resolve_at", []) or []
+                                 if p.mesh_mm < size])}
     _steps.append(entry)
     began = time.time()
     reading: float | None = None
@@ -5318,6 +5483,44 @@ LIFT_BOUND = (
 )
 
 
+def _one_pass_solves(
+    assembly: Assembly, placed: list[Any], args: Any, size: float, cores: dict[str, Any] | None,
+    regions: list[Resolve],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The one pass's two solves, the mesh and the coarser one, each printed part's regions
+    meshed to their width on each (`resolved`); and where a printed core's verdict is in doubt,
+    both again, meshed finer round its worst cells (`refined`)."""
+    one = _on_one_pass()
+    if one is not None:
+        one.whole_began = time.time()
+    fine = _solved(assembly, placed, args, size, cores=cores, regions=regions)
+    if one is not None:
+        one.whole_read()
+        one.check_coarser(round(size * COARSER, 3))
+    coarse = _solved(
+        assembly, placed, args, round(size * COARSER, 3), cores=cores, coarser_of=fine["closes"],
+        regions=coarser_resolve(regions),
+    )
+    places = refined(fine, coarse, size)
+    left = refined(fine, coarse, size, rest=True)
+    if places:
+        # A core's verdict in doubt, read in elements coarser than its cell: meshed again
+        # finer round every place it reads near its limit, and read again, both meshes.
+        with step("meshing again finer round a printed core's worst cells"):
+            pass
+        first_fine = (float(fine["solve_s"]), int(fine["elements"]))
+        first_coarse = (float(coarse["solve_s"]), int(coarse["elements"]))
+        fine = {**_solved(assembly, placed, args, size, cores=cores, refine=places,
+                          first=first_fine, regions=regions), "refined": places}
+        coarse = _solved(
+            assembly, placed, args, round(size * COARSER, 3), cores=cores,
+            coarser_of=fine["closes"], refine=coarser_refine(places), first=first_coarse,
+            regions=coarser_resolve(regions),
+        )
+        unrefined_said(fine, left)
+    return fine, coarse
+
+
 def _run(
     args: Any,
     report: Report,
@@ -5453,32 +5656,24 @@ def _run(
         }
         coarse = {**coarse, "parts": {n: r["part"] for n, r in rough.items()}}
     else:
-        one = _on_one_pass()
-        if one is not None:
-            one.whole_began = time.time()
-        fine = _solved(assembly, placed, args, size, cores=cores)
-        if one is not None:
-            one.whole_read()
-            one.check_coarser(round(size * COARSER, 3))
-        coarse = _solved(
-            assembly, placed, args, round(size * COARSER, 3), cores=cores, coarser_of=fine["closes"]
-        )
-        places = refined(fine, coarse, size)
-        left = refined(fine, coarse, size, rest=True)
-        if places:
-            # A core's verdict in doubt, read in elements coarser than its cell: meshed again
-            # finer round every place it reads near its limit, and read again, both meshes.
-            with step("meshing again finer round a printed core's worst cells"):
-                pass
-            first_fine = (float(fine["solve_s"]), int(fine["elements"]))
-            first_coarse = (float(coarse["solve_s"]), int(coarse["elements"]))
-            fine = {**_solved(assembly, placed, args, size, cores=cores, refine=places,
-                              first=first_fine), "refined": places}
-            coarse = _solved(
-                assembly, placed, args, round(size * COARSER, 3), cores=cores,
-                coarser_of=fine["closes"], refine=coarser_refine(places), first=first_coarse,
-            )
-            unrefined_said(fine, left)
+        # Each printed part's region meshed to its own width on both meshes, from the first
+        # solve, or the read is NO ANSWER for it where that's past the memory
+        # (mqucifer/print-shop#481).
+        regions = resolved(assembly, cores) if cores else []
+        if regions:
+            with step("sizing the mesh to each printed part's regions"):
+                regions_fit(regions, placed, size)
+        try:
+            fine, coarse = _one_pass_solves(assembly, placed, args, size, cores, regions)
+        except _Unread as met:
+            if not met.memory or not any(p.mesh_mm < size for p in regions):
+                raise
+            # Its regions meshed finer met the memory: never read again coarser, nor in two
+            # passes, which read no part as printed; no figure for them.
+            raise NoAnswer(region_unread(regions, size, met.evidence)) from met
+        if regions:
+            report.numbers["regions_meshed"] = [p.plain(size) for p in regions]
+            fine["regions"] = regions
 
 
     # Which of CalculiX's solvers read each mesh, for a glass band's read (mqucifer/print-shop#376).
@@ -5495,6 +5690,7 @@ def _run(
         + _straight_said(fine)
         + (f"; {fine['iterated']}" if fine.get("iterated") else "")
         + refined_said(fine.get("refined"))
+        + regions_said(fine.get("regions") or [], size)
         if two_pass is None
         else "in two passes, each one's meshes below"
     )

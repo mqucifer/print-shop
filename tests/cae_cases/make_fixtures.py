@@ -1534,10 +1534,37 @@ def tall() -> None:
         save(apron, out / f"{name}.step")
 
 
+#: The footed bar (mqucifer/print-shop#481): the beam, 120 x 20 x 10, raised on a foot 10 mm long
+#: at each end, 5 mm tall, standing on them; and its small cylinder of 60% at its middle, 3 mm in
+#: radius, through its depth, where it's bent most.
+FOOTED_FOOT, FOOTED_RISE = 10.0, 5.0
+FOOTED_REGION = {"name": "middle", "cylinder": {"at": [60.0, 10.0, 5.0], "axis": "z",
+                                                "radius": 3.0, "length": 10.0},
+                 "infill": 60, "why": "denser where it's bent most"}
+
+
+def footed() -> None:
+    """The beam on two feet, standing, loaded at its middle: bent most there, away from what
+    holds it; printed at 2 walls and 20%, without a region and with `FOOTED_REGION` there
+    (mqucifer/print-shop#481)."""
+    out = Path("load")
+    rise = FOOTED_RISE
+    bar = box((0, 0, rise), (BEAM_L, BEAM_W, rise + BEAM_T))
+    for low in (0.0, BEAM_L - FOOTED_FOOT):
+        bar = bar.fuse(box((low, 0, 0), (low + FOOTED_FOOT, BEAM_W, rise)))
+    save(bar.removeSplitter(), out / "footed.step")
+    stand = [{"plane": "z=0", "how": "standing"}]
+    for name, regions in (("footed", []), ("footed-region", [FOOTED_REGION])):
+        settings = {**PRINT, "walls": 2, "infill": 20, "regions": regions}
+        row = {"name": "bar", "file": "footed.step", "layers": "z", "print": settings}
+        assembly(out / f"{name}.json", [row], held=stand)
+
+
 def main() -> None:
     loads()
     capped()
     printed()
+    footed()
     bowed()
     slotted()
     edged()
