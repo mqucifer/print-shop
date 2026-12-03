@@ -170,19 +170,21 @@ def capped_line(memory: str | None) -> str:
             f"peak={limit - 2**20} anon={limit // 2} shmem=0")
 
 
-def _claim(planted: Path) -> bool:
-    """Whether this call takes a planted once-only file, removing it: one call alone, where a
-    study's reads run at once and two see it (an `exists` then `unlink` raised in the second)."""
-    try:
-        planted.unlink()
-    except FileNotFoundError:
-        return False
-    return True
-
-
 def _log(root: Path, entry: dict[str, Any]) -> None:
     with (root / "log.jsonl").open("a") as stream:
         stream.write(json.dumps(entry) + "\n")
+
+
+def _taken(marker: Path) -> bool:
+    """A one-shot marker (`crash`, `kill`, `drop`), taken by its removal alone: of two commands
+    at once, one takes it. Seen, then removed, both saw it, and the second's removal failed:
+    a traceback and exit 1, a read's NO ANSWER more than the test planted
+    (mqucifer/print-shop#480)."""
+    try:
+        marker.unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _mounts(volumes: list[str], root: Path) -> dict[str, Path]:
@@ -297,8 +299,7 @@ def _run(argv: list[str], root: Path) -> int:
     name = options["--name"][0]
     (running / name).write_text(said.strip())
     try:
-        if (root / "drop").exists():
-            (root / "drop").unlink()
+        if _taken(root / "drop"):
             (root / "down").write_text("")
             print("ssh: connect to host spark port 22: Connection refused", file=sys.stderr)
             return 255
@@ -310,8 +311,7 @@ def _run(argv: list[str], root: Path) -> int:
                     return 137
                 time.sleep(0.05)
         memory = options.get("--memory", [None])[0]
-        if (root / "kill").exists():
-            (root / "kill").unlink()
+        if _taken(root / "kill"):
             if (root / "capped").exists():
                 print(capped_line(memory), file=sys.stderr, flush=True)
             if (root / "oom").exists():
@@ -319,7 +319,7 @@ def _run(argv: list[str], root: Path) -> int:
                 with (root / "oom").open("a") as events:
                     events.write(f"{stopped.replace('NAME', name)} {_clock()}\n")
             return 137
-        if _claim(root / "crash"):
+        if _taken(root / "crash"):
             # Its own process dumped core, as `timeout` inside says of it: exit 139, no reply.
             # Its step first, then faulthandler's dump (mqucifer/print-shop#488).
             print(f"{CRASH_STEP}\n{CRASH_DUMP}timeout: the monitored command dumped core",

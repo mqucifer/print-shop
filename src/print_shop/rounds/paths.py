@@ -190,6 +190,16 @@ def geometry_hashes(directory: Path) -> dict[str, str]:
     return found
 
 
+def folder_hash(directory: Path) -> str:
+    """Every regular file under a folder, by its path and what it holds (`content_hash`), as one
+    hash: any file added, taken away or changed moves it."""
+    digest = hashlib.sha256()
+    for name in walk_plain(directory):
+        held = content_hash(str(name), read_bytes_inside(directory, str(name)))
+        digest.update(f"{name}\0{held}\n".encode())
+    return digest.hexdigest()
+
+
 def size_of(directory: Path) -> int:
     """The bytes under the directory, links not followed, less the bench's own scratch."""
     total = 0

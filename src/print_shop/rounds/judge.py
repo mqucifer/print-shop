@@ -141,14 +141,86 @@ def stopped(ran: Ran) -> str:
     return ""
 
 
-def read_need(box: Box, need: Need, judged: Path, kept: Path) -> Reading:
-    """One bench need's check, in a fresh container, its answer kept."""
+@dataclass
+class Answer:
+    """A bench command's answer, as a reading is judged from it, with the files it ran on (their
+    `folder_hash`) and the call it was read at."""
+
+    files: str
+    at_call: int
+    code: int
+    output: str
+    record: dict[str, Any] | None
+
+
+@dataclass
+class Again:
+    """What a read of the files as they stand may answer from (mqucifer/print-shop#482): `last`
+    is the run's own, each command's last answer by its words as the box runs them, and `files`
+    the hash of every file the copy holds, which is every file a command there can read, an
+    assembly file's parts and all. A command whose last answer ran on files of the same hashes
+    isn't run again. On an assembly run a refused `needs` read whole-assembly `load`s for hours,
+    and the next `needs` read them all again on the same files."""
+
+    last: dict[tuple[str, ...], Answer]
+    files: str
+    at_call: int
+
+
+def _keep(kept: Path, need: Need, output: str, record: dict[str, Any] | None) -> None:
+    """A reading's answer, kept by its need: the text, and the record where there's one."""
+    kept.mkdir(parents=True, exist_ok=True)
+    (kept / f"{need.id}.txt").write_text(output[-TEXT_KEPT:], encoding="utf-8")
+    if record is not None:
+        (kept / f"{need.id}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+
+
+def _key(box: Box, need: Need, judged: Path) -> tuple[str, ...]:
+    """What `Again` keeps an answer by: the image it runs in and the bench code's version, as
+    the container gets both, and the need's command as the box runs it, placed by the run's
+    assembly file or its own bench calls as well as by its files (`placing.py`). A rebuilt
+    image or changed bench code reads it again."""
+    words = read_argv(need)
+    placing = getattr(box, "placing", None)
+    placed = placing(list(words), judged) if placing is not None else words
+    image = host.image_for(placed)
+    return (image, str(host.image_id(image)), host.code_version(), *placed)
+
+
+def read_free(
+    box: Box, need: Need, judged: Path, kept: Path, again: Again | None = None
+) -> Reading | None:
+    """A bench need's reading where it costs no bench call, or None: a file its command names
+    isn't there, or, with `again`, its command was read before on the same files, judged from
+    that answer and saying so (mqucifer/print-shop#482)."""
     missing = [f for f in need.files() if not (judged / f).is_file() or inside(judged, f) is None]
     if missing:
         named = ", ".join(missing)
         return Reading(need.id, "bench", False, f"there's no {named}: a clean run has to leave it")
+    if again is None:
+        return None
+    was = again.last.get(_key(box, need, judged))
+    if was is None or was.files != again.files:
+        return None
+    reading = judge(need, was.code, was.output, was.record)
+    reading.why += f" (as read at call {was.at_call}: nothing it can read has changed since)"
+    _keep(kept, need, was.output, was.record)
+    reading.text = SAVED.sub(f"saved: readings/{need.id}.txt and .json", was.output)
+    return reading
+
+
+def read_need(
+    box: Box, need: Need, judged: Path, kept: Path, again: Again | None = None
+) -> Reading:
+    """One bench need's check, in a fresh container, its answer kept. With `again`, a command
+    read before on the same files is judged from that answer, and says so."""
+    free = read_free(box, need, judged, kept, again)
+    if free is not None:
+        return free
+    words = read_argv(need)
+    key = _key(box, need, judged) if again is not None else ()
     out = f".judge-{uuid.uuid4().hex[:12]}"
-    argv = ["--out", out, *read_argv(need)]
+    argv = ["--out", out, *words]
     where = judged
     scratch: Path | None = None
     if need.argv()[0] == "params":
@@ -161,11 +233,12 @@ def read_need(box: Box, need: Need, judged: Path, kept: Path) -> Reading:
         reading = judge(need, ran.code, ran.output, record)
         reading.seconds = ran.seconds
         reading.stopped = stopped(ran)
-        kept.mkdir(parents=True, exist_ok=True)
-        (kept / f"{need.id}.txt").write_text(ran.output[-TEXT_KEPT:], encoding="utf-8")
-        if record is not None:
-            (kept / f"{need.id}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+        _keep(kept, need, ran.output, record)
         reading.text = SAVED.sub(f"saved: readings/{need.id}.txt and .json", ran.output)
+        # Only an answer the bench gave to its end: one stopped by its container, or a command
+        # that couldn't run, is cheap to ask again or may answer next time.
+        if again is not None and not reading.stopped and ran.code != 3:
+            again.last[key] = Answer(again.files, again.at_call, ran.code, ran.output, record)
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)

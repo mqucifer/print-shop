@@ -443,9 +443,9 @@ def specs(toolset: Toolset = toolsets.EVERY) -> list[dict[str, Any]]:
                 "why_changed": {
                     "type": "object",
                     "description": "When needs are settled again: for each need whose check "
-                    "fails on your files and that this list drops or changes to a check that "
-                    'passes, why, by its id: {"panes-held": "..."}. A person reads it at the next '
-                    "stop, beside both checks. Optional.",
+                    "fails on your files and that this list drops or changes, why, by its id, "
+                    'passing or not: {"panes-held": "..."}. A person reads it at the next stop, '
+                    "beside both checks. Optional.",
                 },
                 "against_note": {
                     "type": "object",
