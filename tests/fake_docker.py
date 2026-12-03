@@ -170,6 +170,16 @@ def capped_line(memory: str | None) -> str:
             f"peak={limit - 2**20} anon={limit // 2} shmem=0")
 
 
+def _claim(planted: Path) -> bool:
+    """Whether this call takes a planted once-only file, removing it: one call alone, where a
+    study's reads run at once and two see it (an `exists` then `unlink` raised in the second)."""
+    try:
+        planted.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _log(root: Path, entry: dict[str, Any]) -> None:
     with (root / "log.jsonl").open("a") as stream:
         stream.write(json.dumps(entry) + "\n")
@@ -309,10 +319,9 @@ def _run(argv: list[str], root: Path) -> int:
                 with (root / "oom").open("a") as events:
                     events.write(f"{stopped.replace('NAME', name)} {_clock()}\n")
             return 137
-        if (root / "crash").exists():
+        if _claim(root / "crash"):
             # Its own process dumped core, as `timeout` inside says of it: exit 139, no reply.
             # Its step first, then faulthandler's dump (mqucifer/print-shop#488).
-            (root / "crash").unlink()
             print(f"{CRASH_STEP}\n{CRASH_DUMP}timeout: the monitored command dumped core",
                   file=sys.stderr)
             return 139
