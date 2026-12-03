@@ -401,9 +401,12 @@ class Layered:
                 span = self.span(cell)
                 if span is not None:
                     layers_of[key] |= {int(k) for k in np.linspace(*span, samples)}
-        read = 0
+        read = by_polygon = 0
         for k in sorted(set().union(*layers_of.values())):
             at = self.low + (k + 0.5) * self.height
+            # Whether any of this layer's offsets were GEOS's polygons, OCCT's 2D offset having
+            # crashed in this process (mqucifer/print-shop#490): counted, and said.
+            offsets = as_printed.OFFSETS.by_polygon
             for key, group in alike.items():
                 if k not in layers_of[key]:
                     continue
@@ -424,6 +427,7 @@ class Layered:
                     theirs = theirs.symmetric_difference(_brep_shape(face, 2))
                 found[key].add(ours, theirs, place, round(at, 4))
             read += 1
+            by_polygon += int(as_printed.OFFSETS.by_polygon > offsets)
         cells: dict[str, RingsCheck] = {}
         for key, group in alike.items():
             whole = any(not cell.regions for cell in group)
@@ -435,7 +439,9 @@ class Layered:
         return RingsCheck(layers, max([c.farthest_mm for c in worst], default=0.0),
                           max([c.area_pct for c in worst], default=0.0), None,
                           max([c.apart_mm for c in worst], default=0.0),
-                          max([c.area_of_bound for c in worst], default=0.0), cells)
+                          max([c.area_of_bound for c in worst], default=0.0), cells,
+                          by_polygon=by_polygon, read_layers=read,
+                          offset_crash=as_printed.OFFSETS.crashed if by_polygon else None)
 
     def span(self, cell: Cell) -> tuple[int, int] | None:
         """A region's cell's first and last layer, where all its regions meet along the
@@ -535,9 +541,11 @@ class Layered:
             if section is None:
                 continue
             for face in section.Faces:
-                # As polygons, as the faces it's cut from are (`as_printed.layer_core`).
-                out = [as_printed._polygonal(f, layers, at)
-                       for f in as_printed._offset_2d(face, self.ring, layers)]  # fmt: skip
+                # As polygons, as the faces it's cut from are (`as_printed.layer_core`). Where
+                # they're GEOS's polygons, the ring's outside errs small and its inside large,
+                # so the ring, cut from the core, leaves it larger (`as_printed._geos_offset`).
+                out = [as_printed._polygonal(f, layers, at) for f in
+                       as_printed._offset_2d(face, self.ring, layers, larger=False)]  # fmt: skip
                 inner = [as_printed._polygonal(f, layers, at)
                          for f in as_printed._offset_2d(face, -self.ring, layers)]  # fmt: skip
                 band = Part.makeCompound(out)
@@ -1443,6 +1451,19 @@ RINGS_SAMPLES = 12
 RINGS_FARTHEST_MM = 0.04
 
 
+def polygons_said(by_polygon: int, layers: int, crash: str | None) -> str | None:
+    """How many of the `layers` of a part held to OCCT's B-rep, for any of its cells, had an
+    offset made as GEOS's polygon, `by_polygon`, and why, `crash`, in words
+    (`RingsCheck.polygons`); None where none had."""
+    if not by_polygon:
+        return None
+    return (f"{by_polygon} of its {layers} layers held to OCCT's B-rep had their walls, opening "
+            "or shells offset as polygons in GEOS, not by OCCT's 2D offset, as "
+            f"{crash or 'it crashed in this process'}, and a process that has faulted inside "
+            "OCCT doesn't ask it again; each such offset errs to the larger core, by a few "
+            "microns at most (mqucifer/print-shop#490)")
+
+
 @dataclass
 class RingsCheck:
     """A part's layers' rings held to OCCT's B-rep (`Layered.against_brep`): how many layers,
@@ -1467,15 +1488,34 @@ class RingsCheck:
     #: side read no core there where the other did, if one did (`_Held`).
     at_mm: float | None = None
     one_sided: str | None = None
+    #: How many of its layers had an offset made as GEOS's polygon, not by OCCT's 2D offset, as
+    #: that crashed in this process, and what it said (`as_printed.OFFSETS`,
+    #: mqucifer/print-shop#490): the part's, not a cell's; of how many layers were held for any
+    #: of its cells, a region's over its own span as the part's over its height, which may be
+    #: more than any one cell's `layers`.
+    by_polygon: int = 0
+    offset_crash: str | None = None
+    read_layers: int = 0
+
+    def polygons(self) -> str | None:
+        """Its layers offset as GEOS's polygons, in words, or None where none were: of all its
+        layers held, for any cell."""
+        return polygons_said(self.by_polygon, self.read_layers or self.layers, self.offset_crash)
 
     def fails(self) -> str | None:
         """Why its rings aren't the B-rep's, or None where they are or it isn't checked: a
-        cell's own, where one's rings aren't."""
+        cell's own, where one's rings aren't; and its layers offset as GEOS's polygons, where
+        any were (`polygons`)."""
+        wrong = self._wrong()
+        said = self.polygons()
+        return wrong if wrong is None or said is None else f"{wrong}; {said}"
+
+    def _wrong(self) -> str | None:
         if self.unchecked is not None:
             return None
         for cell in self.cells.values():
-            if cell is not self and cell.fails() is not None:
-                return cell.fails()
+            if cell is not self and cell._wrong() is not None:
+                return cell._wrong()
         if self.within is not None and self.layers == 0:
             return (f"its layers' core rings for {self.within}'s settings were held to OCCT's "
                     "on its B-rep at no layer, as no layer read for them holds it, and a cell's "
