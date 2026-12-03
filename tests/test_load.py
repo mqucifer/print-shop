@@ -1788,8 +1788,8 @@ def test_a_held_face_s_coarser_mesh_is_coarser_there_too() -> None:
 
 
 def _regions_read(width: float, low: tuple[float, float, float] = (55.0, 7.0, 0.0),
-                  turn: np.ndarray | None = None, at: tuple[float, float, float] = (0, 0, 0)
-                  ) -> tuple[Any, dict[str, Any]]:
+                  turn: np.ndarray | None = None, at: tuple[float, float, float] = (0, 0, 0),
+                  kind: str = "box") -> tuple[Any, dict[str, Any]]:
     """An assembly of one printed part, `turn`ed and placed `at`, with one region whose cells
     are `width` mm across at their narrowest, from `low` in its own axes: as `load.resolved`
     asks of them."""
@@ -1798,7 +1798,7 @@ def _regions_read(width: float, low: tuple[float, float, float] = (55.0, 7.0, 0.
     from print_shop.bench.as_printed import Extent
 
     high = (low[0] + 3 * width, low[1] + width, low[2] + 10.0)
-    region = SimpleNamespace(name="middle")
+    region = SimpleNamespace(name="middle", kind=kind)
     part = SimpleNamespace(name="bar", at=at,
                            matrix=lambda: np.eye(3) if turn is None else turn)
     layered = SimpleNamespace(regions=[(region, None)], extents={
@@ -1851,7 +1851,12 @@ def test_each_region_is_meshed_three_elements_across_on_the_coarser_mesh() -> No
                                "mesh_mm": 5.0, "coarse_mesh_mm": 7.5, "meshed_finer": False}
     assert "middle, 30 mm across, at the mesh's own" in load.regions_said([wide], 5.0)
     said = load.regions_said([one], 5.0)
-    assert "middle, 3 mm across, at 0.667 mm and 1 on the coarser mesh" in said
+    assert "middle, 3 mm across, at 0.667 mm and 1 on the coarser mesh, about 7,746 elements " \
+        "on the finer" in said and "band" not in said
+    # A band of layers is meshed so across the whole part, and said so with its cost.
+    (band,) = load.resolved(*_regions_read(3.0, kind="layers"))
+    assert band.band and "elements on the finer, a band of layers, so across the whole part" \
+        in load.regions_said([band], 5.0)
 
 
 def test_a_region_meshed_to_its_width_past_the_memory_is_no_answer_naming_it() -> None:

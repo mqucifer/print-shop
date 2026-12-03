@@ -4773,6 +4773,13 @@ class Resolve:
     low: tuple[float, float, float]
     high: tuple[float, float, float]
     volume_mm3: float
+    #: Whether it's a band of layers, so meshed so across the whole part.
+    band: bool = False
+
+    @property
+    def elements(self) -> int:
+        """About how many elements its cells take at its size (`TETS_PER_CUBE`)."""
+        return round(TETS_PER_CUBE * self.volume_mm3 / self.mesh_mm**3)
 
     def plain(self, size: float) -> dict[str, Any]:
         """As the saved numbers keep it, at a read whose mesh is `size`."""
@@ -4808,7 +4815,7 @@ def resolved(assembly: Assembly, cores: dict[str, Any]) -> list[Resolve]:
             found.append(Resolve(part.name, region.name, extent.width_mm, near,
                                  (float(first[0]), float(first[1]), float(first[2])),
                                  (float(last[0]), float(last[1]), float(last[2])),
-                                 extent.volume_mm3))
+                                 extent.volume_mm3, region.kind == "layers"))
     return found
 
 
@@ -4907,7 +4914,9 @@ def regions_said(places: list[Resolve], size: float) -> str:
         return ""
     each = ", ".join(
         f"{p.part}'s {p.region}, {p.width_mm:.3g} mm across, "
-        + (f"at {p.mesh_mm:.3g} mm and {COARSER * p.mesh_mm:.3g} on the coarser mesh"
+        + (f"at {p.mesh_mm:.3g} mm and {COARSER * p.mesh_mm:.3g} on the coarser mesh, about "
+           f"{p.elements:,} elements on the finer"
+           + (", a band of layers, so across the whole part" if p.band else "")
            if p.mesh_mm < size else "at the mesh's own")
         for p in places)
     return (f"; each region meshed at least {REGION_ACROSS:g} elements across its narrowest "
