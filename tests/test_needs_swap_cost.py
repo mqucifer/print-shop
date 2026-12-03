@@ -367,6 +367,30 @@ def test_only_an_answer_that_holds_past_its_process_is_kept_in_the_runs_folder(
     assert judge.answers_kept(kept) == {}, "an unreadable file is read again, not refused"
 
 
+@pytest.mark.parametrize(
+    "held",
+    [
+        "5",
+        "[]",
+        '"answers"',
+        '{"answers": 5}',
+        '{"answers": "abc"}',
+        '{"answers": {"key": []}}',
+        '{"answers": [5, "x", [], {"key": 5}, {"key": ["a"]}]}',
+        '{"answers": [{"key": ["i", "sha256:one", "abc123", "m", "wall"], "files": "f",'
+        ' "at_call": "not a call", "code": 1, "output": ""}]}',
+    ],
+)
+def test_answers_of_any_other_shape_are_none_and_the_run_still_resumes(
+    tmp_path: Path, built: dict[str, str], held: str
+) -> None:
+    run = settled(tmp_path)
+    (run.folder / judge.ANSWERS).write_text(held)
+    assert judge.answers_kept(run.folder / judge.ANSWERS) == {}
+    resumed = refused_again(run, codes=(1,))
+    assert asked(resumed) == [OLD], "read again"
+
+
 def test_a_fix_first_naming_a_file_both_checks_read_is_no_reason(tmp_path: Path) -> None:
     """A file both checks read isn't the change: "fix the holes on `bracket.step`" is no reason to
     move the check on it."""

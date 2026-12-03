@@ -191,13 +191,17 @@ def _lasting(key: tuple[str, ...]) -> bool:
 
 def answers_kept(path: Path) -> dict[tuple[str, ...], Answer]:
     """The answers a run kept in its folder (`ANSWERS`), each as read before the resume. Where
-    the file can't be read, or an answer in it, that's read again."""
+    the file can't be read, or isn't of this shape, or an answer in it isn't, that's read again:
+    never a run that can't resume."""
     try:
         kept = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    answers = kept.get("answers") if isinstance(kept, dict) else None
+    if not isinstance(answers, list):
+        return {}
     found: dict[tuple[str, ...], Answer] = {}
-    for one in kept.get("answers") or [] if isinstance(kept, dict) else []:
+    for one in answers:
         try:
             key = tuple(str(word) for word in one["key"])
             record = one.get("record")
