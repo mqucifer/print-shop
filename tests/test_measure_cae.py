@@ -28,14 +28,22 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     shutil.copy(CASES / "measure_part.py", work / "measure_part.py")
     made = host.run(["measure_part.py"], work, python=True, image=host.CAE_IMAGE)
     assert made.returncode == 0, made.stdout + made.stderr
-    points = ["20,10,1.5", "17.5,10,4.5", "38.5,10,8.5", "5,18,5", "30,10,10.4"]
+    points = ["20,10,1.5", "17.5,10,4.5", "38.5,10,8.5", "5,18,5", "30,10,10.4", "60,10,5"]
     words = ["measure", "measured.step", *[w for p in points for w in ("--at", p)], "--up", "+z"]
     done = host.run(words, work)
     found = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
     assert found, done.stdout + done.stderr
     record: dict[str, Any] = json.loads((work / f"{found.group(1)}.json").read_text())
     assert done.returncode == 0 and record["verdict"] == "OK", record
+    record["work"] = str(work)
     return record
+
+
+def _ask(work: Path, *words: str) -> dict[str, Any]:
+    done = host.run(list(words), work)
+    found = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
+    assert found, done.stdout + done.stderr
+    return dict(json.loads((work / f"{found.group(1)}.json").read_text()))
 
 
 def _point(record: dict[str, Any], k: int) -> dict[str, Any]:
@@ -53,6 +61,9 @@ def test_the_section_under_the_slot_is_its_floor_s_4_mm(measured: dict[str, Any]
     first, second = one["nearest"][:2]
     assert first["kind"] == "rounded" and first["concave"] and first["corner_rule"]
     assert first["radius_mm"] == pytest.approx(1.0, abs=1e-3)
+    assert "an inside corner rounded at 1 mm" in first["what"]
+    # `corners.reach_of`'s own: a quarter of the floor's 3 mm left beside the fillet.
+    assert first["reach_mm"] == pytest.approx(0.75, abs=1e-3)
     assert first["distance_mm"] == pytest.approx(math.hypot(1.0, 2.5), abs=1e-3)
     assert second["kind"] == "edge" and second["concave"]
     assert second["distance_mm"] == pytest.approx(math.hypot(2.0, 2.5), abs=1e-3)
@@ -94,3 +105,30 @@ def test_a_point_just_off_the_part_is_measured_on_it_and_said_moved(
     assert one["moved_mm"] == pytest.approx(0.41, abs=1e-3)
     assert one["at"][2] == pytest.approx(9.99, abs=1e-3)
     assert one["face"] == "top"
+
+
+def test_a_point_far_off_the_part_is_said_and_the_others_measured(
+        measured: dict[str, Any]) -> None:
+    """The cold review of mqucifer/print-shop#479: 20 mm off the plate, past 2 mm, that point
+    alone isn't measured, said with how far off it is, and the call's other points are."""
+    off = _point(measured, 5)
+    assert off["off_mm"] == pytest.approx(20.0, abs=1e-3)
+    assert "isn't the part's" in off["not_measured"] and "section_mm" not in off
+    assert "1 off the part, not measured" in measured["why"]
+
+
+def test_a_scoop_that_meets_its_faces_at_an_angle_is_no_inside_corner(
+        measured: dict[str, Any]) -> None:
+    """The cold review of mqucifer/print-shop#479: a 2 mm scoop across a plate's top, meeting
+    it at an angle. Concave, under 3 mm and less than half a turn, but not tangent to its
+    faces, so `corners.inside_corners` reads no corner there, and `measure`, asking it, says
+    none: a concave rounded face, not one the corner rule reads."""
+    record = _ask(Path(measured["work"]), "measure", "scooped.step", "--at", "120,10,8.5",
+                  "--up", "+z")
+    assert record["verdict"] == "OK", record
+    near = record["numbers"]["points"][0]["nearest"][0]
+    assert near["kind"] == "rounded" and near["concave"]
+    assert near["radius_mm"] == pytest.approx(2.0, abs=1e-3)
+    assert near["distance_mm"] == pytest.approx(0.5, abs=1e-3)
+    assert not near["corner_rule"] and near["reach_mm"] is None
+    assert "not an inside corner the corner rule reads" in near["what"]

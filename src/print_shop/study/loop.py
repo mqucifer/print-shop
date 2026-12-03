@@ -117,6 +117,7 @@ from print_shop.study.reading import (
     unchecked,
 )
 from print_shop.study.sees import (
+    MOST_MEASURED,
     MOST_PICTURES,
     MOST_POINTS,
     SHOWN_BEFORE,
@@ -319,7 +320,8 @@ TOOLS: list[dict[str, Any]] = [
         "part's section through each, its shortest chord; the nearest edges and corners, inside "
         "or outside, sharp or rounded, with their radius and distance; and how deep each lies "
         "under its nearest face, in the defaults' skin or in their core. Measure a place before "
-        "you propose a region at it, and size the region to the section measured.",
+        f"you propose a region at it, and size the region to the section measured. "
+        f"{MOST_POINTS} points a call at the most, and {MOST_MEASURED} a study.",
         {"points": {"type": "array", "items": _POINT, "minItems": 1, "maxItems": MOST_POINTS}},
         ["points"]),
     _fn("recommend", "The candidate to print with, by its name (or \"none\" where none "
@@ -349,8 +351,11 @@ class StudyLoop:
     #: (`study.strategy`): None reads what the model asks, as before it.
     strategy: Strategy | None = field(default_factory=Strategy)
     #: Whether the model takes images (mqucifer/print-shop#478): where it doesn't, no picture is
-    #: sent, the text says so, and the study runs as before.
+    #: sent, the text says so, and the study runs as before; and where that was read, or why it
+    #: couldn't be (LiteLLM's `supports_vision`, `rounds.send.vision_in`). Where it can't be
+    #: told, pictures are sent, and a model that rejects them goes on with none (`run`).
     sees: bool = True
+    sees_why: str = ""
 
 
 @dataclass
@@ -453,6 +458,9 @@ class StudyResult:
     #: The part's load cases, by name: each candidate's reads, one a case, as its README counts
     #: them where one found no host (`review.failed_reads`, mqucifer/print-shop#467).
     cases: list[str] = field(default_factory=list)
+    #: Where the study had pictures to send but sent none, or stopped sending them, why
+    #: (mqucifer/print-shop#478): "" where it sent them, or had none.
+    pictures: str = ""
 
     @property
     def best(self) -> Reading | None:
@@ -889,6 +897,8 @@ class _State:
     #: name; and each `measure` asked, by its points, with what it said (mqucifer/print-shop#478).
     to_show: list[str] = field(default_factory=list)
     measured: dict[str, str] = field(default_factory=dict)
+    #: Why the pictures were dropped, where the model rejected a turn with them: "" until then.
+    blind: str = ""
 
     def __post_init__(self) -> None:
         self.ready = threading.Condition(self.lock)
@@ -2132,7 +2142,7 @@ def _show(loop: StudyLoop, part: StudyPart, state: _State, messages: list[dict[s
     after its tools' replies: the pictures sent before are replaced by a note, as the design
     rounds replace theirs. None where the model takes no images, or nothing draws them."""
     state.to_show = [n for n in state.to_show if n not in names]
-    if part.picturing is None or not loop.sees or not names:
+    if part.picturing is None or not loop.sees or state.blind or not names:
         return
     began = time.monotonic()
     by_name = {r.candidate.name: r for r in state.readings}
@@ -2164,6 +2174,33 @@ def _show(loop: StudyLoop, part: StudyPart, state: _State, messages: list[dict[s
         result=f"{len(shown)} of {len(drawn)} drawn and sent" + "".join(
             f"; not drawn, {p.place.said}: {p.error}" for p in drawn if p.path is None)[:1200],
         seconds=round(time.monotonic() - began, 2)))
+
+
+def _has_pictures(messages: list[dict[str, Any]]) -> bool:
+    return any(isinstance(m.get("content"), list) and any(
+        p.get("type") == "image_url" for p in m["content"]) for m in messages)
+
+
+def _blind(messages: list[dict[str, Any]], why: str) -> None:
+    """Every picture taken out of the messages, each message's words kept, and a note of why:
+    the model rejected a turn with them, so the study goes on with text alone."""
+    for index, sent in enumerate(messages):
+        content = sent.get("content")
+        if isinstance(content, list):
+            words = "\n".join(p["text"] for p in content if p.get("type") == "text")
+            messages[index] = {**sent, "content": f"{words}\n(The pictures aren't sent: {why}.)"}
+
+
+def _pictures_said(loop: StudyLoop, part: StudyPart, state: _State) -> str:
+    """Why the study sent no picture, or stopped: "" where it sent them, or had none to."""
+    if part.picturing is None:
+        return ""
+    if state.blind:
+        return f"the pictures were dropped part way, and it went on with text alone: {state.blind}"
+    if not loop.sees:
+        return "none was sent, as the model takes no images" + (
+            f" ({loop.sees_why})" if loop.sees_why else "")
+    return ""
 
 
 def _points(args: dict[str, Any]) -> list[tuple[float, float, float]]:
@@ -2198,6 +2235,11 @@ def _measure(part: StudyPart, state: _State, args: dict[str, Any]) -> str:
     key = json.dumps([[round(v, 3) for v in p] for p in points])
     if key in state.measured:
         return f"measured before:\n{state.measured[key]}"
+    spent = sum(len(json.loads(k)) for k in state.measured)
+    if spent + len(points) > MOST_MEASURED:
+        return (f"refused: a study measures {MOST_MEASURED} points at the most, and "
+                f"{spent} are measured: measure where you'll propose a region, or go on "
+                "without")
     try:
         record = part.measuring(points, part.workdir / "measure" / f"{len(state.measured) + 1}")
     except Exception as exc:  # noqa: BLE001 - the bench failing is said, never a crash
@@ -2326,7 +2368,8 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                            solid=state.solid.plain() if state.solid is not None else {},
                            disagree=[d.plain() for d in state.disagree.values()],
                            choice=_choice_plain(loop, part, state, aims),
-                           waiting=_waiting(part), cases=[c.name for c in part.cases])
+                           waiting=_waiting(part), cases=[c.name for c in part.cases],
+                           pictures=_pictures_said(loop, part, state))
 
     def so_far() -> None:
         assert progress is not None
@@ -2400,6 +2443,18 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
             except TimedOut as exc:
                 return ended(f"the model {exc}")
             except Exception as exc:  # noqa: BLE001 - the model failing is an ending, said
+                if not state.blind and _has_pictures(messages):
+                    # A model that rejects images, where that couldn't be read beforehand: the
+                    # pictures go, and the study goes on with text alone, said
+                    # (mqucifer/print-shop#478). A model that fails without them ends as before.
+                    model_calls += 1
+                    state.blind = (f"the model refused a turn with pictures, "
+                                   f"{type(exc).__name__}: {exc}"[:300])
+                    _blind(messages, state.blind)
+                    state.calls.append(LoopCall(tool="(model)", arguments={},
+                                                result=f"pictures dropped: {state.blind}",
+                                                seconds=0.0))
+                    continue
                 return ended(f"the model couldn't be reached: {type(exc).__name__}: {exc}"[:300])
             model_calls += 1
             calls = list(message.get("tool_calls") or [])

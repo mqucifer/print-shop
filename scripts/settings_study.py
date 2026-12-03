@@ -95,6 +95,7 @@ from print_shop.ledger import Ledger, ledger_path
 from print_shop.orchestrator.sending import Adding
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.lessons import Refused
+from print_shop.rounds.send import Sender
 from print_shop.runtime import WORK_DIR, bed_type, job_profiles, send_files
 from print_shop.setup.context import read_context
 from print_shop.setup.model import setup_llm
@@ -292,6 +293,19 @@ def _twins_unlike(assembly: Assembly, path: Path, part: str, also: tuple[str, ..
     return ""
 
 
+def _vision(config: LLMConfig) -> tuple[bool | None, str]:
+    """Whether the study's model takes images, by LiteLLM's model info (`Sender.vision`), and
+    where that was read; None, and why, where it can't be told."""
+    try:
+        sender = Sender(config.api_key.get_secret_value(), config.base_url)
+    except LookupError as exc:
+        return None, str(exc)
+    try:
+        return sender.vision(config.model)
+    finally:
+        sender.close()
+
+
 def _measuring(assembly_path: Path | None, placed: PartAt | None,
                up: str | None) -> BenchMeasure | None:
     """`measure` on the part's STEP file, as its assembly names it, its layers along `up`: None
@@ -405,10 +419,17 @@ def study(args: argparse.Namespace) -> int:
         print(exc, file=sys.stderr)
         return 2
     config = setup_llm(LLMConfig.from_settings(), env)
+    # Whether the model takes images, as LiteLLM says (mqucifer/print-shop#478): where it can't
+    # be told, pictures are sent, and a model that rejects them goes on with none.
+    seeing, seen_from = (False, "--model-sees-no-images") if args.model_sees_no_images \
+        else _vision(config)
+    if seeing is None and not args.no_pictures:
+        print(f"whether {config.model} takes images isn't known ({seen_from}): pictures are "
+              "sent, and dropped if it rejects them", flush=True)
     loop = StudyLoop(chat=llm_chat(config), model=config.model,
                      max_candidates=args.max_candidates, max_seconds=args.max_hours * 3600,
                      strategy=Strategy(most_reads=args.most_reads),
-                     sees=not args.model_sees_no_images)
+                     sees=seeing is not False, sees_why=seen_from if seeing is False else "")
     meshes = out / "meshes"
     own = defaults(profiles, stl, turn)
     started = datetime.now(UTC).isoformat(timespec="seconds")

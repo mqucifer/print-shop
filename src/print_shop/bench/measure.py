@@ -18,8 +18,13 @@ to the section it sits in. So, at each point given, in the file's own axes:
   convex (an outside edge); a cylindrical face, concave or convex (`corners.rounded_inside`), a
   fillet or a round where it turns less than `corners.FILLET_MOST_DEG` round its axis
   (`corners.covered_deg`), else a hole or a round boss; each with its radius, the turn of its
-  faces, and its distance, OCCT's exact one. An inside corner sharp or rounded under
-  `CORNER_RADIUS_MM` is one the corner rule reads (mqucifer/print-shop#407). Second check: the
+  faces, and its distance, OCCT's exact one. Whether the corner rule reads it, and its reach, is
+  `corners.inside_corners`' own reading, the corner `load` judges by (mqucifer/print-shop#407,
+  mqucifer/print-shop#449): a sharp concave stretch of an edge, or a fillet under
+  `CORNER_RADIUS_MM` tangent to the faces it meets, the nearest point on it within its lines'
+  spacing of one of that corner's; never a second rule here, so the two can't drift. A concave
+  rounded face that isn't one, as a scoop that meets its faces at an angle, is said as a concave
+  face, not an inside corner. Second check: the
   nearest one's distance again from points along it, as `corners.polyline_distance` reads a
   corner's, within their spacing.
 - **How deep it lies** under the part's nearest face, OCCT's exact distance, and which face that
@@ -29,7 +34,8 @@ to the section it sits in. So, at each point given, in the file's own axes:
   the point toward that face, to the first outside the part.
 
 A point just off the part, as a reply's figure's point is, rounded, is measured at the nearest
-point of its surface, a hair inside, and how far it was moved is said.
+point of its surface, a hair inside, and how far it was moved is said. One more than
+`OFF_MOST_MM` off isn't measured, and is said so, each point answered on its own.
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ from .cae import freecad
 from .corners import (
     FILLET_MOST_DEG,
     SHARP_DEG,
+    STEP_MM,
+    Corner,
     _faces,
     _inside,
     _normal,
@@ -51,12 +59,12 @@ from .corners import (
     _span,
     concave,
     covered_deg,
+    inside_corners,
     polyline_distance,
     rounded_inside,
     sections,
     turn_deg,
 )
-from .limits import CORNER_RADIUS_MM
 from .report import NoAnswer, Report
 
 __all__ = [
@@ -98,6 +106,11 @@ EDGE_DEFLECTION_MM = 0.005
 #: each way.
 FACE_SPACING_MM = 0.05
 FACE_POINTS_MOST = 400
+#: A feature's nearest point is on one of `corners.inside_corners`' corners where it's this near
+#: its line, in mm: a sharp edge's points along it, a fillet's lines `corners.STEP_MM` apart round
+#: it at the most.
+EDGE_ON_MM = 0.02
+ROUND_ON_MM = STEP_MM / 2 + 0.02
 
 
 @dataclass
@@ -117,18 +130,16 @@ class Feature:
     #: Its way: an edge's at its middle, a cylinder's axis.
     way: np.ndarray | None = field(repr=False, default=None)
 
-    @property
-    def corner_rule(self) -> bool:
-        """Whether it's an inside corner the corner rule reads: sharp, or rounded under
-        `CORNER_RADIUS_MM` (mqucifer/print-shop#407, mqucifer/print-shop#449)."""
-        return self.concave and self.kind in ("edge", "rounded") \
-            and self.radius_mm < CORNER_RADIUS_MM
-
-    def said(self) -> str:
+    def said(self, corner: Corner | None = None) -> str:
+        """In words: an inside corner only where `corners.inside_corners` reads one there,
+        `corner`, or one rounded too large for the corner rule to read."""
         if self.kind == "edge":
             what = "a sharp inside corner" if self.concave else "a sharp outside edge"
             return f"{what}, its faces turning {self.turn_deg:.0f}°"
         if self.kind == "rounded":
+            if self.concave and corner is None:
+                return (f"a concave rounded face of {self.radius_mm:.3g} mm radius, turning "
+                        f"{self.turn_deg:.0f}°, not an inside corner the corner rule reads")
             what = "an inside corner" if self.concave else "an outside edge"
             return (f"{what} rounded at {self.radius_mm:.3g} mm radius, turning "
                     f"{self.turn_deg:.0f}°")
@@ -222,6 +233,22 @@ def features(solid: Any, Part: Any) -> list[Feature]:
     return found
 
 
+def corner_of(feature: Feature, at: np.ndarray, corners: list[Corner]) -> Corner | None:
+    """The corner of `corners.inside_corners` a concave feature's point `at` lies on, the one
+    `load`'s corner rule judges by: of its kind, sharp or of its radius, within `EDGE_ON_MM` or
+    `ROUND_ON_MM` of its line. None where none is, as a convex one never is."""
+    if not feature.concave or feature.kind not in ("edge", "rounded"):
+        return None
+    near = EDGE_ON_MM if feature.kind == "edge" else ROUND_ON_MM
+    found = [(float(polyline_distance(np.asarray(at, dtype=float)[None, :], c.line)[0]), k)
+             for k, c in enumerate(corners)
+             if abs(c.radius_mm - (0.0 if feature.kind == "edge" else feature.radius_mm)) < 1e-6]
+    if not found:
+        return None
+    off, k = min(found)
+    return corners[k] if off <= near else None
+
+
 def _sampled(feature: Feature) -> tuple[np.ndarray, float]:
     """Points along a feature, and how far a point's distance from them may lie past its exact
     one: an edge's within `EDGE_DEFLECTION_MM` of its curve, a face's on a grid."""
@@ -289,13 +316,26 @@ class Measured:
                 "nearest_sampled_mm": self.sampled_mm, "problems": self.problems}
 
 
+class OffPart(ValueError):
+    """A point further off the part than `OFF_MOST_MM`: not the part's, so not measured."""
+
+    def __init__(self, off_mm: float, why: str) -> None:
+        super().__init__(why)
+        self.off_mm = off_mm
+
+
 def _round3(values: Any) -> list[float]:
     return [round(float(v), 3) + 0.0 for v in values]
 
 
 def measure_point(solid: Any, Part: Any, App: Any, found: list[Feature], asked: np.ndarray,
-                  up: str | None) -> Measured:
-    """One point measured on `solid`, its features `found` (`features`)."""
+                  up: str | None, corners: list[Corner] | None = None) -> Measured:
+    """One point measured on `solid`, its features `found` (`features`) and its inside corners
+    as the corner rule reads them (`corners.inside_corners`).
+
+    Raises:
+        OffPart: Where it lies more than `OFF_MOST_MM` off the part.
+    """
     inside = _inside(solid)
     vertex = Part.Vertex(_vector(App, asked))
     faces = [(float(f.distToShape(vertex)[0]), f) for f in solid.Faces]
@@ -303,8 +343,8 @@ def measure_point(solid: Any, Part: Any, App: Any, found: list[Feature], asked: 
     point, moved = np.asarray(asked, dtype=float), 0.0
     if not inside(point):
         if nearest > OFF_MOST_MM:
-            raise NoAnswer(f"({', '.join(f'{v:g}' for v in asked)}) lies {nearest:.2f} mm off the "
-                           f"part, past {OFF_MOST_MM:g} mm: it isn't the part's")
+            raise OffPart(nearest, f"({', '.join(f'{v:g}' for v in asked)}) lies {nearest:.2f} mm "
+                                   f"off the part, past {OFF_MOST_MM:g} mm: it isn't the part's")
         face = min(faces, key=lambda df: df[0])[1]
         on = _array(face.distToShape(vertex)[1][0][0])
         point = on - INSIDE_MM * _outward(face, _vector(App, on), inside)
@@ -339,10 +379,14 @@ def measure_point(solid: Any, Part: Any, App: Any, found: list[Feature], asked: 
         d, pairs, _ = feature.shape.distToShape(vertex)
         distances.append((float(d), _array(pairs[0][0]), feature))
     distances.sort(key=lambda x: x[0])
-    near = [{"what": f.said(), "kind": f.kind, "concave": f.concave,
-             "turn_deg": round(f.turn_deg, 1), "radius_mm": round(f.radius_mm, 3),
-             "distance_mm": round(d, 3), "nearest_at": _round3(q), "corner_rule": f.corner_rule}
-            for d, q, f in distances[:NEAREST]]
+    near = []
+    for d, q, f in distances[:NEAREST]:
+        corner = corner_of(f, q, corners or [])
+        near.append({"what": f.said(corner), "kind": f.kind, "concave": f.concave,
+                     "turn_deg": round(f.turn_deg, 1), "radius_mm": round(f.radius_mm, 3),
+                     "distance_mm": round(d, 3), "nearest_at": _round3(q),
+                     "corner_rule": corner is not None,
+                     "reach_mm": round(corner.reach_mm, 3) if corner is not None else None})
     sampled = band = None
     if distances:
         d, _, feature = distances[0]
@@ -350,7 +394,7 @@ def measure_point(solid: Any, Part: Any, App: Any, found: list[Feature], asked: 
         sampled = float(polyline_distance(point[None, :], points)[0]) if feature.kind == "edge" \
             else float(np.linalg.norm(points - point, axis=1).min())
         if sampled < d - 1e-6 or sampled - d > band:
-            problems.append(f"the nearest, {feature.said()}, is {d:.3f} mm off by OCCT and "
+            problems.append(f"the nearest, {near[0]['what']}, is {d:.3f} mm off by OCCT and "
                             f"{sampled:.3f} mm from its points, past {band:.3f} mm")
     # The section: in the planes square to each own axis, and to the nearest's way.
     alongs = [np.eye(3)[k] for k in range(3)]
@@ -399,16 +443,27 @@ def run(args: Any, report: Report) -> None:
     solids = list(shape.Solids)
     if not solids:
         raise NoAnswer(f"{args.file} holds no solid")
-    by_solid: dict[int, list[Feature]] = {}
+    by_solid: dict[int, tuple[list[Feature], list[Corner]]] = {}
     measured: list[Measured] = []
+    answers: list[dict[str, Any]] = []
     for point in points:
         asked = np.asarray(point, dtype=float)
         vertex = Part.Vertex(_vector(App, asked))
         k = min(range(len(solids)), key=lambda i: float(solids[i].distToShape(vertex)[0]))
         if k not in by_solid:
-            by_solid[k] = features(solids[k], Part)
-        one = measure_point(solids[k], Part, App, by_solid[k], asked, args.up)
+            # Its inside corners as the corner rule reads them, `load`'s own reading.
+            by_solid[k] = (features(solids[k], Part), inside_corners(solids[k]))
+        try:
+            one = measure_point(solids[k], Part, App, by_solid[k][0], asked, args.up,
+                                by_solid[k][1])
+        except OffPart as exc:
+            # Each point answered on its own: one off the part keeps none of the others.
+            answers.append({"asked": _round3(asked), "off_mm": round(exc.off_mm, 3),
+                            "not_measured": str(exc)})
+            report.line(str(exc))
+            continue
         measured.append(one)
+        answers.append(one.plain())
         report.line(said(one))
         report.second(
             f"({', '.join(f'{v:g}' for v in one.at)}): section {one.exact_section_mm:.3f} mm by "
@@ -417,10 +472,15 @@ def run(args: Any, report: Report) -> None:
                if one.stepped_depth_mm is not None else "none to step, on its face")
             + (f"; the nearest {one.sampled_mm:.3f} mm from its points"
                if one.sampled_mm is not None else ""))
-    report.numbers["points"] = [m.plain() for m in measured]
+    report.numbers["points"] = answers
     report.numbers["up"] = args.up
     wrong = [f"({', '.join(f'{v:g}' for v in m.at)}): {p}" for m in measured for p in m.problems]
+    off = len(answers) - len(measured)
+    if not measured:
+        raise NoAnswer(f"none of the {len(answers)} point(s) lies on the part: "
+                       + "; ".join(a["not_measured"] for a in answers))
     if wrong:
         report.verdict("DISAGREE", "; ".join(wrong))
     else:
-        report.verdict("OK", f"{len(measured)} point(s) measured, each read two ways")
+        report.verdict("OK", f"{len(measured)} point(s) measured, each read two ways"
+                       + (f"; {off} off the part, not measured" if off else ""))

@@ -113,6 +113,16 @@ class Sender:
             return None, f"LiteLLM's model info didn't answer: {type(exc).__name__}"
         return window_in(response.status_code, response.content, alias)
 
+    def vision(self, alias: str) -> tuple[bool | None, str]:
+        """Whether `alias` takes images, as LiteLLM's model info says it for this key
+        (`model_info.supports_vision`), and where it was read; or None, and why
+        (mqucifer/print-shop#478). As with `effort`, nothing else is kept from the answer."""
+        try:
+            response = self._client.get("/model/info")
+        except httpx.HTTPError as exc:
+            return None, f"LiteLLM's model info didn't answer: {type(exc).__name__}"
+        return vision_in(response.status_code, response.content, alias)
+
     def keep_stream(self, path: Path) -> None:
         """Where the next call's tool-call arguments go as they arrive."""
         self.spool = path
@@ -299,6 +309,28 @@ def window_in(status: int, body: bytes, alias: str) -> tuple[int | None, str]:
     if len(found) > 1:
         where += f", the least of its deployments' {', '.join(map(str, sorted(found)))}"
     return min(found), where
+
+
+def vision_in(status: int, body: bytes, alias: str) -> tuple[bool | None, str]:
+    """Whether an alias takes images, from LiteLLM's `/model/info` answer: each deployment's
+    `model_info.supports_vision`. Only where every deployment says the same is it said; where
+    they differ, or none says, None, as a call may go to any of them."""
+    if status != 200:
+        return None, f"LiteLLM answered {status} for its model info"
+    try:
+        data = json.loads(body).get("data") or []
+    except (ValueError, AttributeError):
+        return None, "LiteLLM's model info wasn't the JSON it documents"
+    entries = [d for d in data if isinstance(d, dict) and d.get("model_name") == alias]
+    if not entries:
+        return None, f"LiteLLM's model info has no `{alias}` for this key"
+    found = {(e.get("model_info") or {}).get("supports_vision") for e in entries}
+    if found == {True} or found == {False}:
+        (value,) = found
+        return bool(value), f"LiteLLM's /model/info for `{alias}`, model_info.supports_vision"
+    if found <= {True, False}:
+        return None, f"`{alias}`'s deployments differ on supports_vision"
+    return None, f"LiteLLM's model info for `{alias}` doesn't give `supports_vision`"
 
 
 def _text(response: httpx.Response) -> str:

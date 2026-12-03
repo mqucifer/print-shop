@@ -49,6 +49,7 @@ from print_shop.study.solid import skin_mm
 from print_shop.study.strategy import PLACE_MM
 
 __all__ = [
+    "MOST_MEASURED",
     "MOST_PICTURES",
     "MOST_POINTS",
     "REACH_MM",
@@ -77,8 +78,10 @@ REACH_MM = 2 * PLACE_MM
 #: on a face square to it doesn't lie on that face, which `render` can't cut. Its mark is drawn
 #: within 0.5 mm.
 OFF_FACE_MM = 0.05
-#: The most points one `measure` takes.
+#: The most points one `measure` takes, and one study (the cold review of
+#: mqucifer/print-shop#479): past them it's refused, as the tool's description says.
 MOST_POINTS = 4
+MOST_MEASURED = 30
 #: The way a case's weight pulls where it doesn't say, as `load` takes it: down.
 DOWN = "-z"
 #: The part's colour on a cut, and each region's in turn: none the mark's red.
@@ -363,6 +366,11 @@ def measured_said(record: dict[str, Any], defaults: Settings) -> str:
         lines.append(f"The bench's two ways of reading it disagree ({verdict}): "
                      f"{record.get('why', '')}"[:600])
     for one in points:
+        if "not_measured" in one:
+            # Each point answered on its own: one off the part is said, and not measured.
+            lines.append(f"({', '.join(f'{v:g}' for v in one['asked'])}): not measured, "
+                         f"{one['off_mm']:.2f} mm off the part: give a point on it.")
+            continue
         at = ", ".join(f"{v:g}" for v in one["at"])
         moved = (f" (asked at ({', '.join(f'{v:g}' for v in one['asked'])}), "
                  f"{one['moved_mm']:.2f} mm off the part: measured on it)"
@@ -373,7 +381,9 @@ def measured_said(record: dict[str, Any], defaults: Settings) -> str:
                      f"chord, in the plane square to ({_said(one['section_normal'])}); "
                      + _skin_said(float(one["depth_mm"]), str(one["face"]), defaults) + ".")
         for near in one.get("nearest") or ():
-            rule = (", which the corner rule reads (its limit times its factor within reach)"
+            reach = near.get("reach_mm")
+            rule = (", which the corner rule reads (its limit times its factor within "
+                    + (f"{reach:g} mm of it)" if isinstance(reach, int | float) else "reach)")
                     if near.get("corner_rule") else "")
             lines.append(f"  - {near['what']}, {near['distance_mm']:.2f} mm off, nearest at "
                          f"({', '.join(f'{v:g}' for v in near['nearest_at'])}){rule}")

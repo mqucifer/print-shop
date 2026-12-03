@@ -475,3 +475,134 @@ def test_the_measure_s_section_is_corners_sections_least_over_its_planes() -> No
     ways = measure.ways_of(np.array([0.0, 0.0, 1.0]))
     assert ways.shape == (8, 3) and np.allclose(ways[:, 2], 0.0)
     assert np.allclose(np.linalg.norm(ways, axis=1), 1.0)
+
+
+# --------------------------------------------------------------------------
+# The cold review of mqucifer/print-shop#479
+# --------------------------------------------------------------------------
+
+
+def _deployed(**model_info: Any) -> dict[str, Any]:
+    return {"model_name": "crew-study", "litellm_params": {"model": "openai/served"},
+            "model_info": {"id": "abc", **model_info}}
+
+
+@pytest.mark.parametrize(("entries", "status", "takes", "said"), [
+    ([_deployed(supports_vision=True)], 200, True, "model_info.supports_vision"),
+    ([_deployed(supports_vision=False)], 200, False, "model_info.supports_vision"),
+    ([_deployed()], 200, None, "doesn't give `supports_vision`"),
+    ([_deployed(supports_vision=True), _deployed(supports_vision=False)], 200, None, "differ"),
+    ([{**_deployed(supports_vision=True), "model_name": "other"}], 200, None, "has no"),
+    ([], 403, None, "LiteLLM answered 403"),
+])
+def test_whether_the_model_takes_images_is_read_from_litellms_model_info(
+    entries: list[dict[str, Any]], status: int, takes: bool | None, said: str,
+) -> None:
+    """LiteLLM's `/model/info`, as the harness reads a model's window and effort: no model
+    call, and only where every deployment says the same."""
+    import httpx
+
+    from print_shop.rounds.send import Sender
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/model/info"), "no model call"
+        return httpx.Response(status, json={"data": entries})
+
+    found, where = Sender("k", transport=httpx.MockTransport(answer)).vision("crew-study")
+    assert found is takes and said in where
+
+
+def test_a_model_that_takes_no_images_by_litellm_is_sent_none_and_study_md_says_why(
+    part: StudyPart,
+) -> None:
+    from print_shop.study.table import as_plain, table
+
+    part.picturing = Drawing()
+    model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
+                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+    loop = StudyLoop(strategy=None, chat=model, sees=False,
+                     sees_why="LiteLLM's /model/info for `crew-study`, model_info.supports_vision")
+    result = run(loop, part)
+    assert result.ended == "recommended" and not any(
+        _images(m) for shown in model.shown for m in shown)
+    assert result.pictures == ("none was sent, as the model takes no images (LiteLLM's "
+                               "/model/info for `crew-study`, model_info.supports_vision)")
+    assert f"**Pictures:** {result.pictures}." in table(result, "bar", [c.name for c in CASES])
+    assert as_plain(result, "bar")["pictures"] == result.pictures
+
+
+def test_a_model_that_rejects_a_turn_with_pictures_goes_on_with_text_alone(
+    part: StudyPart,
+) -> None:
+    """Where whether it takes images couldn't be read, pictures are sent; the model refuses
+    the turn that has them, so they're taken out, each message's words kept with a note, and
+    the study goes on with text alone, sends no more, and says so in `study.md`."""
+    from print_shop.study.table import table
+
+    part.picturing = Drawing()
+    script = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
+                   [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+    refused: list[int] = []
+
+    def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        if any(_images(m) for m in messages):
+            refused.append(len(messages))
+            raise RuntimeError("LiteLLM answered 400")
+        return script(messages, tools)
+
+    result = run(StudyLoop(strategy=None, chat=chat), part)
+    assert result.ended == "recommended" and result.recommended == "c1"
+    assert refused == [3], "the first turn, once"
+    first = script.shown[0]
+    assert all(isinstance(m["content"], str) for m in first)
+    assert "The pictures aren't sent: the model refused a turn with pictures" in \
+        first[2]["content"] and "a cut through" in first[2]["content"]
+    drawing = part.picturing
+    assert isinstance(drawing, Drawing)
+    assert [a[0] for a in drawing.asked] == [DEFAULTS], "none drawn after"
+    assert result.pictures.startswith("the pictures were dropped part way")
+    assert "RuntimeError: LiteLLM answered 400" in result.pictures
+    assert f"**Pictures:** {result.pictures}." in table(result, "bar", [c.name for c in CASES])
+    assert any(c.tool == "(model)" and c.result.startswith("pictures dropped")
+               for c in result.calls)
+
+
+def test_a_model_that_fails_with_no_pictures_ends_as_before(part: StudyPart) -> None:
+    def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        raise RuntimeError("made up")
+
+    result = run(StudyLoop(strategy=None, chat=chat), part)
+    assert result.ended.startswith("the model couldn't be reached") and result.pictures == ""
+
+
+def test_a_point_off_the_part_is_said_and_the_others_given() -> None:
+    record = {"verdict": "OK", "numbers": {"points": [
+        {"asked": [60.0, 10.0, 5.0], "off_mm": 20.0, "not_measured": "made up"},
+        PLANTED["numbers"]["points"][0] | {"nearest": [
+            PLANTED["numbers"]["points"][0]["nearest"][0] | {"reach_mm": 0.75}]}]}}
+    said = measured_said(record, OWN)
+    assert "(60, 10, 5): not measured, 20.00 mm off the part: give a point on it." in said
+    assert "the part's section through it 4.00 mm" in said
+    assert "its limit times its factor within 0.75 mm of it" in said
+
+
+def test_measure_is_capped_a_call_and_a_study_as_its_description_says(part: StudyPart) -> None:
+    from print_shop.study.loop import TOOLS
+
+    (tool,) = [t for t in TOOLS if t["function"]["name"] == "measure"]
+    assert f"{sees.MOST_POINTS} points a call at the most, and {sees.MOST_MEASURED} a study" in \
+        tool["function"]["description"]
+    assert tool["function"]["parameters"]["properties"]["points"]["maxItems"] == sees.MOST_POINTS
+    measuring = Measuring()
+    part.measuring = measuring
+    calls = -(-sees.MOST_MEASURED // sees.MOST_POINTS)
+    turns: list[Any] = [[("measure", {"points": [[float(k), float(n), 1.0]
+                                                 for n in range(sees.MOST_POINTS)]})]
+                        for k in range(calls)]
+    model = Model(*turns, [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
+                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+    result = run(StudyLoop(strategy=None, chat=model), part)
+    measured = [c for c in result.calls if c.tool == "measure"]
+    assert len(measuring.asked) == calls - 1
+    assert measured[-1].result.startswith(
+        f"refused: a study measures {sees.MOST_MEASURED} points at the most")
