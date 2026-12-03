@@ -23,7 +23,8 @@ from print_shop.outcome_words import outcome_words
 from print_shop.phone.filaments import load_button
 from print_shop.phone.one_job import QUEUES_ALONE
 from print_shop.phone.page import page
-from print_shop.phone.shop import NowPrinting, ReadyGroup, ToRecord, spool_words
+from print_shop.phone.shop import READING, NowPrinting, ReadyGroup, ToRecord, spool_words
+from print_shop.setup.waiting import took
 
 __all__ = [
     "job_page", "main_page", "remove_page", "run_page", "runs_page",
@@ -76,12 +77,24 @@ def _small(text: str) -> str:
     return f"<br><span class=\"small\">{_e(text)}</span>"
 
 
+def _where(line: Line) -> str:
+    """Where a job is, in the phone's own words: what the terminal's line says to type is said
+    as the job page's buttons (mqucifer/print-shop#476)."""
+    if line.job.waits is Waits.STOPPED:
+        return (f"stopped: {line.stopped}. Retry prepares it again, with what you gave it, or "
+                "Remove takes it out of the queue")
+    if line.reading is not None and line.needs is None:
+        return (f"the model is still reading it for questions of its own, {took(line.reading)}. "
+                "Go on without them stops waiting for them")
+    return line.step
+
+
 def _step(line: Line) -> str:
     """Where a job is, as a sentence."""
+    where = _where(line)
     if line.job.held:
-        return f"Held: it's never offered until you let it go. {line.step[:1].upper()}" \
-               f"{line.step[1:]}."
-    return f"{line.step[:1].upper()}{line.step[1:]}."
+        return f"Held: it's never offered until you let it go. {where[:1].upper()}{where[1:]}."
+    return f"{where[:1].upper()}{where[1:]}."
 
 
 # --------------------------------------------------------------------------
@@ -264,6 +277,12 @@ def job_page(line: Line, *, each_s: int | None, said: str = "", sliced: bool = F
         start += (f"<p><a href=\"/job/{_e(job.job_id)}/slice\">What the slice shows</a></p>")
     hold = (_button(f"/job/{job.job_id}/release", "Let go") if job.held
             else _button(f"/job/{job.job_id}/hold", "Hold", kind="second"))
+    # What the terminal's line names to type, offered here (mqucifer/print-shop#476).
+    if job.waits is Waits.STOPPED:
+        hold = _button(f"/job/{job.job_id}/retry", "Retry") + hold
+    elif line.reading is not None and line.needs is None:
+        hold = _button(f"/job/{job.job_id}/go", "Go on without them",
+                       fields={"since": READING}) + hold
     buttons = (f"<div class=\"buttons\">{hold}"
                f"{_button(f'/job/{job.job_id}/first', 'First', kind='second')}</div>"
                f"<p><a href=\"/job/{_e(job.job_id)}/remove\">Remove from the queue</a></p>")

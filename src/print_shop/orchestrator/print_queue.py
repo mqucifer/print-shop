@@ -186,6 +186,11 @@ class Line:
     #: The spool it's for, as the stock names it now, and whether that's the one loaded.
     spool: str
     loaded: bool
+    #: Why it stopped, where it has, without what to do: `step` says the terminal's commands,
+    #: and the phone names its own buttons (mqucifer/print-shop#476).
+    stopped: str = ""
+    #: How long the model has been reading it for its questions, or None.
+    reading: float | None = None
 
     def said(self) -> str:
         copied = f" ({self.job.copied})" if self.job.copied else ""
@@ -255,6 +260,17 @@ def _on_spool(values: dict[str, Any], now: Material | None) -> dict[str, Any]:
 
 def _said_limit(seconds: float) -> str:
     return f"{seconds / 3600:g} h" if seconds >= 3600 else took(seconds)
+
+
+def _retry_said(n: int) -> str:
+    """What a stopped job's line says to do at the terminal, by its number in the queue now."""
+    return f"`retry {n}` prepares it again, with what you gave it, or `remove {n}`"
+
+
+def _why_stopped(note: str) -> str:
+    """Why a job stopped, without what to do. A job stopped before mqucifer/print-shop#476 kept
+    the terminal's commands in its note, with its number then: they're dropped here."""
+    return note.split(": `retry ", 1)[0]
 
 
 def _never_asked(question: str) -> str:
@@ -375,8 +391,9 @@ class PrintQueue:
             need = asked[job.job_id].need if job.job_id in asked else None
             step = str(job.waits)
             reading = self.reading(job.job_id)
+            stopped = _why_stopped(job.note) if job.waits is Waits.STOPPED else ""
             if job.waits is Waits.STOPPED:
-                step = f"STOPPED: {job.note}"
+                step = f"STOPPED: {stopped}: {_retry_said(n)}"
             elif need is not None:
                 step = f"needs you: {need}"
             elif reading is not None:
@@ -389,7 +406,8 @@ class PrintQueue:
                 number=n, job=job, step=step, needs=need, offered=job.job_id == offered,
                 spool=spool.named() if spool is not None else (
                     f"spool #{job.spool_id}" if job.spool_id is not None else ""),
-                loaded=job.spool_id in loaded))
+                loaded=job.spool_id in loaded, stopped=stopped,
+                reading=reading if need is None else None))
         return lines
 
     def sent(self) -> list[SentTo]:
@@ -1171,13 +1189,13 @@ class PrintQueue:
                     and self.reading(job_id) is None
                     and now - run.back_at >= self._slice_limit_s]
         for job_id, _ in over:
-            numbers = {j.job_id: n for n, j in enumerate(self._jobs.all(), 1)}
-            if job_id not in numbers:
+            if self._jobs.get(job_id) is None:
                 continue
-            n = numbers[job_id]
             self._stop(job_id)
-            why = (f"its slice took over {_said_limit(self._slice_limit_s)}: `retry {n}` "
-                   f"prepares it again, with what you gave it, or `remove {n}`")
+            # Only why is kept and said: each screen says what to do in its own words, the
+            # terminal by the job's number now (`lines`), the phone by its buttons
+            # (mqucifer/print-shop#476). A number said here would go stale in the job's log.
+            why = f"its slice took over {_said_limit(self._slice_limit_s)}"
             self._jobs.at(job_id, Waits.STOPPED, why)
             job = self._jobs.get(job_id)
             self._say(f"Stopped: {job.part if job else job_id[:8]}, job {job_id[:8]}: {why}.",
@@ -1185,14 +1203,18 @@ class PrintQueue:
 
     def retry(self, job_id: str) -> str:
         """A stopped job prepared again, with the answers and changes kept: once what it was
-        doing has ended, from its start. Returns "", or why not."""
-        job = self._jobs.get(job_id)
-        if job is None:
-            return "not in the queue"
-        if job.waits is not Waits.STOPPED:
-            return "it hasn't stopped"
-        thread = self._stop(job_id)
-        self._jobs.at(job_id, Waits.PREPARING)
+        doing has ended, from its start. Returns "", or why not.
+
+        Checked and marked under the lock: two at once (two taps on the phone, or the phone and
+        the terminal) prepare it once, and the other is told it hasn't stopped."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return "not in the queue"
+            if job.waits is not Waits.STOPPED:
+                return "it hasn't stopped"
+            thread = self._stop(job_id)
+            self._jobs.at(job_id, Waits.PREPARING)
         threading.Thread(target=self._prepared_again, args=(job_id, thread),
                          name=f"retry-{job_id}", daemon=True).start()
         return ""

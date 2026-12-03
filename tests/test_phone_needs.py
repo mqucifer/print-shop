@@ -119,6 +119,9 @@ class FakeQueue:
     def remove(self, job_id: str) -> str:
         return ""
 
+    def retry(self, job_id: str) -> str:
+        return ""
+
     def move(self, job_id: str, spool_id: int) -> list[str] | str:
         return []
 

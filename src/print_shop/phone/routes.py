@@ -52,7 +52,7 @@ ROUTES: tuple[Route, ...] = (
     # A job in the queue, and the queue's own actions on it.
     Route("GET", rf"/job/{_ID}", "job"),
     Route("GET", rf"/job/{_ID}/remove", "remove_screen"),
-    Route("POST", rf"/job/{_ID}/(?P<verb>hold|release|first|remove)", "act"),
+    Route("POST", rf"/job/{_ID}/(?P<verb>hold|release|first|remove|retry)", "act"),
     # Print it in another spool: the queue's own move.
     Route("POST", rf"/job/{_ID}/spool", "move"),
     # Filaments: what's loaded and on the shelf, and the stock's own load.
