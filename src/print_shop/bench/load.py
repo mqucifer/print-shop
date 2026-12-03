@@ -4588,8 +4588,8 @@ def _refine_order(fine: dict[str, Any], coarse: dict[str, Any], size: float,
     found: dict[tuple[int, ...], tuple[float, Refine]] = {}
     for name, part in fine.get("parts", {}).items():
         theirs = (coarse.get("parts", {}).get(name) or {}).get("cores") or []
-        for k, core in enumerate(part.get("cores", []) or []):
-            other = theirs[k] if k < len(theirs) else {}
+        for core, rough in paired_cores(part.get("cores") or [], theirs):
+            other = rough or {}
             cell = float(core.get("cell_mm") or 0)
             if cell <= 0:
                 continue
@@ -4869,6 +4869,38 @@ def region_unread(places: list[Resolve], size: float, evidence: str) -> str:
             "or read it on a host with more memory")
 
 
+def paired_cores(mine: list[dict[str, Any]], theirs: list[dict[str, Any]]
+                 ) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Each of a part's cores as one mesh read it, `mine`, with the same cell's as the other
+    read it, by its cell's name, or None where the other has no element of it: never by its
+    place in the list, which differs where one mesh has a cell the other hasn't."""
+    by_cell = {str(c.get("cell")): c for c in theirs}
+    return [(core, by_cell.get(str(core.get("cell")))) for core in mine]
+
+
+def one_mesh_cores(fine: dict[str, Any], coarse: dict[str, Any]) -> None:
+    """Whether each printed part's every cell has elements on both meshes. A region under the
+    mesh, not meshed to its width (`resolved`), may have none on the coarser one: before
+    mqucifer/print-shop#481 its read then stopped on `zip() argument 2 is shorter than argument
+    1`. Read on one mesh only, a cell's figure has no second check, so it has none.
+
+    Raises:
+        NoAnswer: Naming each such cell, its part and the mesh it has no element on.
+    """
+    missing = []
+    for name, part in fine.get("parts", {}).items():
+        theirs = (coarse.get("parts", {}).get(name) or {}).get("cores") or []
+        mine = part.get("cores") or []
+        for cores, other, mesh in ((mine, theirs, "coarser mesh"), (theirs, mine, "mesh")):
+            missing += [f"the part {name}'s core in {core.get('cell')} has no element on the "
+                        f"{mesh}" for core, rough in paired_cores(cores, other) if rough is None]
+    if missing:
+        raise NoAnswer(
+            "; ".join(missing) + ": read on one mesh only, it has no second check, so no figure "
+            "for it. A region under the mesh's size is one or two elements across or none "
+            "(mqucifer/print-shop#481): read it meshed to its width, or make it wider")
+
+
 def regions_said(places: list[Resolve], size: float) -> str:
     """What the reply says of a read's regions, each meshed to its width (`resolved`)."""
     if not places:
@@ -5008,8 +5040,8 @@ def _fails_beyond_doubt(fine: dict[str, Any], coarse: dict[str, Any]) -> bool:
         # (mqucifer/print-shop#407), as its skin's are.
         if part.get("corner") and theirs.get("corner"):
             readers.append((part["corner"], theirs["corner"], False))
-        readers += [(mine, other, True) for mine, other in zip(
-            part.get("cores", []) or [], theirs.get("cores", []) or [], strict=False)]
+        readers += [(mine, other, True) for mine, other in paired_cores(
+            part.get("cores") or [], theirs.get("cores") or []) if other is not None]
         for mine, other, core in readers:
             for key, value, limit in pairs:
                 most = mine.get(limit)
@@ -5040,6 +5072,16 @@ def refined_said(places: list[Refine] | None) -> str:
     each read first."""
     if not places:
         return ""
+    worst = [p for p in places if p[3].get("worst")]
+    if worst:
+        return refined_said([p for p in places if not p[3].get("worst")]) + (
+            f"; and once more, round {len(worst)} place(s) where a core's worst lay past "
+            "those, in elements coarser than its aim, each place kept (mqucifer/print-shop#481: "
+            + "; ".join(f"{why['part']}'s core in {why['cell']} "
+                        f"{'across its layers' if why['reading'] == 'across' else 'stretch'} "
+                        f"{why['first_pct']:.3f}% of {why['limit_pct']}% in "
+                        f"{why['first_cell_mesh_mm']:g} mm elements" for _, _, _, why in worst)
+            + ")")
     sizes = sorted({round(near, 3) for _, near, _, _ in places})
     reach = max(half for _, _, half, _ in places)
     first = "; ".join(
@@ -5489,7 +5531,11 @@ def _one_pass_solves(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The one pass's two solves, the mesh and the coarser one, each printed part's regions
     meshed to their width on each (`resolved`); and where a printed core's verdict is in doubt,
-    both again, meshed finer round its worst cells (`refined`)."""
+    both again, meshed finer round its worst cells (`refined`). And where a core's worst then
+    lies in a place none of those was meshed finer round, as one `REFINE_MOST` left out, both
+    once more, every place kept and its worst's added (`worst_unrefined`,
+    mqucifer/print-shop#481); where it moves out again, that's said (`worst_moved`), never
+    read again."""
     one = _on_one_pass()
     if one is not None:
         one.whole_began = time.time()
@@ -5517,8 +5563,84 @@ def _one_pass_solves(
             coarser_of=fine["closes"], refine=coarser_refine(places), first=first_coarse,
             regions=coarser_resolve(regions),
         )
+        worst = worst_unrefined(fine, coarse, places, size)
+        if worst:
+            # Its worst past every place meshed again, read there pointwise in coarse
+            # elements on both meshes: meshed again round it too, once.
+            with step("meshing again round a printed core's worst, left past the places "
+                      "meshed again"):
+                pass
+            places = [*places, *worst]
+            fine = {**_solved(assembly, placed, args, size, cores=cores, refine=places,
+                              first=first_fine, regions=regions),
+                    "refined": places, "worst_refined": worst}
+            coarse = _solved(
+                assembly, placed, args, round(size * COARSER, 3), cores=cores,
+                coarser_of=fine["closes"], refine=coarser_refine(places), first=first_coarse,
+                regions=coarser_resolve(regions),
+            )
+            taken = {_box_of(p) for p in worst}
+            left = [p for p in left if _box_of(p) not in taken]
+            worst_moved(fine, worst_unrefined(fine, coarse, places, size))
         unrefined_said(fine, left)
     return fine, coarse
+
+
+def _refined_round(at: Any, places: list[Refine]) -> bool:
+    """Whether a point, in the assembly's axes, lies in a place meshed again (`refined`): within
+    its reach each way of its middle."""
+    return any(all(abs(float(at[k]) - middle[k]) <= half for k in range(3))
+               for middle, _, half, _ in places)
+
+
+def worst_unrefined(fine: dict[str, Any], coarse: dict[str, Any], places: list[Refine],
+                    size: float) -> list[Refine]:
+    """Each printed core's worst, across its layers and its stretch, on either mesh, that a
+    refined read left in elements coarser than `REFINE_OVER` times its aim and in none of the
+    `places` meshed again, at its limit over `REFINE_COARSE_FACTOR` or more, so in doubt by
+    `refined`'s own rule: a place to mesh again round, one to a box (mqucifer/print-shop#481).
+    Past `REFINE_MOST` places, the core's figure, its worst at any point, can lie in one left
+    out, read pointwise in coarse elements on both meshes, and move between them."""
+    found: list[Refine] = []
+    for one in (fine, coarse):
+        for name, part in one.get("parts", {}).items():
+            for core in part.get("cores") or []:
+                cell = float(core.get("cell_mm") or 0)
+                if cell <= 0:
+                    continue
+                near = max(REFINE_SIZE_CELLS * cell, HELD_FINEST)
+                reach = max(REFINE_CELLS * cell, HELD_ZONE)
+                if near >= size:
+                    continue
+                for key, value in (("across", "across_layers_pct"), ("stretch", "stretch_pct")):
+                    at, mesh = core.get(f"{key}_at"), core.get(f"{key}_cell_mesh_mm")
+                    limit = core.get(f"{key}_limit_pct")
+                    if at is None or mesh is None or not limit:
+                        continue
+                    if float(mesh) <= REFINE_OVER * near:
+                        continue
+                    if float(core[value]) / float(limit) < 1 / REFINE_COARSE_FACTOR:
+                        continue
+                    if _refined_round(at, [*places, *found]):
+                        continue
+                    found.append((list(at), near, reach, {
+                        "part": name, "cell": core.get("cell"), "reading": key,
+                        "first_pct": round(float(core[value]), 4), "limit_pct": limit,
+                        "first_cell_mesh_mm": mesh, "held": False, "worst": True}))
+    return found
+
+
+def worst_moved(read: dict[str, Any], again: list[Refine]) -> None:
+    """Each core whose worst lies past the places meshed again once more, after one more read
+    round its worst (`worst_unrefined`), marked so in `read`'s parts (`worst_moved`): said,
+    unresolved, never read again (the operator on mqucifer/print-shop#481: bound it)."""
+    for at, _, _, why in again:
+        part = read.get("parts", {}).get(str(why["part"]))
+        for core in (part or {}).get("cores") or []:
+            if core.get("cell") == why.get("cell"):
+                core.setdefault("worst_moved", []).append(
+                    {"reading": why["reading"], "at": at,
+                     "mesh_mm": why["first_cell_mesh_mm"]})
 
 
 def _run(
@@ -5671,6 +5793,7 @@ def _run(
             # Its regions meshed finer met the memory: never read again coarser, nor in two
             # passes, which read no part as printed; no figure for them.
             raise NoAnswer(region_unread(regions, size, met.evidence)) from met
+        one_mesh_cores(fine, coarse)
         if regions:
             report.numbers["regions_meshed"] = [p.plain(size) for p in regions]
             fine["regions"] = regions
@@ -6164,7 +6287,9 @@ def _parts(
                     )
                 )
         _corner_judged(report, f"the part {name}{skin}", name, one, other, fails, cornered)
-        for core, rough in zip(one.get("cores", []), other.get("cores", []), strict=True):
+        for core, rough in paired_cores(one.get("cores") or [], other.get("cores") or []):
+            # Read on both meshes, or the read stopped before this (`one_mesh_cores`).
+            assert rough is not None, core["cell"]
             _core(report, name, core, rough, fails, apart, cornered)
         # A part that fails anyway, at its corner or away from it, doesn't rest on the rule.
         if len(fails) > failed and name in cornered:
@@ -6211,6 +6336,10 @@ def _core(
            + "".join(f"; unresolved: its worst {one['reading']} read in elements of "
                      f"{one['mesh_mm']:g} mm, past its aim of {one['aim_mm']:g} mm, so at the "
                      "mesh's scale, not its own" for one in core.get("unresolved") or ())
+           + "".join(f"; unresolved: its worst {one['reading']} lay past every place meshed "
+                     f"again once more, at {_xyz(one['at'])} in {one['mesh_mm']:g} mm elements, "
+                     "after one more read round its worst, so at the mesh's scale, not read "
+                     "again (mqucifer/print-shop#481)" for one in core.get("worst_moved") or ())
            + (f"; unresolved: {core['unrefined']['places']} more of its places a coarse read "
               "could take to its limit weren't meshed again, as a read meshes again round "
               f"{core['unrefined']['most']} at most, so it's never taken beyond doubt"

@@ -1880,6 +1880,76 @@ def test_a_region_meshed_to_its_width_past_the_memory_is_no_answer_naming_it() -
     load.regions_fit([wide], placed, 5.0, room=0)
 
 
+def _cores(*cells: tuple[str, float]) -> dict[str, Any]:
+    """A read of one printed part, its cores by cell and its stretch, as `refined` reads it."""
+    return {"parts": {"bar": {"printed": True, "cores": [
+        {"cell": cell, "cell_mm": 4.07, "across_layers_pct": 0.1, "across_limit_pct": 0.481,
+         "stretch_pct": stretch, "stretch_limit_pct": 1.507, "across_at": [60.0, 10.0, 6.0],
+         "stretch_at": [60.0, 10.0, 6.0], "across_cell_mesh_mm": 2.0,
+         "stretch_cell_mesh_mm": 2.0} for cell, stretch in cells]}}}
+
+
+def test_a_region_with_no_element_on_one_mesh_is_no_answer_naming_it() -> None:
+    """mqucifer/print-shop#481: a region under the mesh, not meshed to its width, may have no
+    element on the coarser mesh, and its read stopped on "zip() argument 2 is shorter than
+    argument 1". Its core, read on one mesh only, has no second check: NO ANSWER naming it and
+    the mesh. Each comparison of the two meshes pairs a part's cores by their cell, never by
+    their place in the list."""
+    both = _cores(("the part", 1.0), ("middle", 1.4))
+    one = _cores(("the part", 1.0))
+    load.one_mesh_cores(both, both)
+    with pytest.raises(NoAnswer) as said:
+        load.one_mesh_cores(both, one)
+    assert str(said.value).startswith(
+        "the part bar's core in middle has no element on the coarser mesh: read on one mesh "
+        "only, it has no second check, so no figure for it")
+    with pytest.raises(NoAnswer, match="core in middle has no element on the mesh:"):
+        load.one_mesh_cores(one, both)
+    # Paired by cell: the coarser mesh's cores in another order are each its own cell's.
+    turned = {"parts": {"bar": {**both["parts"]["bar"],
+                                "cores": both["parts"]["bar"]["cores"][::-1]}}}
+    assert [(a["cell"], b and b["cell"]) for a, b in load.paired_cores(
+        both["parts"]["bar"]["cores"], turned["parts"]["bar"]["cores"])] == [
+        ("the part", "the part"), ("middle", "middle")]
+    assert load.paired_cores(both["parts"]["bar"]["cores"], [])[1][1] is None
+    # Both over by more than `REFINE_DOUBT` in resolved elements: beyond doubt, by cell.
+    over = _cores(("the part", 1.0), ("middle", 1.8))
+    assert load._fails_beyond_doubt(over, {"parts": {"bar": {
+        "cores": over["parts"]["bar"]["cores"][::-1]}}})
+
+
+def test_a_core_s_worst_past_every_place_meshed_again_is_meshed_again_once() -> None:
+    """mqucifer/print-shop#481, the operator's (b): past `REFINE_MOST` places, a core's worst
+    can lie in one left out, read pointwise in coarse elements on both meshes. Where a refined
+    read leaves it so, in elements coarser than its aim and in doubt by `refined`'s rule, its
+    place is meshed again too, every place kept; where it's in a place meshed again, or in
+    elements fine enough, or far under its limit, it's left. Where it lies past them again
+    after that one more read, it's said, never read again."""
+    read = _cores(("the part", 1.2))
+    core = read["parts"]["bar"]["cores"][0]
+    core["stretch_cell_mesh_mm"], core["stretch_at"] = 9.0, [8.0, 10.0, 6.0]
+    near = max(load.REFINE_SIZE_CELLS * 4.07, load.HELD_FINEST)
+    reach = max(load.REFINE_CELLS * 4.07, load.HELD_ZONE)
+    kept: list[load.Refine] = [([60.0, 10.0, 6.0], near, reach, {
+        "part": "bar", "cell": "the part", "reading": "stretch", "first_pct": 1.3,
+        "limit_pct": 1.507, "first_cell_mesh_mm": 9.0})]
+    (worst,) = load.worst_unrefined(read, read, kept, 7.5)
+    assert worst[:3] == ([8.0, 10.0, 6.0], near, reach)
+    assert worst[3]["worst"] and worst[3]["reading"] == "stretch" and worst[3]["cell"] == "the part"
+    # In a place meshed again, in fine elements, or under a third of its limit: left.
+    assert load.worst_unrefined(read, read, [*kept, worst], 7.5) == []
+    core["stretch_cell_mesh_mm"] = load.REFINE_OVER * near
+    assert load.worst_unrefined(read, read, kept, 7.5) == []
+    core["stretch_cell_mesh_mm"], core["stretch_pct"] = 9.0, 0.4
+    assert load.worst_unrefined(read, read, kept, 7.5) == []
+    # Said in the reply with the places it was meshed again round, and where it moves again.
+    said = load.refined_said([*kept, worst])
+    assert "and once more, round 1 place(s) where a core's worst lay past those" in said
+    assert "bar's core in the part stretch 1.200% of 1.507% in 9 mm elements" in said
+    load.worst_moved(read, [worst])
+    assert core["worst_moved"] == [{"reading": "stretch", "at": [8.0, 10.0, 6.0], "mesh_mm": 9.0}]
+
+
 def _inverted_model(banded: bool, leading: tuple[list[str], int] | Exception) -> Any:
     """A model as far as `_Model._inverted_read` asks: its size, its parts, banded or not, and
     which of the elements turned inside out its `_leading` puts in a band's leading."""

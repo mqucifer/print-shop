@@ -469,6 +469,42 @@ def test_a_small_denser_region_at_a_bent_bar_s_peak_is_read_at_its_own_scale(cae
             without["stretch_pct"], without["coarse_stretch_pct"]), (region, without)
 
 
+def test_a_core_s_worst_left_past_the_places_meshed_again_is_meshed_again_once(
+    cae: Any,
+) -> None:
+    """mqucifer/print-shop#481, the operator's (b): the footed bar alone at 15 kg has 16 places
+    its core reads near its limit; with the cap forced to 1 (`load_forced.py cap:1`), as a real
+    part has more places than `REFINE_MOST`, the one meshed again is by one foot, and its core's
+    worst across its layers lay by the other, in coarse elements on both meshes, past it. It's
+    meshed again round that too, once, the first place kept: read in elements fine enough for
+    its cell, resolved, its two meshes within `SECOND_AGREE`, and the reply says so."""
+    answer = forced(cae, "cap:1", "load", "load/footed.json", "--weight", "15", "--at",
+                    "60,10,15", "--over", "10")  # fmt: skip
+    read_or_cornered(answer)
+    first, worst = answer.numbers["refined"]
+    assert not first.get("worst") and worst["worst"] and worst["reading"] == "across"
+    assert worst["first_cell_mesh_mm"] > load.REFINE_OVER * load.REFINE_SIZE_CELLS * 4.07
+    assert [s["refined_places"] for s in answer.numbers["steps"]] == [0, 0, 1, 1, 2, 2]
+    assert "and once more, round 1 place(s) where a core's worst lay past those" in answer.text
+    (core,) = answer.numbers["parts"]["bar"]["cores"]
+    assert not core.get("worst_moved") and not core.get("unresolved"), core
+    assert core["across_layers_pct"] == pytest.approx(core["coarse_across_layers_pct"],
+                                                      rel=SECOND_AGREE)  # fmt: skip
+
+
+def test_a_region_with_no_element_on_the_coarser_mesh_is_no_answer_naming_it(cae: Any) -> None:
+    """mqucifer/print-shop#481: the footed bar's cylinder 3 mm across, nothing meshed finer
+    (`unrefined`, as where a read already fails beyond doubt): no element of the coarser mesh
+    is in it, and the read stopped on "zip() argument 2 is shorter than argument 1". Read on
+    one mesh only, its core has no second check: NO ANSWER naming it, never a figure. At 10 kg,
+    under the weight from which the balance check refuses this bar (filed as housekeeping)."""
+    answer = forced(cae, "unrefined", "load", "load/footed-small.json", "--weight", "10",
+                    *FOOTED[2:])  # fmt: skip
+    assert answer.verdict == "NO ANSWER", answer.text
+    assert "the part bar's core in middle has no element on the coarser mesh" in answer.text
+    assert "zip()" not in answer.text
+
+
 def test_a_region_too_thin_to_mesh_three_across_within_memory_is_no_answer_naming_it(
     cae: Any,
 ) -> None:
@@ -1124,7 +1160,9 @@ def test_a_core_read_near_its_limit_in_coarse_elements_is_meshed_again_round_it(
     places = answer.numbers["refined"]
     core = answer.numbers["parts"]["bar"]["cores"][0]
     near = max(load.REFINE_SIZE_CELLS * core["cell_mm"], load.HELD_FINEST)
-    assert places and len(places) <= load.REFINE_MOST
+    # As many as `REFINE_MOST`, and a core's worst left past them once more
+    # (mqucifer/print-shop#481).
+    assert places and len([p for p in places if not p.get("worst")]) <= load.REFINE_MOST
     for place in places:
         assert place["mesh_mm"] == pytest.approx(near)
         assert place["first_cell_mesh_mm"] > load.REFINE_OVER * near
