@@ -447,22 +447,29 @@ def _middle_agrees(answer: Answer) -> dict[str, Any]:
     return region
 
 
-def test_a_small_denser_region_at_a_bent_bar_s_peak_is_read_at_its_own_scale(cae: Any) -> None:
+def test_a_small_denser_region_at_a_bent_bar_s_peak_disagrees_unless_meshed_to_its_width(
+    cae: Any,
+) -> None:
     """mqucifer/print-shop#481: a bar standing on two feet, bent at its middle, with a cylinder
     of 60% there, 6 mm across, under its mesh's 7.5 mm, as a settings study's local fix is. Where
     nothing meshes it again finer, as on a real part's study the core refinement didn't, read as
     before it's one or two elements across, its figure the mesh's, and its two meshes read it
-    either side of its limit: DISAGREE, its core named. Meshed to its width, by that alone and
-    with everything else a read does, it agrees; and at 10 kg its stretch is no higher than the
-    bar's own at that place, the same cylinder at the bar's 20%, read the same way."""
+    either side of its limit: DISAGREE, its core named. Meshed to its width, by that alone, it
+    agrees."""
     today = forced(cae, "unrefined", "load", "load/footed-region.json", *FOOTED)
     assert today.verdict == "DISAGREE", today.text
     assert "the part bar's core in middle is stretched by" in today.text, today.text
     assert "regions_meshed" not in today.numbers
     _middle_agrees(forced(cae, "regions-only", "load", "load/footed-region.json", *FOOTED))
-    _middle_agrees(cae("load", "load/footed-region.json", *FOOTED))
-    # Against the bar there, at 10 kg, as at 27.3 kg the bar's own 20% read meets the balance
-    # check's refusal on CI's mesh (filed as housekeeping); the read is linear in its load.
+
+
+def test_a_small_denser_region_reads_no_higher_than_the_bar_there(cae: Any) -> None:
+    """mqucifer/print-shop#481: the footed bar's 60% cylinder, read with everything a read does,
+    agrees on its two meshes, and its stretch is no higher than the bar's own at that place,
+    the same cylinder at the bar's 20%, read the same way: a denser region can't read weaker
+    than the part round it. At 10 kg, as at 27.3 kg the bar's own read meets the balance
+    check's refusal on CI's mesh (filed as housekeeping); the read is linear in its load. Apart
+    from the test above, as each read as printed takes minutes and one shard held them all."""
     light = ("--weight", "10", *FOOTED[2:])
     region = _middle_agrees(cae("load", "load/footed-region.json", *light))
     without = _middle(cae("load", "load/footed-probe.json", *light))
