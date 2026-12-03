@@ -5563,7 +5563,9 @@ def _one_pass_solves(
             coarser_of=fine["closes"], refine=coarser_refine(places), first=first_coarse,
             regions=coarser_resolve(regions),
         )
-        worst = worst_unrefined(fine, coarse, places, size)
+        # Not where it fails beyond doubt already: no finer mesh would turn it.
+        worst = ([] if _fails_beyond_doubt(fine, coarse)
+                 else worst_unrefined(fine, coarse, places, size))
         if worst:
             # Its worst past every place meshed again, read there pointwise in coarse
             # elements on both meshes: meshed again round it too, once.
@@ -5628,6 +5630,16 @@ def worst_unrefined(fine: dict[str, Any], coarse: dict[str, Any], places: list[R
                         "first_pct": round(float(core[value]), 4), "limit_pct": limit,
                         "first_cell_mesh_mm": mesh, "held": False, "worst": True}))
     return found
+
+
+def worst_unread(read: dict[str, Any]) -> list[str]:
+    """Each core whose worst moved past every place meshed again after one more read round it
+    (`worst_moved`), in words, with where: its verdict is NO ANSWER, never OK."""
+    return [f"the part {name}'s core in {core.get('cell')} has its worst {one['reading']} at "
+            f"{_xyz(one['at'])} in {one['mesh_mm']:g} mm elements, past every place meshed "
+            "again"
+            for name, part in read.get("parts", {}).items()
+            for core in part.get("cores") or [] for one in core.get("worst_moved") or ()]
 
 
 def worst_moved(read: dict[str, Any], again: list[Refine]) -> None:
@@ -5993,6 +6005,16 @@ def _run(
         )
     elif fails:
         report.verdict("FAIL", "; and ".join(fails))
+    elif moved := worst_unread(fine):
+        # Its worst past every place meshed again, after one more read round it: in doubt,
+        # unresolved, so never OK (the operator on mqucifer/print-shop#481).
+        report.verdict(
+            "NO ANSWER",
+            "; and ".join(moved) + ": read in elements coarser than its aim, in doubt, after "
+            "the read meshed again finer round its worst once more, so no figure for it. Read "
+            "it with a finer --mesh, or meshed again round more places "
+            "(mqucifer/print-shop#481)",
+        )
     elif unread or glued:
         why = []
         if unread:

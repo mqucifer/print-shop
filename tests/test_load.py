@@ -1948,6 +1948,11 @@ def test_a_core_s_worst_past_every_place_meshed_again_is_meshed_again_once() -> 
     assert "bar's core in the part stretch 1.200% of 1.507% in 9 mm elements" in said
     load.worst_moved(read, [worst])
     assert core["worst_moved"] == [{"reading": "stretch", "at": [8.0, 10.0, 6.0], "mesh_mm": 9.0}]
+    # Its verdict NO ANSWER, never OK, naming the place (the operator's review).
+    assert load.worst_unread(read) == [
+        "the part bar's core in the part has its worst stretch at (8, 10, 6) in 9 mm elements, "
+        "past every place meshed again"]
+    assert load.worst_unread(_cores(("the part", 1.2))) == []
 
 
 def _inverted_model(banded: bool, leading: tuple[list[str], int] | Exception) -> Any:

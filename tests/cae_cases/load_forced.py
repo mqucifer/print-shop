@@ -45,6 +45,9 @@ Nothing here changes how the bench reads anything else.
 - `unrefined`: no place meshed again finer, however its verdict reads (mqucifer/print-shop#363,
   the operator's (a1): a read held to its formula at every mesh, refined or not), and no region
   meshed to its width (mqucifer/print-shop#481);
+- `cap:N`, or `cap:N,cells:X`: a read meshes again round N places at the most, as a part with
+  more places near its limit than `REFINE_MOST` does, each reaching X cells each way where
+  given (mqucifer/print-shop#481);
 - `regions-only`: no place meshed again finer for a core in doubt, each region meshed to its
   width (mqucifer/print-shop#481);
 - `regions-unresolved`: each region meshed as the part round it, its other refinements as they
@@ -220,7 +223,12 @@ elif mode == "unrefined":
 elif mode.startswith("cap:"):
     # A read meshes again round this many places at the most, where it's `REFINE_MOST`: a
     # planted part with more places near its limit than that (mqucifer/print-shop#481).
-    load.REFINE_MOST = int(mode.removeprefix("cap:"))
+    # With `,cells:X`, each place reaches X of its cells each way, where it's `REFINE_CELLS`,
+    # `HELD_ZONE` at the least: small, so a worst meshed again round can move out again.
+    cap, _, cells = mode.removeprefix("cap:").partition(",cells:")
+    load.REFINE_MOST = int(cap)
+    if cells:
+        load.REFINE_CELLS = float(cells)
 elif mode == "regions-only":
     # No place meshed again finer for a core in doubt, each region meshed to its width
     # (mqucifer/print-shop#481): the regions' own resolving alone.
