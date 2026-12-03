@@ -51,7 +51,7 @@ FLOOR_GB = 5.0
 CAE_IMAGE = "print-shop/cae:0.4"
 CAE_LIMIT_GB = 4.0
 #: The commands that run in it. Every other runs in `IMAGE`.
-CAE_COMMANDS = ("fit-on", "bend", "load", "optimise")
+CAE_COMMANDS = ("fit-on", "bend", "load", "optimise", "measure")
 #: Each image by the name `build` takes: its tag, its limit and its Dockerfile's folder.
 IMAGES = {
     "bench": (IMAGE, IMAGE_LIMIT_GB, "image"),
@@ -86,6 +86,11 @@ TWO_PASSES = 3600
 #: at once: two of these are 8 of it. Every other command, and a `load` without `--parts`,
 #: keeps `MEMORY`, so what each proves of the 3 GiB stands.
 TWO_PASSES_MEMORY = "4g"
+#: And for `measure` (mqucifer/print-shop#478): one part's STEP read in FreeCAD, and a few points
+#: measured on it, in seconds. A settings study asks it between its reads, outside the host's
+#: budget for them, so a question isn't queued an hour behind a `load`: the least memory keeps
+#: it from crowding them.
+MEASURE_MEMORY = "1g"
 OFFER = "BENCH_TIMEOUT_TWO_PASSES"
 #: The commands offered the longer limit: `load` for two passes, `clearance` for a whole
 #: assembly whose exact reads project past `TIMEOUT` (`bench/pace.py`, mqucifer/print-shop#354),
@@ -362,7 +367,9 @@ def asks_two_passes(args: list[str]) -> bool:
 
 def memory_for(args: list[str]) -> str:
     """The memory a bench command runs in: `TWO_PASSES_MEMORY` for a `load` that asks for two
-    passes with `--parts`, and `MEMORY` for every other."""
+    passes with `--parts`, `MEASURE_MEMORY` for `measure`, and `MEMORY` for every other."""
+    if command_word(args) == "measure":
+        return MEASURE_MEMORY
     return TWO_PASSES_MEMORY if asks_two_passes(args) else MEMORY
 
 

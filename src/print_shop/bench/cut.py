@@ -20,6 +20,17 @@ it, or +y where the plane is within 30° of level, and `u` is `v` across the nor
 and `v=FROM:TO` draw only that stretch, as the axis form's window does. Its picture has both axes
 on its sides in mm, and the reply says the plane, its point, normal and axes.
 
+**A place marked on the cut** (mqucifer/print-shop#478). `--mark X,Y,Z` rings that point on each
+cut whose plane passes within `MARK_ON_MM` of it, and `--mark X,Y,Z,DX,DY,DZ` draws a way from it
+too, a load's, as an arrow along the way as it lies in the plane, or a ring with a dot or a cross
+where the way runs out of the plane or into it, nearer its normal than the plane. Each is drawn
+after the checks, which read none of it, and the reply says where it fell on each cut, or that it
+lies off it.
+
+**A file outlined** (mqucifer/print-shop#478). `--outline FILE` draws that file's section as its
+outline alone, in its colour, over the others: a region round a place, which hides nothing of the
+part under it. The painted area's check reads the filled files alone.
+
 **Gaps read on the cut** (mqucifer/print-shop#352). With `gaps`, each pair of files' least gap on
 the drawn stretch of the plane is marked where it lies, with its figure, read from the section's
 outlines: the figure itself is OCCT's, between its sections of both exact surfaces, where every
@@ -92,6 +103,40 @@ IN_PLANE = (
 )
 #: A gap's mark on the picture: its line and the box behind its figure.
 GAP_INK = (20, 20, 20)
+#: A marked point is drawn on a cut whose plane passes within this of it, in mm.
+MARK_ON_MM = 0.5
+#: A marked point's ink, its ring's radius and its way's arrow, in pixels.
+MARK_INK = (200, 20, 20)
+MARK_RING = 9
+MARK_ARROW = 70
+#: A way nearer the plane's normal than this share of it in the plane is drawn as out of the
+#: plane, or into it: a dot or a cross in its ring.
+MARK_IN_PLANE = 0.3
+
+
+@dataclass
+class Mark:
+    """A point to ring on each cut through it, and a way from it to draw, where one's given."""
+
+    at: np.ndarray
+    way: np.ndarray | None = None
+
+    @property
+    def label(self) -> str:
+        said = f"mark {_said(self.at)}"
+        return said + (f" toward {_said(self.way)}" if self.way is not None else "")
+
+
+def parse_mark(text: str) -> Mark:
+    """`X,Y,Z` or `X,Y,Z,DX,DY,DZ`: a point, and a way from it."""
+    words = [w.strip() for w in text.split(",")]
+    if len(words) not in (3, 6) or not all(PLANE_NUMBER.fullmatch(w) for w in words):
+        raise NoAnswer(f"a mark is X,Y,Z or X,Y,Z,DX,DY,DZ: not {text!r}")
+    values = [float(w) for w in words]
+    way = np.asarray(values[3:], dtype=float) if len(values) == 6 else None
+    if way is not None and float(np.linalg.norm(way)) < 1e-9:
+        raise NoAnswer(f"a mark's way is a direction: not 0,0,0 in {text!r}")
+    return Mark(np.asarray(values[:3], dtype=float), way)
 
 
 def _three(text: str) -> tuple[float, float, float] | None:
@@ -665,15 +710,58 @@ def _mark_gaps(paint: ImageDraw.ImageDraw, pixel: Any, gaps: list[dict[str, Any]
         paint.text((x, y), text, fill=GAP_INK, anchor="mm")
 
 
+def _mark(paint: ImageDraw.ImageDraw, pixel: Any, cut: AnyCut, mark: Mark) -> dict[str, Any]:
+    """A marked point on the picture, and its way: where it fell, in the picture's pixels."""
+    matrix, _ = cut.frame()
+    flat = (matrix[:3, :3] @ mark.at + matrix[:3, 3])[:2]
+    x, y = pixel(flat[None, :])[0]
+    r = MARK_RING
+    paint.ellipse((x - r, y - r, x + r, y + r), outline=MARK_INK, width=3)
+    found: dict[str, Any] = {"at": [round(float(v), 4) for v in mark.at],
+                             "px": [round(x, 1), round(y, 1)]}
+    if mark.way is None:
+        return found
+    way = mark.way / np.linalg.norm(mark.way)
+    # The frame's third row is the way the picture is seen from, toward the viewer.
+    across = float(way @ matrix[2, :3])
+    in_plane = (matrix[:3, :3] @ way)[:2]
+    share = float(np.linalg.norm(in_plane))
+    found["way_in_plane"] = round(share, 4)
+    if share < MARK_IN_PLANE:
+        # Out of the plane toward the viewer, a dot; away, into it, a cross.
+        if across > 0:
+            paint.ellipse((x - 3, y - 3, x + 3, y + 3), fill=MARK_INK)
+            found["way_drawn"] = "out of the plane"
+        else:
+            paint.line([(x - r, y - r), (x + r, y + r)], fill=MARK_INK, width=2)
+            paint.line([(x - r, y + r), (x + r, y - r)], fill=MARK_INK, width=2)
+            found["way_drawn"] = "into the plane"
+        return found
+    dx, dy = in_plane / share
+    tip = (x + MARK_ARROW * dx, y - MARK_ARROW * dy)
+    paint.line([(x, y), tip], fill=MARK_INK, width=3)
+    back = np.array([-dx, dy])
+    side = np.array([-dy, -dx])
+    for sign in (1.0, -1.0):
+        end = np.array(tip) + 14 * back + 7 * sign * side
+        paint.line([tip, (float(end[0]), float(end[1]))], fill=MARK_INK, width=3)
+    found["way_drawn"] = "along the plane"
+    return found
+
+
 def draw(
     files: list[tuple[str, list[Part], tuple[int, int, int]]],
     cut: AnyCut,
     size: int,
     gaps: bool = False,
+    points: tuple[Mark, ...] | list[Mark] = (),
+    outlines: frozenset[str] | set[str] = frozenset(),
 ) -> Drawn:
     """Each file's section on the plane, in its colour, with the checks behind the picture. A
     plane on a file's face has no section to rely on, so it's said, with a plane to cut instead.
-    With `gaps`, each pair's least gap on the drawn stretch is marked and said."""
+    With `gaps`, each pair's least gap on the drawn stretch is marked and said. Each of `points`
+    within `MARK_ON_MM` of the plane is marked where it lies, after the checks. Each file named in
+    `outlines` is drawn as its section's outline alone, over the others."""
     right, up = cut.sides
     lying = [name for name, parts, _ in files if any(on_face(p.fine(), cut) for p in parts)]
     if lying:
@@ -712,6 +800,10 @@ def draw(
     notes: list[str] = [cut.said] if isinstance(cut, Plane) else []
     marks: list[tuple[int, float, float]] = []
     clipped: dict[int, Any] = {}
+    # What's painted is the filled files': an outlined one paints its rings alone.
+    filled = _clip(shapely.union_all([s[2] for s in sections if s[1] not in outlines]), cut,
+                   low, high)
+    rings: list[tuple[tuple[int, int, int], Any]] = []
     # The largest first, so a pane in an opening, or an island in a pane, is drawn over it.
     for k, name, material, parts in sorted(sections, key=lambda s: -s[2].area):
         colour = files[k][2]
@@ -721,6 +813,9 @@ def draw(
             g for g in getattr(here, "geoms", [here]) if g.geom_type == "Polygon" and not g.is_empty
         ]
         for poly in sorted(polygons, key=lambda p: -p.area):
+            if name in outlines:
+                rings += [(colour, ring) for ring in [poly.exterior, *poly.interiors]]
+                continue
             mask = Image.new("L", (size, size), 0)
             carve = ImageDraw.Draw(mask)
             carve.polygon(pixel(poly.exterior.coords), fill=1)
@@ -755,6 +850,8 @@ def draw(
             notes.append(f"{cut.label}: {name} has no exact surface, so its area is the mesh's")
         per_file[name] = facts
     numbers["files"] = per_file
+    for colour, ring in rings:
+        paint.line(pixel(ring.coords), fill=colour, width=3)
     overlaps = []
     for i in range(len(sections)):
         for j in range(i + 1, len(sections)):
@@ -768,7 +865,7 @@ def draw(
                 )
     numbers["overlaps"] = overlaps
     painted = float((np.asarray(ids) > 0).sum()) / scale**2
-    drawn_area = float(shown.area)
+    drawn_area = float(filled.area)
     numbers["painted_mm2"] = round(painted, 3)
     numbers["polygons_mm2"] = round(drawn_area, 3)
     numbers["px_per_mm"] = round(scale, 3)
@@ -777,7 +874,7 @@ def draw(
         "painted"
     )
     # A filled polygon paints the pixels its outline crosses too: up to a pixel along its length.
-    edge = float(shown.boundary.length) / scale
+    edge = float(filled.boundary.length) / scale
     if abs(painted - drawn_area) > PIXEL_SHARE * drawn_area + edge + 4 / scale**2:
         problems.append(f"{cut.label}: {painted:.1f} mm² painted, {drawn_area:.1f} mm² cut")
     if cut.ruled:
@@ -792,4 +889,15 @@ def draw(
         if found:
             notes.append(f"{cut.label}: {IN_PLANE}")
             paint.text((8, 24), "gaps in-plane: never less than 3D", fill=GAP_INK)
+    if points:
+        drawn_marks = []
+        for mark in points:
+            off = float(offsets(cut, mark.at[None, :])[0])
+            if abs(off) > MARK_ON_MM:
+                notes.append(f"{cut.label}: {mark.label} lies {off:+.2f} mm off it, not drawn")
+                drawn_marks.append({"at": [round(float(v), 4) for v in mark.at],
+                                    "off_mm": round(off, 3)})
+                continue
+            drawn_marks.append(_mark(paint, pixel, cut, mark))
+        numbers["marks"] = drawn_marks
     return Drawn(np.asarray(picture), numbers, problems, seconds, notes, marks)

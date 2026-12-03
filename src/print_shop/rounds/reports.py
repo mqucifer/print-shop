@@ -510,6 +510,9 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "yield_mpa",
     ),
     "fit-bed": ("bed_mm", "channels", "parts", "pockets", "washers"),
+    # A part measured at points (mqucifer/print-shop#478): each point's section, nearest edges
+    # and depth, as the settings study's model asks them.
+    "measure": ("points", "up"),
 }
 
 
@@ -1385,6 +1388,8 @@ VERDICTS: dict[str, tuple[str, ...]] = {
     "load": ("OK", "FAIL"),
     "optimise": ("OK", "FAIL"),
     "fit-bed": ("OK", "FAIL"),
+    # Readings, with no limit, as `faces`' are (mqucifer/print-shop#478).
+    "measure": ("OK",),
 }
 
 

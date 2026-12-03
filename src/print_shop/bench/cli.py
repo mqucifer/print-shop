@@ -888,6 +888,27 @@ def parser() -> Parser:
         "where the whole meets the container's memory, or where an assembly's one pass wouldn't "
         "end inside its limit",
     )
+    measure = sub.add_parser(
+        "measure",
+        help="a part measured at a point: its section's shortest chord through it, the nearest "
+        "edges and rounded corners, concave or convex, with their radius and distance, and how "
+        "deep it lies under its nearest face. Runs in the second image, with FreeCAD",
+    )
+    measure.add_argument("file", help="the part's STEP file, measured in its own axes")
+    measure.add_argument(
+        "--at",
+        action="append",
+        type=_point,
+        metavar="X,Y,Z",
+        help="a point to measure at, in the file's own axes; give it more than once for more",
+    )
+    measure.add_argument(
+        "--up",
+        type=_way,
+        metavar="DIR",
+        help="the way the part's layers stack as it prints, one of +x -x +y -y +z -z: a face "
+        "within 45° of it is a top or a bottom, else a side",
+    )
     optimise = sub.add_parser(
         "optimise",
         help="where a part's load goes: BESO's topology optimisation on CalculiX, down to a "
@@ -1621,6 +1642,25 @@ def parser() -> Parser:
         "is read in the plane: never less than clearance's least gap in 3D, and more where the "
         "plane meets the parts slantwise, so a joint can look looser on a cut than it is",
     )
+    render.add_argument(
+        "--mark",
+        dest="marks",
+        action="append",
+        default=[],
+        metavar="X,Y,Z[,DX,DY,DZ]",
+        help="ring a point on each cut whose plane passes within 0.5 mm of it, and draw a way "
+        "from it, such as a load's, as an arrow as it lies in the plane, or a dot (out of the "
+        "plane) or a cross (into it) where it's nearer the plane's normal. Drawn after the checks",
+    )
+    render.add_argument(
+        "--outline",
+        dest="outlines",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="on each cut, draw this file's section as its outline alone, in its colour, over "
+        "the others: a region round a place, which hides nothing of the part under it",
+    )
     render.add_argument("--size", type=int, default=768)
     render.add_argument("--renders-out", dest="out_renders", default="renders")
     return top
@@ -1706,6 +1746,10 @@ def _dispatch(args: Any, report: Report) -> None:
         from .load import run as run_load
 
         run_load(args, report)
+    elif args.command == "measure":
+        from .measure import run as run_measure
+
+        run_measure(args, report)
     elif args.command == "optimise":
         from .optimise import run as run_optimise
 

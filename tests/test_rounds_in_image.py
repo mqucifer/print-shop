@@ -2214,6 +2214,8 @@ def test_a_need_whose_check_fails_isnt_swapped_for_one_that_passes_without_a_rea
 
 
 def test_a_need_changed_to_a_check_that_fails_too_needs_no_reason(tmp_path: Path) -> None:
+    """The tighter limit is on the same command, so its reading is the old check's answer, read
+    with no second bench call (mqucifer/print-shop#482): it fails too, so nothing was weakened."""
     run = failing_gap_then_stopped(tmp_path)
     tighter = {**GAP_NEED, "check": {**GAP_NEED["check"], "at_most": 0.5}}
     run, _ = again(run, [tool("needs", needs=[tighter, SIZE_NEED])], [tool("blocked", reason="x")])

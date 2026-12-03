@@ -128,6 +128,8 @@ def table(result: StudyResult, part: str, cases: list[str], where: Path | None =
            f"in {result.seconds / 60:.0f} min: {result.ended}. Nothing was printed or armed.",
            # A wait for a host's room, said while it lasts (mqucifer/print-shop#429).
            *[line for text in result.waiting for line in ("", f"**Waiting:** {text}.")],
+           # Pictures the model wasn't sent, and why (mqucifer/print-shop#478).
+           *(["", f"**Pictures:** {result.pictures}."] if result.pictures else []),
            *(["", f"The Sponsor's limits, binding on it: {result.limits}."]
              if result.limits else []),
            "", f"Read within the host's budget, {result.budget or 'one job at a time'}: at most "
@@ -400,6 +402,7 @@ def as_plain(result: StudyResult, part: str) -> dict[str, Any]:
         "model_calls": result.model_calls, "seconds": result.seconds,
         "recommended": result.recommended, "reason": result.reason,
         "budget": result.budget, "most_at_once": result.most_at_once,
+        "pictures": result.pictures,
         "limits": result.limits, "ruled_out": result.ruled_out,
         "strategy": result.strategy, "gives_first": result.gives_first,
         "strength_reads": result.strength_reads, "untried": result.untried,
