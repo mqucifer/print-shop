@@ -759,8 +759,9 @@ class Run:
         self._assemblies_seen: assembled.Seen = {}
         # Each bench command's last answer on the files as they stand, by its words, with the
         # files it ran on: `_read_now` doesn't read it again on the same files
-        # (mqucifer/print-shop#482).
-        self._answers: dict[tuple[str, ...], judge.Answer] = {}
+        # (mqucifer/print-shop#482). Kept in the run's folder, so a resumed run starts from the
+        # earlier processes' answers (mqucifer/print-shop#492).
+        self._answers = judge.answers_kept(folder / judge.ANSWERS)
         # Under the ask-only lock, the stage's own way to a stop stays open
         # (mqucifer/print-shop#192).
         self.session.stage_open = self.stage_open
@@ -4233,7 +4234,8 @@ class Run:
         """Each bench need's check against the files as they stand, on a copy, with no clean run
         first: what a check says of what's there now. A command read before on files of the
         same hashes, every one the copy holds, is judged from that answer and says the call it
-        was read at (mqucifer/print-shop#482)."""
+        was read at (mqucifer/print-shop#482), and whether that was before the resume
+        (mqucifer/print-shop#492)."""
         if not found:
             return []
         with self._now() as (scratch, again):
@@ -4253,12 +4255,16 @@ class Run:
     @contextlib.contextmanager
     def _now(self) -> Iterator[tuple[Path, judge.Again]]:
         """A copy of the files as they stand, as a clean run starts from, and the run's answers
-        to read it from, by the hash of every file the copy holds; taken away after."""
+        to read it from, by the hash of every file the copy holds; taken away after. A new
+        answer is kept in the run's folder too (`judge.ANSWERS`)."""
         scratch = self.folder / f".now-{uuid.uuid4().hex[:12]}"
         try:
             paths.copy_plain(self.work, scratch, skip_made=True)
             yield scratch, judge.Again(
-                self._answers, paths.folder_hash(scratch), self.session.requests
+                self._answers,
+                paths.folder_hash(scratch),
+                self.session.requests,
+                self.folder / judge.ANSWERS,
             )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
