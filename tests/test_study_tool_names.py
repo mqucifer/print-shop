@@ -8,10 +8,24 @@ name for the model's reason, where it took `why`; given `candidate`, `recommend`
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 from print_shop.study import candidate as candidate_module
-from print_shop.study.loop import REASON, TOOLS, StudyLoop, StudyPart, _strays, _tools, run
+from print_shop.study.loop import (
+    _LOOK,
+    _MEASURE,
+    _SYSTEM,
+    REASON,
+    REFUSAL_CHARS,
+    TOOLS,
+    StudyLoop,
+    StudyPart,
+    _strays,
+    _tools,
+    run,
+)
 from tests.test_settings_study import (  # noqa: F401 - `part` is a fixture
     THREE_WALLS,
     WAIT,
@@ -124,9 +138,9 @@ def test_reads_own_given_in_a_region_says_its_reads_own() -> None:
 
 
 def test_an_argument_no_tool_takes_is_still_refused() -> None:
-    """Never loosened: `why`, the old name, is no tool's, and is refused as any other."""
-    said = _strays("read", {"why": "w", "walls": 3}, TOOLS)
-    assert said.startswith("refused: `read` wasn't run: it doesn't take `why`. It takes "
+    """Never loosened: what no tool takes is refused as any stray, naming none."""
+    said = _strays("read", {"colour": "red", "walls": 3, "reason": "r"}, TOOLS)
+    assert said.startswith("refused: `read` wasn't run: it doesn't take `colour`. It takes "
                            "`reason`,")
     assert said.endswith("`regions`."), "no tool takes it, so none is named"
     assert _strays("recommend", {"recommended": "c1", "reason": "r",
@@ -180,3 +194,63 @@ def test_the_trials_slips_are_refused_unrun_and_the_next_try_reads(
     assert [r.candidate.name for r in result.readings] == ["defaults", "c1", "c2"]
     assert result.readings[2].candidate.settings.pattern == "grid", "at read's top level"
     assert result.recommended == "c1"
+
+
+def test_an_old_name_is_refused_saying_its_new_one() -> None:
+    """Still refused, never read as its new name: the refusal says what it is now, and where
+    that's taken where it isn't here."""
+    assert _strays("read", {"why": "w"}, TOOLS).endswith(
+        "It takes `reason`, `rank`, `walls`, `top`, `bottom`, `infill`, `pattern`, "
+        "`infill_angle`, `wall_sequence`, `turn`, `regions`. `why` is now `reason`.")
+    assert _strays("recommend", {"candidate": "c1", "reason": "r"}, TOOLS).endswith(
+        "It takes `recommended`, `reason`, `lessons`. `candidate` is now `recommended`.")
+    assert _strays("read", {"reason": "r", "candidate": "c1"}, TOOLS).endswith(
+        "`candidate` is now `recommended`, which is `recommend`'s.")
+    assert _strays("read", {"reason": "r", "regions": [{"joints": "all", "margin": 2,
+                                                         "walls": 3}]}, TOOLS).endswith(
+        "`margin` is now `depth`.")
+    assert _strays("read", {"reason": "r", "margin": 2}, TOOLS).endswith(
+        "`margin` is now `depth`, which goes in a region round joints, in `read`'s `regions`.")
+    assert _strays("read", {"reason": "r", "settings": {"walls": 3}}, TOOLS).endswith(
+        "`settings` is no more: give each setting at the top level, as a region's are.")
+
+
+def test_what_only_a_region_round_joints_takes_is_pointed_there() -> None:
+    assert _strays("read", {"reason": "r", "depth": 2}, TOOLS).endswith(
+        "`depth` goes in a region round joints, in `read`'s `regions`.")
+    assert _strays("read", {"reason": "r", "layers": [0, 2]}, TOOLS).endswith(
+        "`layers` goes in each of `read`'s `regions`.")
+
+
+def test_a_refusal_is_cut_to_the_loops_length() -> None:
+    strays = {f"stray_{k}_{'x' * 40}": k for k in range(20)}
+    said = _strays("read", {"reason": "r", **strays}, TOOLS)
+    assert len(said) == REFUSAL_CHARS == 600
+    assert said.startswith("refused: `read` wasn't run: it doesn't take `stray_0_")
+
+
+#: A retired argument, as the model would be told to write it: quoted or in backticks.
+_OLD = re.compile(r"[`\"](why|margin|settings|candidate)[`\"]")
+
+
+def test_no_instruction_or_description_names_a_retired_argument(
+    part: StudyPart,  # noqa: F811
+) -> None:
+    """The first message told the model to write `"margin": MM` round a joint, which `read` now
+    refuses: the words the model's given, its instructions, its first message and each tool's
+    description, name only what the tools take. A joint region's own words say how deep it is,
+    so margin keeps one meaning, a figure's room under its limit."""
+    words = [_SYSTEM, _LOOK, _MEASURE]
+    words += [t["function"]["description"] for t in TOOLS]
+    words += [json.dumps(t["function"]["parameters"]) for t in TOOLS]
+    model = Model([THREE_WALLS, WAIT], [("read", {"reason": "b", "walls": 4}), WAIT],
+                  [RECOMMEND])
+    run(StudyLoop(strategy=None, chat=model), part)
+    first = model.shown[0]
+    assert [m["role"] for m in first[:2]] == ["system", "user"]
+    words += [first[0]["content"], first[1]["content"]]
+    assert [_OLD.findall(w) for w in words if _OLD.search(w)] == []
+    user = first[1]["content"]
+    assert '{"joints": [NAME], "depth": MM, "faces": true, "reason": "...", ...settings}' in user
+    assert "bar+post-bolt-1: round the" in user and "mm deep" in user
+    assert "mm margin" not in user

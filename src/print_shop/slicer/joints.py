@@ -146,7 +146,7 @@ def round_joints(
         if held is None:
             notes.append(f"{name}: its box doesn't meet the part, so no region is put round it")
             continue
-        regions.append(Region(name, held, settings, f"round {fit.line()}, {margin:g} mm margin"))
+        regions.append(Region(name, held, settings, f"round {fit.line()}, {margin:g} mm deep"))
     if assembly is not None and part is not None:
         at = assembly.part(part)
         low, high = mesh.bounds
@@ -173,7 +173,7 @@ def round_joints(
                                      float(high[axis] - low[axis] + 2 * margin))
                     regions.append(Region(name, shape, settings,
                                           f"round the {2 * radius:.3g} mm hole along "
-                                          f"{'xyz'[axis]}, {margin:g} mm margin"))
+                                          f"{'xyz'[axis]}, {margin:g} mm deep"))
             latch = joint.latch
             if latch is not None and latch.on == part:
                 # With `own`, its box is in the tab's part's own axes already; else in the
@@ -190,7 +190,7 @@ def round_joints(
                 else:
                     regions.append(Region(f"{joint.name}-latch", held, settings,
                                           f"round the latch of {joint.name}, {margin:g} mm "
-                                          "margin"))
+                                          "deep"))
     if not regions and not notes:
         notes.append("the context and the assembly name no joint on this part")
     return Joints(regions, notes)

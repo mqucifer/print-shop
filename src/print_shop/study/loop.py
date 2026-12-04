@@ -98,6 +98,7 @@ from print_shop.slicer.regions import (
 )
 from print_shop.study.candidate import (
     DEFAULTS,
+    JOINT_ONLY,
     OWN,
     PATTERNS,
     WALL_SEQUENCES,
@@ -2351,7 +2352,7 @@ def _user(part: StudyPart, loop: StudyLoop, base: Reading,
            "known before slicing is refused; one Orca slices past the time or grams is ruled "
            "out, and can't be recommended."] if part.limits.given() else []),
         "Its joints, each a region can be put round (`regions: [{\"joints\": [NAME], "
-        "\"margin\": MM, \"faces\": true, ...settings}]`):",
+        "\"depth\": MM, \"faces\": true, \"reason\": \"...\", ...settings}]`):",
         *(f"- {name}: {said}" if name else f"- ({said})" for name, said in joints),
     ]
     if not joints:
@@ -2636,12 +2637,17 @@ def _named(names: list[str] | tuple[str, ...]) -> str:
     return ", ".join(f"`{n}`" for n in names) or "nothing"
 
 
-def _taken_by(arg: str, offered: list[dict[str, Any]], shown: str, inside: str | None) -> str:
-    """Where on offer an argument a call doesn't take is taken, said: another tool's, this tool's
-    own beside the list it was given in, or an item's of a tool's list (mqucifer/print-shop#504).
-    In a Qwen4 trial `read` was given `candidate`, `recommend`'s, and `pattern`, a setting, where
-    neither belonged: the refusal names where each does, so the next try mends it. "" where no
-    tool on offer takes it."""
+#: The study tools' arguments renamed by mqucifer/print-shop#504, by their old names: the new
+#: name, or None where it's gone. A stray of an old name is still refused, saying its new one.
+RETIRED: dict[str, str | None] = {"why": REASON, "margin": "depth", "candidate": "recommended",
+                                  "settings": None}
+#: The 600 characters the loop's other refusals are cut to.
+REFUSAL_CHARS = 600
+
+
+def _stray_where(arg: str, offered: list[dict[str, Any]], shown: str, inside: str | None) -> str:
+    """Where on offer an argument is taken, other than where it was given, as a predicate: "is
+    `recommend`'s", "goes in a region round joints, in `read`'s `regions`". "" where nowhere."""
     tops, items = [], []
     for tool in offered:
         fn = tool["function"]
@@ -2652,29 +2658,56 @@ def _taken_by(arg: str, offered: list[dict[str, Any]], shown: str, inside: str |
             held = spec.get("items", {}).get("properties", {}) if spec.get("type") == "array" \
                 else {}
             if arg in held and (name, key) != (shown, inside):
-                items.append(f"`{name}`'s `{key}`")
+                items.append(f"a region round joints, in `{name}`'s `{key}`"
+                             if (name, key) == ("read", "regions") and arg in JOINT_ONLY
+                             else f"each of `{name}`'s `{key}`")
     said = []
     if tops:
         said.append(f"is {' and '.join(tops)}")
     if items:
-        said.append(f"goes in each of {' and '.join(items)}")
-    return f" `{arg}` {', and '.join(said)}." if said else ""
+        said.append(f"goes in {' and '.join(items)}")
+    return ", and ".join(said)
+
+
+def _taken_by(arg: str, offered: list[dict[str, Any]], shown: str, inside: str | None) -> str:
+    """Where on offer an argument a call doesn't take is taken, said: another tool's, this tool's
+    own beside the list it was given in, or an item's of a tool's list (mqucifer/print-shop#504).
+    In a Qwen4 trial `read` was given `candidate`, `recommend`'s, and `pattern`, a setting, where
+    neither belonged: the refusal names where each does, so the next try mends it. An old name
+    says its new one, and where that's taken where it isn't here. "" where no tool on offer takes
+    it, and it was never a study tool's."""
+    if arg in RETIRED:
+        new = RETIRED[arg]
+        if new is None:
+            return (f" `{arg}` is no more: give each setting at the top level, as a region's "
+                    "are.")
+        here = next(t["function"]["parameters"]["properties"] for t in offered
+                    if t["function"]["name"] == shown)
+        if inside is not None:
+            here = here[inside]["items"]["properties"]
+        where = "" if new in here else _stray_where(new, offered, shown, inside)
+        return f" `{arg}` is now `{new}`" + (f", which {where}" if where else "") + "."
+    where = _stray_where(arg, offered, shown, inside)
+    return f" `{arg}` {where}." if where else ""
 
 
 def _strays(name: str, args: dict[str, Any], offered: list[dict[str, Any]]) -> str:
     """Why a call to a study tool on offer isn't run, by its schema: an argument it doesn't take,
     at its top level or in an item of one of its lists, or one it needs left out. Never loosened:
     an argument the schema doesn't name is refused, whatever it holds (mqucifer/print-shop#504).
-    The refusal says what the tool takes, and where on offer each stray is taken (`_taken_by`).
-    "" where it's of the tool's shape, as far as names go: the tool checks its values."""
+    The refusal says what the tool takes, and where on offer each stray is taken (`_taken_by`),
+    in `REFUSAL_CHARS` at most, as the loop's other refusals are. "" where it's of the tool's
+    shape, as far as names go: the tool checks its values."""
     spec = next(t["function"] for t in offered if t["function"]["name"] == name)
     properties = spec["parameters"]["properties"]
     takes = _named(list(properties))
     if unknown := [a for a in args if a not in properties]:
         return (f"refused: `{name}` wasn't run: it doesn't take {_named(unknown)}. It takes "
-                f"{takes}." + "".join(_taken_by(a, offered, name, None) for a in unknown))
+                f"{takes}." + "".join(_taken_by(a, offered, name, None) for a in unknown)
+                )[:REFUSAL_CHARS]
     if missing := [a for a in spec["parameters"].get("required", []) if a not in args]:
-        return f"refused: `{name}` wasn't run: it needs {_named(missing)}. It takes {takes}."
+        return (f"refused: `{name}` wasn't run: it needs {_named(missing)}. It takes {takes}."
+                )[:REFUSAL_CHARS]
     for key, given in args.items():
         held = properties[key].get("items", {})
         if properties[key].get("type") != "array" or held.get("additionalProperties") is not False \
@@ -2688,7 +2721,8 @@ def _strays(name: str, args: dict[str, Any], offered: list[dict[str, Any]]) -> s
                 return (f"refused: `{name}` wasn't run: its {one} {k} doesn't take "
                         f"{_named(unknown)}. Each of its `{key}` takes "
                         f"{_named(list(held['properties']))}."
-                        + "".join(_taken_by(a, offered, name, key) for a in unknown))
+                        + "".join(_taken_by(a, offered, name, key) for a in unknown)
+                        )[:REFUSAL_CHARS]
     return ""
 
 

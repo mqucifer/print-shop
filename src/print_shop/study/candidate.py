@@ -51,6 +51,7 @@ from print_shop.slicer.regions import (
 
 __all__ = [
     "DEFAULTS",
+    "JOINT_ONLY",
     "PATTERNS",
     "READ",
     "WALL_SEQUENCES",
@@ -97,6 +98,8 @@ OWN = ("walls", "top", "bottom", "infill", "pattern", "infill_angle")
 READ = ("reason", "rank", *OWN, "wall_sequence", "turn", "regions")
 _REGION = frozenset({"name", "reason", "box", "cylinder", "layers", *OWN})
 _JOINT = frozenset({"joints", "depth", "faces", "reason", *OWN})
+#: What only a region round joints takes.
+JOINT_ONLY = _JOINT - _REGION
 #: A face mesh reaches this far out of the part's face, so the face's own layer is inside it,
 #: in mm. Only what of the part lies inside a region takes its settings.
 PROUD = 0.5
