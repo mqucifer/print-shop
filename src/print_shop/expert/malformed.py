@@ -18,6 +18,12 @@ client (`expert/client.py`), which the study and the setup loops call through. E
 same request again, up to its own limit (`MALFORMED_RETRIES` unless it's set), as sampling
 differs on each try. Only the type is kept: the words can echo the request, so they never reach
 a record. Any other 5xx, and a connection that fails, is still the server's.
+
+Made again as it was, the model writes the same broken call (mqucifer/print-shop#505): in a crew
+replay (mqucifer/crew#1059) a turn's second of two calls left out its first argument's opening tag
+three tries running, the same context and the same habit, and one short note after the history
+mended it each of five times. So each try after a broken call carries `NOTES`' note for its kind,
+after the history, on that try alone (`with_note`): it's never kept in the conversation.
 """
 
 from __future__ import annotations
@@ -26,10 +32,26 @@ import json
 import re
 from typing import Any
 
-__all__ = ["KINDS", "MALFORMED_RETRIES", "Malformed", "in_body", "in_error"]
+__all__ = ["KINDS", "MALFORMED_RETRIES", "NOTES", "Malformed", "in_body", "in_error", "note",
+           "with_note"]
 
 #: The two kinds, as SGLang's error types name them.
 KINDS = ("malformed_tool_call", "incomplete_tool_call")
+#: What the try after a broken tool call is told, by its kind: the model-facing words, here alone
+#: (mqucifer/print-shop#505). The first is the note mqucifer/crew#1059 tried, which mended the
+#: call each of five times; the second says the reply ended inside a call, as the kind does.
+NOTES = {
+    "malformed_tool_call": (
+        "Your last reply's tool call couldn't be read: some of an argument's text was outside "
+        "its <parameter=...> tags. Write every argument inside its own <parameter=name> ... "
+        "</parameter> tags, and make one tool call at a time."
+    ),
+    "incomplete_tool_call": (
+        "Your last reply ended inside a tool call, so it couldn't be read. Finish every tool "
+        "call you start, with every argument inside its own <parameter=name> ... </parameter> "
+        "tags, and make one tool call at a time."
+    ),
+}
 #: The tries again after a malformed tool call, before it's the model's failure. Small: a
 #: reply the parser refuses is rare, and one the model writes broken every time won't mend.
 MALFORMED_RETRIES = 3
@@ -45,6 +67,21 @@ class Malformed(RuntimeError):
     def __init__(self, kind: str) -> None:
         super().__init__(f"the model wrote a broken tool call ({kind}), which the server refused")
         self.kind = kind
+
+
+def note(kind: str) -> str:
+    """The note for a broken tool call of this kind: a kind SGLang hasn't named yet is told as a
+    malformed one, as it's still a call that couldn't be read."""
+    return NOTES.get(kind, NOTES["malformed_tool_call"])
+
+
+def with_note(messages: list[dict[str, Any]], kind: str | None) -> list[dict[str, Any]]:
+    """The messages a try is sent: after a broken tool call of `kind`, the history and then the
+    note, as a user's message, in a new list, so the history itself never holds it. With no kind,
+    the history as it is."""
+    if kind is None:
+        return messages
+    return [*messages, {"role": "user", "content": note(kind)}]
 
 
 def in_error(error: Any) -> str | None:
