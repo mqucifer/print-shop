@@ -628,6 +628,10 @@ def figures(record: dict[str, Any], part: str, case: Case,
 
 #: How `load` starts a stand-in's note (`load.beside_said`): said as the stand-in's, apart.
 BESIDE = "said beside the verdict, never judged"
+#: What a stand-in's note says of its body, as `load.STAND_IN_BODY` does: its figures near a
+#: bolt hole or a socket are only its whole part's, as its own study reads it.
+STAND_IN_BODY = ("The stand-in's own body, round its joints included, isn't judged here: its "
+                 "own study reads it")
 
 
 def _beside_said(one: dict[str, Any]) -> str:
@@ -638,10 +642,13 @@ def _beside_said(one: dict[str, Any]) -> str:
     verdict = str(one.get("verdict", ""))
     why = str(one.get("why", ""))
     if verdict == "FAIL":
-        return (f"{who}, a stand-in here, fails beyond doubt: {why}. A note for "
+        said = (f"{who}, a stand-in here, fails beyond doubt: {why}. A note for "
                 f"{'its' if len(names) == 1 else 'their'} own study; it doesn't rule this "
                 "candidate out")
-    return f"{who}, a stand-in here, {verdict}, {'its' if len(names) == 1 else 'their'} own: {why}"
+    else:
+        said = (f"{who}, a stand-in here, {verdict}, {'its' if len(names) == 1 else 'their'} "
+                f"own: {why}")
+    return f"{said}. {STAND_IN_BODY}"
 
 
 def _part_figures(one: Any, each: str, part: str) -> list[Figure]:

@@ -19,9 +19,17 @@ from print_shop.bench import cli, load
 from print_shop.bench.assembly import Assembly
 from print_shop.bench.printed import Settings
 from print_shop.bench.report import NoAnswer, Report
+from print_shop.rounds import needs, toolsets
 from print_shop.study.candidate import Candidate
 from print_shop.study.loop import reading_said
-from print_shop.study.reading import BESIDE, Case, Reading, Sliced, figures
+from print_shop.study.reading import (
+    BESIDE,
+    STAND_IN_BODY,
+    Case,
+    Reading,
+    Sliced,
+    figures,
+)
 from print_shop.study.review import OWN_AND_STAND_INS, readme
 from print_shop.study.table import _cell_case
 
@@ -158,6 +166,27 @@ def test_load_says_each_stand_in_s_reason_beside_its_verdict() -> None:
     assert note.startswith(BESIDE)
     assert "post is a stand-in here, as only bar is judged" in note
     assert "DISAGREE, its own: the part post is pulled across its layers" in note
+    # Its body round its joints is its own study's, said so plainly.
+    assert note.endswith(f". {load.STAND_IN_BODY}")
+    assert load.STAND_IN_BODY == STAND_IN_BODY
+
+
+def _need(command: str) -> dict[str, Any]:
+    return {"id": "holds", "what": "the table holds its load", "source": "request",
+            "quote": "holds 20 kg", "check": {"by": "bench", "command": command,
+                                             "verdicts": ["OK"]}}
+
+
+@pytest.mark.parametrize("judge", ["--judge tile-br", "--judge=tile-br"])
+def test_a_run_s_need_never_carries_judge(judge: str) -> None:
+    """A need judged on some parts only could pass with another failing: --judge is a settings
+    study's alone, refused in any need, as the model might send it."""
+    command = f"load assembly.json --lift tile-br {judge}"
+    for toolset in (None, toolsets.FURNITURE):
+        _, wrong = needs.read([_need(command)], "It holds 20 kg.", "", toolset)
+        assert any("`--judge` is a settings study's alone" in w for w in wrong), wrong
+    _, wrong = needs.read([_need("load assembly.json --lift tile-br")], "It holds 20 kg.", "")
+    assert not any("--judge" in w for w in wrong)
 
 
 # --------------------------------------------------------------------------
@@ -197,6 +226,7 @@ def test_a_candidate_is_judged_on_its_own_figures_beside_a_stand_in_that_disagre
     assert max(f.share for f in case.stand_ins) == pytest.approx(1.1)
     (note,) = case.beside
     assert note.startswith("post, a stand-in here, DISAGREE, its own: the part post is")
+    assert note.endswith(f". {STAND_IN_BODY}")
     # Said once, as the stand-in's: not among its own notes too.
     assert not any(n.startswith(BESIDE) for n in case.notes)
     assert _cell_case(reading, "standing") == "50% (a margin of 50%)"
@@ -216,7 +246,8 @@ def test_a_stand_in_failing_beyond_doubt_is_a_note_for_its_own_study() -> None:
     assert reading.passes
     (note,) = case.beside
     assert note.startswith("post, a stand-in here, fails beyond doubt: the part post is")
-    assert note.endswith("A note for its own study; it doesn't rule this candidate out")
+    assert note.endswith("A note for its own study; it doesn't rule this candidate out. "
+                         f"{STAND_IN_BODY}")
 
 
 def test_the_part_s_own_disagree_still_fails_it() -> None:

@@ -6311,6 +6311,12 @@ BESIDE_SAID = {
 }
 
 
+#: What a stand-in's note says of its body (mqucifer/print-shop#497): its figures near a bolt
+#: hole or a socket are only its whole part's, a note, as its own study reads it.
+STAND_IN_BODY = ("The stand-in's own body, round its joints included, isn't judged here: its "
+                 "own study reads it")
+
+
 def judged_parts(assembly: Assembly, judge: list[str] | None) -> set[str]:
     """The parts whose figures the verdict is (`--judge`, mqucifer/print-shop#497): every part
     unless some are named.
@@ -6390,7 +6396,7 @@ def beside_said(report: Report, found: list[dict[str, Any]], judged: set[str]) -
         who = f"{' and '.join(names)} {'is' if len(names) == 1 else 'are'}"
         report.note(
             f"said beside the verdict, never judged: {who} a stand-in here, as only {whom} "
-            f"judged, and {BESIDE_SAID[one['verdict']]}: {one['why']}"
+            f"judged, and {BESIDE_SAID[one['verdict']]}: {one['why']}. {STAND_IN_BODY}"
         )
 
 
