@@ -17,7 +17,7 @@ from pydantic import SecretStr
 
 from print_shop.expert.client import LLMConfig, chat_with_tools
 from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed, in_body, in_error
-from print_shop.rounds import send, transcript
+from print_shop.rounds import after_action, send, transcript
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.records import Recorder
 from print_shop.rounds.run import summarise
@@ -25,8 +25,9 @@ from print_shop.rounds.session import Limits, Session
 from print_shop.setup.loop import PrintLoop
 from print_shop.setup.loop import run as loop_run
 from print_shop.setup.model import propose_by_model
-from print_shop.setup.proposal import Proposal
+from print_shop.setup.proposal import Ending, Proposal
 from print_shop.setup.review import render
+from print_shop.setup.suggest import didnt_come, suggested, waited
 from tests.rounds_fakes import stream_of
 from tests.test_print_loop import Model, _part
 from tests.test_review import _request
@@ -239,6 +240,59 @@ def test_the_ledger_counts_each_by_kind(tmp_path: Path) -> None:
         ("malformed_tool_call", 1, {"malformed": 1, "again": True}),
         ("incomplete_tool_call", 1, {"malformed": 2, "again": False}),
     ]
+    said = after_action.index(ledger, "r")
+    assert ("(before call 2: call 1 came back as a broken tool call, malformed_tool_call, which "
+            "the server refused, made again)") in said
+    assert ("(before call 2: call 1 came back as a broken tool call, incomplete_tool_call, which "
+            "the server refused, past its tries again: malformed_call)") in said
+
+
+def test_the_count_is_the_calls_and_a_retry_between_doesnt_reset_it(tmp_path: Path) -> None:
+    s = session(tmp_path, sender(httpx.Response(500, json=MALFORMED),
+                                 httpx.Response(503, json=PLAIN),
+                                 httpx.Response(500, json=INCOMPLETE)),
+                sleep=lambda _: None, malformed_retries=1)
+    ending = s.go()
+    assert ending.said == {"error": "Malformed", "type": "incomplete_tool_call", "malformed": 2}
+    assert len(events(s, "call_retry")) == 1
+
+
+def test_each_try_starts_its_stream_file_fresh(tmp_path: Path) -> None:
+    """A refused try's pieces are neither mixed with the next try's nor left behind."""
+    started = {"index": 0, "id": "a", "function": {"name": "write", "arguments": '{"REFUSED'}}
+    refused = stream_of({"id": "r", "choices": [{"delta": {"tool_calls": [started]}}]},
+                        {"error": {"message": "Malformed Qwen4 tool call: x", "code": 500}})
+    cut = {"index": 0, "id": "b", "function": {"name": "write", "arguments": '{"SECOND'}}
+    second = stream_of({"id": "r", "choices": [{"delta": {"tool_calls": [cut]},
+                                                "finish_reason": "length"}]})
+    plain = stream_of({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]})
+    target = tmp_path / "streams" / "1.jsonl"
+    send_ = sender(httpx.Response(200, content=refused), httpx.Response(200, content=second),
+                   httpx.Response(200, content=refused), httpx.Response(200, content=plain))
+    send_.keep_stream(target)
+    with pytest.raises(Malformed):
+        send_({"messages": []})
+    got = send_({"messages": []})
+    kept = target.read_text()
+    assert "SECOND" in kept and "REFUSED" not in kept
+    assert got["stream"]["kept"] == "streams/1.jsonl"
+    with pytest.raises(Malformed):
+        send_({"messages": []})
+    send_({"messages": []})
+    assert not target.exists(), "a try with no tool call leaves no refused try's file"
+
+
+@pytest.mark.parametrize("why", [
+    "the model wrote a broken tool call (malformed_tool_call), which the server refused, "
+    "4 times running",
+])
+def test_a_malformed_proposal_is_an_ending_of_its_own_beside_a_review(why: str) -> None:
+    found = suggested(Proposal(model=f"malformed: {why}", call={"malformed": ["x"]}),
+                      (0.0, 0.0, 0.0))
+    assert found.ending is Ending.MALFORMED and found.proposed == ()
+    assert didnt_come(found) == (
+        f"The model's settings didn't come: its reply was malformed, after "
+        f"{waited(found.seconds)} ({why}). These are the settings without it.")
 
 
 # The expert client, which the study and the setup loops call through

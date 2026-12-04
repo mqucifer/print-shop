@@ -152,6 +152,11 @@ class Sender:
             "tool_args_chars": 0,
         }
         spool: TextIO | None = None
+        if self.spool is not None:
+            # Each try's file starts fresh: a call made again after a refusal, as a broken tool
+            # call is (mqucifer/print-shop#501), keeps only its own pieces, and a refused try's
+            # are never left behind unnamed.
+            self.spool.unlink(missing_ok=True)
         with self._client.stream("POST", "/chat/completions", json=self.wire(body)) as response:
             self.served = served_headers(response.headers)
             if response.status_code >= 400:

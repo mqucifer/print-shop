@@ -255,7 +255,7 @@ class Limits:
     retry_wait_s: float = 15.0
     # A call the model answered with a broken tool call, which the server refused, is made again
     # this many times more, at once, before the run ends `malformed_call`: the model's bad reply,
-    # counted apart from `call_retries` (mqucifer/print-shop#501).
+    # counted for each call and apart from `call_retries` (mqucifer/print-shop#501).
     malformed_retries: int = MALFORMED_RETRIES
     # A run's or a bench command's seconds: the container's own limit.
     command_seconds: int = 600
@@ -1106,7 +1106,8 @@ class Session:
             except Malformed as exc:
                 # The model's broken tool call, which the server refused: the same call is made
                 # again at once, as sampling differs, and past the limit it's the model's ending,
-                # never the server's (mqucifer/print-shop#501). Only the kind is kept.
+                # never the server's (mqucifer/print-shop#501). Only the kind is kept. The count
+                # is this call's: a `call_retry` between two broken replies doesn't reset it.
                 malformed += 1
                 again = malformed <= self.limits.malformed_retries
                 # `type` is SGLang's error type: an event's `kind` is its own.

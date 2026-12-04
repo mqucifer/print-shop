@@ -96,7 +96,7 @@ def suggested(
 
 def _failed(model: str) -> Ending | None:
     """How a call failed, as `model.propose_by_model` records one, or None."""
-    for ending in (Ending.CUT_OFF, Ending.TIMED_OUT, Ending.UNAVAILABLE):
+    for ending in (Ending.CUT_OFF, Ending.TIMED_OUT, Ending.UNAVAILABLE, Ending.MALFORMED):
         if model.startswith(ending.value):
             return ending
     return None
@@ -115,6 +115,10 @@ def didnt_come(found: Suggested) -> str:
     elif found.ending is Ending.UNAVAILABLE:
         cause = found.said.partition("unavailable: ")[2] or found.said
         why = f"unavailable after {after}" + (f" ({cause})" if cause else "")
+    elif found.ending is Ending.MALFORMED:
+        # The model's own bad reply (mqucifer/print-shop#501): its words are only the kind.
+        cause = found.said.partition("malformed: ")[2] or found.said
+        why = f"its reply was malformed, after {after}" + (f" ({cause})" if cause else "")
     else:
         return ""
     return f"The model's settings didn't come: {why}. These are the settings without it."
