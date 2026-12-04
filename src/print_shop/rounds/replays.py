@@ -50,6 +50,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from print_shop.expert.malformed import Malformed
 from print_shop.rounds import transcript
 from print_shop.rounds.lessons import ABOUT, HEADING
 from print_shop.rounds.session import _sendable
@@ -500,6 +501,11 @@ def _one_try(
             # The kind of failure only, and a status: an error's words can name the proxy.
             status = getattr(getattr(exc, "response", None), "status_code", None)
             failed = {"try": k, "error": type(exc).__name__, "status": status}
+            if isinstance(exc, Malformed):
+                # The model's broken tool call: a try's answer as much as any, so it's kept by
+                # its kind and not made again, or the rate it comes at would be hidden
+                # (mqucifer/print-shop#501).
+                failed["malformed"] = exc.kind
             return {**failed, "calls": calls} if calls else failed
         choice = (answer.get("choices") or [{}])[0]
         message = choice.get("message") or {}
@@ -554,7 +560,8 @@ def _write(folder: Path, done: Replay) -> None:
     )
     for t in done.tries:
         if "error" in t:
-            rows.append(f"| {t['try']} | failed: {t['error']} {t['status'] or ''} | | | | | | | |")
+            why = t.get("malformed") or t["status"] or ""
+            rows.append(f"| {t['try']} | failed: {t['error']} {why} | | | | | | | |")
             continue
         rows.append(
             f"| {t['try']} | {t['reasoning_chars']} | {t['reasoning_tokens']} | {t['ends_in']} | "

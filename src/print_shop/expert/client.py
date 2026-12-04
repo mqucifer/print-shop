@@ -15,7 +15,9 @@ leaves no room for reasoning anyway.
 Only what the expert nodes need: one chat completion call with structured JSON
 output enforced server-side, the same streamed (`stream_json_call`), and one with tools for
 the print loop, streamed too (`chat_with_tools`, mqucifer/print-shop#129). No retries — a failed
-call is a failed call and the caller decides what to do with it.
+call is a failed call and the caller decides what to do with it. One the server refused for the
+model's broken tool call raises `Malformed`, apart from the rest, so the caller can make it again
+(`expert.malformed`, mqucifer/print-shop#501).
 
 **The calls a person could be waiting on are streamed** (the intake's questions,
 mqucifer/print-shop#208; the settings and the print loop's, mqucifer/print-shop#242), so each
@@ -37,10 +39,11 @@ import httpx
 from pydantic import BaseModel, SecretStr
 
 from print_shop.env import SETTINGS_PATH, load_env
+from print_shop.expert.malformed import Malformed, in_body, in_error
 
 __all__ = [
-    "RUNAWAY_CHARS", "CallInfo", "CutOff", "LLMConfig", "Stopped", "TimedOut", "chat_with_tools",
-    "complete_json", "complete_json_call", "stream_json_call",
+    "RUNAWAY_CHARS", "CallInfo", "CutOff", "LLMConfig", "Malformed", "Stopped", "TimedOut",
+    "chat_with_tools", "complete_json", "complete_json_call", "stream_json_call",
 ]
 
 #: A streamed answer is cut off once it's this many characters of whitespace in a row: crew's
@@ -192,6 +195,9 @@ def complete_json_call(
         raise RuntimeError(f"LLM endpoint {config.base_url} unreachable: {exc}") from exc
 
     if resp.status_code // 100 != 2:
+        kind = in_body(resp.status_code, resp.content)
+        if kind is not None:
+            raise Malformed(kind)
         raise RuntimeError(f"LLM endpoint returned {resp.status_code}: {resp.text[:500]}")
 
     try:
@@ -309,7 +315,9 @@ def _read_stream(
             ) as resp,
         ):
             if resp.status_code // 100 != 2:
-                resp.read()
+                kind = in_body(resp.status_code, resp.read())
+                if kind is not None:
+                    raise Malformed(kind)
                 raise RuntimeError(
                     f"LLM endpoint returned {resp.status_code}: {resp.text[:500]}"
                 )
@@ -323,6 +331,9 @@ def _read_stream(
                     break
                 chunk = json.loads(data)
                 if chunk.get("error"):
+                    kind = in_error(chunk["error"])
+                    if kind is not None:
+                        raise Malformed(kind)
                     raise RuntimeError(f"LLM endpoint sent an error: {str(chunk['error'])[:500]}")
                 model = str(chunk.get("model") or model)
                 usage = chunk.get("usage") or usage

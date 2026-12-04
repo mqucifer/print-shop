@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Any
 from print_shop.core.contracts import Proposal as Chosen
 from print_shop.core.state import Orientation
 from print_shop.expert.client import CutOff, LLMConfig, Stopped, TimedOut, chat_with_tools
+from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed
 from print_shop.expert.orientation import OrientationRequest, symptom_map, validate_orientation
 from print_shop.ingest.orientation import write_rotated
 from print_shop.outcome_words import outcome_words
@@ -196,6 +197,9 @@ class PrintLoop:
     model: str = "fake"
     max_calls: int = MAX_CALLS
     max_seconds: float = MAX_SECONDS
+    #: A turn the model answered with a broken tool call, which the server refused, is asked
+    #: again this many times running before the loop ends on it (mqucifer/print-shop#501).
+    malformed_retries: int = MALFORMED_RETRIES
     #: The same model, each of whose calls ends when the event is set (mqucifer/print-shop#242).
     #: None: `chat`, which isn't ended under way.
     stoppable: Callable[[threading.Event], Chat] | None = None
@@ -350,6 +354,8 @@ def run(
         {"role": "user", "content": _user(part)},
     ]
     model_calls = 0
+    # Broken tool calls running, since the model last answered (mqucifer/print-shop#501).
+    malformed = 0
 
     def ended(why: str, **done: Any) -> LoopResult:
         return LoopResult(
@@ -373,6 +379,7 @@ def run(
         except CutOff as exc:
             # A turn, not an ending: said to the model, recorded, and counted.
             model_calls += 1
+            malformed = 0
             state.calls.append(LoopCall(tool="(model)", arguments={}, result=f"cut off: {exc}",
                                         seconds=exc.info.seconds))
             messages.append({"role": "user", "content": (
@@ -383,9 +390,25 @@ def run(
             return ended("stopped")
         except TimedOut as exc:
             return ended(f"the model {exc}")
+        except Malformed as exc:
+            # The model's broken tool call, which the server refused: asked again, as sampling
+            # differs, and past the limit the loop ends on the model's bad reply, never as the
+            # model unreachable (mqucifer/print-shop#501). Only the kind is said.
+            model_calls += 1
+            malformed += 1
+            again = malformed <= loop.malformed_retries
+            state.calls.append(LoopCall(
+                tool="(model)", arguments={}, seconds=0.0,
+                result=f"malformed tool call: {exc.kind}, " + (
+                    "asked again" if again else f"{malformed} times running")))
+            if again:
+                continue
+            return ended(f"the model's tool call was malformed {malformed} times running "
+                         f"({exc.kind}): its own bad reply")
         except Exception as exc:  # noqa: BLE001 - the model failing is an ending, said
             return ended(f"the model couldn't be reached: {type(exc).__name__}: {exc}"[:300])
         model_calls += 1
+        malformed = 0
         calls = list(message.get("tool_calls") or [])
         messages.append({"role": "assistant", "content": message.get("content") or "",
                          **({"tool_calls": calls} if calls else {})})

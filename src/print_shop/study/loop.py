@@ -87,6 +87,7 @@ from print_shop.bench.pool import NoPlace, NoRoomInTime, Pool
 from print_shop.bench.printed import Settings
 from print_shop.core.state import Orientation
 from print_shop.expert.client import CutOff, LLMConfig, Stopped, TimedOut, chat_with_tools
+from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed
 from print_shop.setup.proposal import LoopCall
 from print_shop.slicer.regions import (
     INFILL_LINES,
@@ -357,6 +358,9 @@ class StudyLoop:
     max_seconds: float = MAX_SECONDS
     max_candidates: int = MAX_CANDIDATES
     least_own: int = LEAST_OWN
+    #: A turn the model answered with a broken tool call, which the server refused, is asked
+    #: again this many times running before the study ends on it (mqucifer/print-shop#501).
+    malformed_retries: int = MALFORMED_RETRIES
     #: The strategy the model proposes inside, where the part has load cases
     #: (`study.strategy`): None reads what the model asks, as before it.
     strategy: Strategy | None = field(default_factory=Strategy)
@@ -2416,6 +2420,8 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
         {"role": "user", "content": _user(part, loop, base, _strategy_said(loop, part, state))},
     ]
     model_calls = 0
+    # Broken tool calls running, since the model last answered (mqucifer/print-shop#501).
+    malformed = 0
 
     def outcome(why: str, **done: Any) -> StudyResult:
         strategy = loop.strategy if part.cases else None
@@ -2499,6 +2505,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                 message = loop.chat(messages, _tools(part))
             except CutOff as exc:
                 model_calls += 1
+                malformed = 0
                 state.calls.append(LoopCall(tool="(model)", arguments={}, result=f"cut off: {exc}",
                                             seconds=exc.info.seconds))
                 messages.append({"role": "user", "content": (
@@ -2509,6 +2516,22 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                 return ended("stopped")
             except TimedOut as exc:
                 return ended(f"the model {exc}")
+            except Malformed as exc:
+                # The model's broken tool call, which the server refused: asked again, as
+                # sampling differs, and past the limit the study ends on the model's bad reply,
+                # never as the model unreachable, nor with its pictures dropped
+                # (mqucifer/print-shop#501). Only the kind is said.
+                model_calls += 1
+                malformed += 1
+                again = malformed <= loop.malformed_retries
+                state.calls.append(LoopCall(
+                    tool="(model)", arguments={}, seconds=0.0,
+                    result=f"malformed tool call: {exc.kind}, " + (
+                        "asked again" if again else f"{malformed} times running")))
+                if again:
+                    continue
+                return ended(f"the model's tool call was malformed {malformed} times running "
+                             f"({exc.kind}): its own bad reply")
             except Exception as exc:  # noqa: BLE001 - the model failing is an ending, said
                 if not state.blind and _has_pictures(messages):
                     # A model that rejects images, where that couldn't be read beforehand: the
@@ -2524,6 +2547,7 @@ def run(loop: StudyLoop, part: StudyPart, stop: threading.Event | None = None,
                     continue
                 return ended(f"the model couldn't be reached: {type(exc).__name__}: {exc}"[:300])
             model_calls += 1
+            malformed = 0
             calls = list(message.get("tool_calls") or [])
             messages.append({"role": "assistant", "content": message.get("content") or "",
                              **({"tool_calls": calls} if calls else {})})

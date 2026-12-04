@@ -34,6 +34,8 @@ import httpx
 from print_shop.env import SETTINGS_PATH, load_env
 from print_shop.expert.client import API_KEY, DEFAULT_URL
 from print_shop.expert.client import RUNAWAY_CHARS as RUNAWAY_CHARS
+from print_shop.expert.malformed import Malformed as Malformed
+from print_shop.expert.malformed import in_body, in_error
 
 ALIAS = "crew-code-think"
 TIMEOUT_S = 3600.0
@@ -154,7 +156,12 @@ class Sender:
             self.served = served_headers(response.headers)
             if response.status_code >= 400:
                 # The status only: a body can echo the request, and this text reaches the record.
-                # A 400 is read for whether it says the prompt was over the window, and no more.
+                # A 400 is read for whether it says the prompt was over the window, and a 500 for
+                # whether it names a broken tool call (mqucifer/print-shop#501), and no more.
+                if response.status_code == 500:
+                    kind = in_body(500, _text(response))
+                    if kind is not None:
+                        raise Malformed(kind)
                 over = response.status_code == 400 and bool(OVER_WINDOW.search(_text(response)))
                 if over:
                     raise OverWindow(
@@ -174,6 +181,13 @@ class Sender:
                 if data == "[DONE]":
                     break
                 chunk = json.loads(data)
+                # Streamed, a broken tool call is an error event, not the status: without this
+                # it had no choices, and read as an empty reply (mqucifer/print-shop#501).
+                kind = in_error(chunk.get("error")) if isinstance(chunk, dict) else None
+                if kind is not None:
+                    if spool is not None:
+                        spool.close()
+                    raise Malformed(kind)
                 moment = time.monotonic()
                 stream["chunks"] += 1
                 if stream["first_chunk_s"] is None:

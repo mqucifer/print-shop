@@ -417,6 +417,10 @@ def _model_said(request: ReviewRequest) -> list[Said]:
                      "used; only the guards' changes stand. This is recorded, to tune the "
                      "limit.", "CUT OFF: the model's answer was cut off; only the guards' "
                      "changes stand")]
+    if proposal.model.startswith("malformed"):
+        # The model's own bad reply, never the model unavailable (mqucifer/print-shop#501).
+        line = f"the model's reply was {proposal.model}; only the guards' changes stand"
+        return [Said(line, "the model's reply was malformed; only the guards' changes stand")]
     if proposal.model.startswith(("unavailable", "timed out")):
         line = f"the model was {proposal.model}; only the guards' changes stand"
         return [Said(line, f"the model was {proposal.model.split(':')[0]}; only the guards' "

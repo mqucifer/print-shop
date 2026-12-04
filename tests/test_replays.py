@@ -232,6 +232,21 @@ def test_a_failed_try_says_only_its_kind_and_status_and_the_rest_go_on(tmp_path:
     assert "proxy.invalid" not in (Path(done.folder) / "replay.json").read_text()
 
 
+def test_a_try_the_model_broke_is_kept_by_its_kind_and_not_made_again(tmp_path: Path) -> None:
+    """A try's broken tool call is its answer, as a sample (mqucifer/print-shop#501)."""
+    from print_shop.expert.malformed import Malformed  # noqa: PLC0415
+
+    folder = a_run(tmp_path)
+    model = Scripted([tool("write", path="a.py", content="x")])
+    model.failures.append(Malformed("incomplete_tool_call"))
+    done = replays.replay(folder, 3, replays.Change(), model, times=2, root=tmp_path / "out")
+    assert done.tries[0] == {"try": 1, "error": "Malformed", "status": None,
+                             "malformed": "incomplete_tool_call"}
+    assert done.tries[1]["ends_in"] == "build" and len(model.bodies) == 2
+    readme = (Path(done.folder) / "README.md").read_text()
+    assert "| 1 | failed: Malformed incomplete_tool_call |" in readme
+
+
 CARD = "A card of the rules: 0.3 mm round a peg."
 WHOLE = "Leave 0.3 mm round a peg."
 

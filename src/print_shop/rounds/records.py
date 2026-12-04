@@ -216,6 +216,18 @@ class Recorder:
             estimated_before=event.get("estimated"),
         )
 
+    def _on_malformed_call(self, event: dict[str, Any]) -> None:
+        """A call the model answered with a broken tool call, which the server refused: made
+        again, or after which the run ended `malformed_call` (mqucifer/print-shop#501). Its
+        `name` is the kind, so the ledger counts each; the server's words were never kept."""
+        self._row(
+            "malformed_call",
+            name=event.get("type"),
+            at=event.get("t"),
+            at_call=event.get("n", self.requests),
+            said=_json({k: event.get(k) for k in ("malformed", "again")}),
+        )
+
     def _on_reasoning_trimmed(self, event: dict[str, Any]) -> None:
         """The reasoning-trim switch's one step, for an eval's arm that turns it on: how many
         turns lost their reasoning, and the estimate either side (mqucifer/print-shop#78)."""

@@ -575,6 +575,42 @@ def test_a_model_that_fails_with_no_pictures_ends_as_before(part: StudyPart) -> 
     assert result.ended.startswith("the model couldn't be reached") and result.pictures == ""
 
 
+def test_a_broken_tool_call_is_asked_again_and_the_pictures_stay(part: StudyPart) -> None:
+    """A turn the server refused for the model's broken tool call is the model's bad reply
+    (mqucifer/print-shop#501): asked again as it was, its pictures kept, and said by its kind."""
+    from print_shop.expert.malformed import Malformed  # noqa: PLC0415
+
+    part.picturing = Drawing()
+    script = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
+                   [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+    broken = [Malformed("incomplete_tool_call"), Malformed("malformed_tool_call")]
+
+    def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        if broken:
+            raise broken.pop(0)
+        return script(messages, tools)
+
+    result = run(StudyLoop(strategy=None, chat=chat), part)
+    assert result.ended == "recommended" and result.recommended == "c1"
+    assert not result.pictures.startswith("the pictures were dropped")
+    assert any(_images(m) for m in script.shown[0]), "the first turn still has its pictures"
+    assert [c.result for c in result.calls if c.tool == "(model)"] == [
+        "malformed tool call: incomplete_tool_call, asked again",
+        "malformed tool call: malformed_tool_call, asked again"]
+
+
+def test_past_its_limit_a_broken_tool_call_ends_the_study_as_the_models(part: StudyPart) -> None:
+    from print_shop.expert.malformed import Malformed  # noqa: PLC0415
+
+    def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        raise Malformed("malformed_tool_call")
+
+    result = run(StudyLoop(strategy=None, chat=chat, malformed_retries=2), part)
+    assert result.ended == ("the model's tool call was malformed 3 times running "
+                            "(malformed_tool_call): its own bad reply")
+    assert result.model_calls == 3
+
+
 def test_a_point_off_the_part_is_said_and_the_others_given() -> None:
     record = {"verdict": "OK", "numbers": {"points": [
         {"asked": [60.0, 10.0, 5.0], "off_mm": 20.0, "not_measured": "made up"},
