@@ -112,23 +112,121 @@ def test_one_changed_file_reads_the_check_again(tmp_path: Path) -> None:
     assert "(as read at call" not in second["reply"]
 
 
-def test_a_swap_with_its_reason_reads_the_new_check_once_and_the_old_from_before(
+def test_a_swap_with_its_reason_reads_neither_check_and_keeps_the_old_reading(
     tmp_path: Path,
 ) -> None:
+    """The old check was read at the refused `needs`: its reading stands beside the reason, and
+    the new check is read at `done`, not here (mqucifer/print-shop#494)."""
     run = again(
         settled(tmp_path),
         [tool("needs", needs=MOVED)],
         [tool("needs", needs=MOVED, why_changed={"holes": "The holes moved with the plate."})],
-        codes=(1, 0),
+        codes=(1,),
     )
     run.resume(reopen_needs=True)
     run.drive()
     assert [e["outcome"] for e in needs_said(run)[-2:]] == ["failed", "ok"]
-    assert asked(run) == [OLD, "wall bracket.step --hole-x 12"]
+    assert asked(run) == [OLD], "the old check from before, and the new one not at all"
     (swap,) = run.state.swaps
     assert swap["reason"] == "The holes moved with the plate." and "fault" not in swap
     assert "nothing it can read has changed since" in swap["old_reading"]
-    assert "the model's reason: The holes moved with the plate." in "\n".join(run._swaps_said())
+    assert swap["new_reading"] is None and "unread" not in swap
+    said = "\n".join(run._swaps_said())
+    assert "the model's reason: The holes moved with the plate." in said
+    assert "was `wall bracket.step --hole-x 10`, which read: " in said
+
+
+#: Both bench needs that can change, changed, each with its reason: `holds` asks more of the same
+#: command, and `holes` moves to another.
+HOLES_MOVED = {"check": measured({"by": "bench", "command": "wall bracket.step --hole-x 12"})}
+BOTH = covered(
+    holds={
+        "check": measured(
+            {
+                "by": "bench",
+                "command": "info bracket.step",
+                "number": "volume_mesh_mm3",
+                "at_least": 2,
+            }
+        )
+    },
+    holes=HOLES_MOVED,
+)
+REASONS = {
+    "holds": "The Sponsor's stand-in asked for a heavier bracket.",
+    "holes": "The Sponsor's stand-in moved the holes.",
+}
+
+
+def test_needs_with_every_reason_given_makes_no_bench_call(tmp_path: Path) -> None:
+    """On an assembly run a note dropped the whole-assembly `load` needs, each with its reason,
+    and `needs` read each old one for up to an hour, only to learn whether to ask for the reason
+    it had (mqucifer/print-shop#494)."""
+    run = again(settled(tmp_path), [tool("needs", needs=BOTH, why_changed=REASONS)])
+    run.resume(reopen_needs=True)
+    run.drive()
+    (taken,) = needs_said(run)[-1:]
+    assert taken["outcome"] == "ok", taken["reply"]
+    assert asked(run) == [], "no bench call, for the old checks or the new"
+    assert "`holds`, `holes` changed with your reason" in taken["reply"]
+    assert "`done` reads the new checks" in taken["reply"]
+    swaps = {swap["need"]: swap for swap in run.state.swaps}
+    assert sorted(swaps) == ["holds", "holes"]
+    for nid, swap in swaps.items():
+        assert swap["reason"] == REASONS[nid]
+        assert swap["old_reading"] == run_module.NOT_READ and swap["unread"] is True
+        assert swap["new_reading"] is None
+    rows = run.ledger.rows("SELECT need, old_reading, reason FROM need_swaps WHERE run=?", "r")
+    assert {(r["need"], r["old_reading"], r["reason"]) for r in rows} == {
+        (nid, "not read: a reason was given", why) for nid, why in REASONS.items()
+    }
+    # As the next stop shows it, beside both checks.
+    said = "\n".join(run._swaps_said())
+    assert "was `wall bracket.step --hole-x 10`, not read: a reason was given" in said
+    assert "is now `wall bracket.step --hole-x 12`" in said
+    assert "the model's reason: The Sponsor's stand-in moved the holes." in said
+    assert "the model's reason: The Sponsor's stand-in asked for a heavier bracket." in said
+
+
+def test_a_need_with_no_reason_is_still_read_and_refused_beside_one_with_its_reason(
+    tmp_path: Path,
+) -> None:
+    """`holes` has its reason and isn't read; `holds` hasn't, so its old check is read, fails,
+    and the set is refused before its new check is read (mqucifer/print-shop#483)."""
+    thinner = covered(
+        holds={"check": measured({"by": "bench", "command": "thin bracket.step --min 1"})},
+        holes=HOLES_MOVED,
+    )
+    run = again(
+        settled(tmp_path),
+        [tool("needs", needs=thinner, why_changed={"holes": REASONS["holes"]})],
+        codes=(1,),
+    )
+    run.resume(reopen_needs=True)
+    run.drive()
+    (refused,) = needs_said(run)[-1:]
+    assert refused["why"] == "swapped_failing"
+    assert "`holds`'s check, `info bracket.step` (" in refused["reply"]
+    assert "`holes`'s check" not in refused["reply"]
+    assert asked(run) == ["info bracket.step"], "the old check with no reason, and nothing else"
+    assert not run.state.swaps
+
+
+def test_a_reasoned_need_whose_old_check_read_passing_is_no_swap(tmp_path: Path) -> None:
+    """A `try` read the old checks on these files, passing: the reason is kept nowhere, as
+    nothing that failed was changed."""
+    run = again(
+        settled(tmp_path),
+        [tool("needs", needs=covered(), **{"try": True})],
+        [tool("needs", needs=MOVED, why_changed={"holes": REASONS["holes"]})],
+    )
+    run.resume(reopen_needs=True)
+    run.drive()
+    tried = len(asked(run))
+    assert tried and OLD in asked(run)
+    assert needs_said(run)[-1]["outcome"] == "ok"
+    assert len(asked(run)) == tried, "`needs` made no bench call"
+    assert not run.state.swaps
 
 
 def picked_with(tmp_path: Path, fix_first: Any) -> Run:
@@ -163,13 +261,11 @@ def test_a_fix_first_whose_rule_names_the_need_is_its_reason(tmp_path: Path) -> 
     run.drive()
     (settled_now,) = needs_said(run)[-1:]
     assert settled_now["outcome"] == "ok", settled_now["reply"]
-    assert (
-        "`holes` (`F1.1`) changed while the old check failed, as the pick's fix-first"
-        in (settled_now["reply"])
-    )
-    assert asked(run) == [OLD, "wall bracket.step --hole-x 12"]
+    assert "`holes` (`F1.1`) changed as the pick's fix-first names" in settled_now["reply"]
+    assert asked(run) == [], "a fix-first is its reason, so neither check is read"
     (swap,) = run.state.swaps
     assert swap["fault"] == "F1.1" and swap["by"] == "stand-in: the operator"
+    assert swap["old_reading"] == run_module.NOT_READ
     assert swap["reason"] == (
         "the fix-first at ask 1, by stand-in: the operator: `F1.1`, at the wall plate: The screw "
         "holes sit too close to the plate's edge. Rule: the need `holes`"
@@ -177,7 +273,7 @@ def test_a_fix_first_whose_rule_names_the_need_is_its_reason(tmp_path: Path) -> 
     row = run.ledger.rows("SELECT reason FROM need_swaps WHERE run=?", "r")[0]
     assert row["reason"] == swap["reason"], "recorded as the fix-first's"
     said = "\n".join(run._swaps_said())
-    assert "was `wall bracket.step --hole-x 10`" in said
+    assert "was `wall bracket.step --hole-x 10`, not read: a reason was given" in said
     assert "is now `wall bracket.step --hole-x 12`" in said
     assert "the reason, from the fix-first at ask 1, by stand-in: the operator" in said
 

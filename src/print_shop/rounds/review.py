@@ -218,8 +218,10 @@ def write(
     for swap in swaps:
         new = swap.get("new") or {}
         whose = faults.whose_reason(swap)
+        # One with its reason given wasn't read again (mqucifer/print-shop#494).
+        when = "with its reason" if swap.get("unread") else "while its check failed"
         lines.append(
-            f"- **{swap['need']}** was changed while its check failed: it was "
+            f"- **{swap['need']}** was changed {when}: it was "
             f"`{swap['old'].get('command')}` ({swap['old_reading']}), and is "
             f"{'`' + str(new.get('command')) + '`' if new.get('command') else 'gone'}. "
             f"{whose[0].upper()}{whose[1:]}"

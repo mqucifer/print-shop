@@ -120,7 +120,15 @@ def made_up_run(tmp_path: Path) -> tuple[Path, dict[str, object]]:
                 "old_reading": "FAIL, 0.0 mm over the pane",
                 "new": None,
                 "reason": "the bench reads the island as a ceiling",
-            }
+            },
+            {
+                "need": "room",
+                "old": {"command": "pause frame.step --min-room 0.3"},
+                "old_reading": "not read: a reason was given",
+                "unread": True,
+                "new": None,
+                "reason": "the Sponsor dropped it",
+            },
         ],
         "closing": "It's the cup.",
     }
@@ -159,6 +167,11 @@ def test_the_folder_has_a_group_a_folder_and_the_frame_never_beside_its_halves(
     assert "`thin` had no answer to rely on for `pane_2.step`" in readme
     assert "**pause-room** was changed while its check failed" in readme
     assert "the bench reads the island as a ceiling" in readme
+    # Not read again, as its reason was given (mqucifer/print-shop#494).
+    assert (
+        "**room** was changed with its reason: it was `pause frame.step --min-room 0.3` (not "
+        "read: a reason was given), and is gone. The model's reason: the Sponsor dropped it"
+    ) in readme
     assert "Nothing here has been sliced or printed" in readme
     assert "It's the cup." in readme.split("## What the model said at the end")[1]
 
