@@ -16,7 +16,16 @@ import pytest
 from pydantic import SecretStr
 
 from print_shop.expert.client import LLMConfig, chat_with_tools
-from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed, in_body, in_error
+from print_shop.expert.malformed import (
+    KINDS,
+    MALFORMED_RETRIES,
+    NOTES,
+    Malformed,
+    in_body,
+    in_error,
+    note,
+    with_note,
+)
 from print_shop.rounds import after_action, send, transcript
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.records import Recorder
@@ -257,6 +266,76 @@ def test_the_count_is_the_calls_and_a_retry_between_doesnt_reset_it(tmp_path: Pa
     assert len(events(s, "call_retry")) == 1
 
 
+def seen_sender(seen: list[dict[str, Any]], *answers: httpx.Response) -> send.Sender:
+    """`sender`, keeping each request's body as it went on the wire."""
+    left = list(answers)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return left.pop(0)
+
+    return send.Sender("k", transport=httpx.MockTransport(answer))
+
+
+def note_of(kind: str) -> dict[str, str]:
+    return {"role": "user", "content": NOTES[kind]}
+
+
+def test_the_notes_words_sit_in_one_place_one_for_each_kind() -> None:
+    assert tuple(NOTES) == KINDS
+    assert "outside its <parameter=...> tags" in NOTES["malformed_tool_call"]
+    assert "ended inside a tool call" in NOTES["incomplete_tool_call"]
+    assert note("a_kind_sglang_names_later") == NOTES["malformed_tool_call"]
+    history = [{"role": "user", "content": "go"}]
+    assert with_note(history, None) is history
+    assert with_note(history, "incomplete_tool_call") == [*history, note_of("incomplete_tool_call")]
+    assert history == [{"role": "user", "content": "go"}], "the history itself never holds it"
+
+
+def test_each_try_again_carries_the_note_for_its_kind_and_only_that_try(tmp_path: Path) -> None:
+    """mqucifer/print-shop#505: the note is after the history on the tries after a broken call,
+    never in the conversation, nor in the request the record keeps; each is an event by kind."""
+    seen: list[dict[str, Any]] = []
+    s = session(tmp_path, seen_sender(seen, httpx.Response(500, json=MALFORMED),
+                                      httpx.Response(500, json=INCOMPLETE),
+                                      httpx.Response(200, content=tool_stream("read")),
+                                      httpx.Response(200, content=tool_stream())))
+    assert s.go().name == "blocked"
+    first, second, third, after = (body["messages"] for body in seen)
+    assert second == [*first, note_of("malformed_tool_call")]
+    assert third == [*first, note_of("incomplete_tool_call")]
+    notes = list(NOTES.values())  # a picture's content is a list, so not looked up by hash
+    assert after[: len(first)] == first and len(after) > len(first)
+    assert all(m.get("content") not in notes for m in after), "the next call carries none"
+    assert all(m.get("content") not in notes for m in s.messages)
+    assert [(e["n"], e["type"], e["malformed"]) for e in events(s, "malformed_note")] == [
+        (1, "malformed_tool_call", 1), (1, "incomplete_tool_call", 2)]
+    assert not any(note in json.dumps(e) for e in events(s, "request") for note in notes)
+    assert transcript.rebuild(s.events, 1)["messages"] == first, "a replay's call 1 has no note"
+    assert all(m.get("content") not in notes for m in transcript.conversation(s.events))
+
+
+def test_a_retry_between_keeps_the_note_as_the_model_wasnt_told(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    s = session(tmp_path, seen_sender(seen, httpx.Response(500, json=MALFORMED),
+                                      httpx.Response(503, json=PLAIN),
+                                      httpx.Response(200, content=tool_stream())),
+                sleep=lambda _: None)
+    assert s.go().name == "blocked"
+    first, *again = (body["messages"] for body in seen)
+    assert again == [[*first, note_of("malformed_tool_call")]] * 2
+    assert len(events(s, "malformed_note")) == 2 and len(events(s, "call_retry")) == 1
+
+
+def test_past_its_limit_no_note_is_sent(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    s = session(tmp_path, seen_sender(seen, *[httpx.Response(500, json=INCOMPLETE)] * 2),
+                malformed_retries=1)
+    assert s.go().name == "malformed_call"
+    assert len(seen) == 2 and seen[1]["messages"][-1] == note_of("incomplete_tool_call")
+    assert len(events(s, "malformed_note")) == 1
+
+
 def test_each_try_starts_its_stream_file_fresh(tmp_path: Path) -> None:
     """A refused try's pieces are neither mixed with the next try's nor left behind."""
     started = {"index": 0, "id": "a", "function": {"name": "write", "arguments": '{"REFUSED'}}
@@ -344,25 +423,43 @@ def test_the_expert_client_leaves_any_other_failure_as_it_was(
 class Broken(Model):
     """The print loop's model, broken this many times first."""
 
-    def __init__(self, broken: int, *turns: Any) -> None:
+    def __init__(self, broken: int, *turns: Any, kind: str = "malformed_tool_call") -> None:
         super().__init__(*turns)
         self.broken = broken
+        self.kind = kind
+        #: What each broken try was shown.
+        self.refused: list[list[dict[str, Any]]] = []
 
     def __call__(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
         if self.broken:
             self.broken -= 1
-            raise Malformed("malformed_tool_call")
+            self.refused.append(list(messages))
+            raise Malformed(self.kind)
         return super().__call__(messages, tools)
 
 
 PROPOSE = [("propose", {"rotation": [0, 0, 0], "settings": [], "reasoning": "x"})]
+LOOK: list[tuple[str, dict[str, Any]]] = [("orca_setting", {})]
 
 
 def test_the_setup_loop_asks_again_after_a_broken_tool_call(tmp_path: Path) -> None:
     found = loop_run(PrintLoop(chat=Broken(2, PROPOSE), person=lambda q: "no"), _part(tmp_path))
     assert found.proposed
     assert [c.result for c in found.calls[:2]] == [
-        "malformed tool call: malformed_tool_call, asked again"] * 2
+        "malformed tool call: malformed_tool_call, asked again with a note"] * 2
+
+
+def test_the_setup_loops_try_again_carries_the_note_and_its_history_doesnt(tmp_path: Path) -> None:
+    """mqucifer/print-shop#505: the setup loop's try after a broken call has the note for its
+    kind after the history; the turn after the model answered has none."""
+    chat = Broken(1, LOOK, PROPOSE, kind="incomplete_tool_call")
+    found = loop_run(PrintLoop(chat=chat, person=lambda q: "no"), _part(tmp_path))
+    assert found.proposed
+    (history,) = chat.refused
+    noted, after = chat.shown
+    assert noted == [*history, note_of("incomplete_tool_call")]
+    assert after[: len(history)] == history
+    assert all(m.get("content") not in NOTES.values() for m in after)
 
 
 def test_past_its_limit_the_setup_loop_ends_on_the_models_bad_reply(tmp_path: Path) -> None:
@@ -374,18 +471,27 @@ def test_past_its_limit_the_setup_loop_ends_on_the_models_bad_reply(tmp_path: Pa
 
 
 def test_the_proposal_asks_again_and_keeps_each_kind(tmp_path: Path) -> None:
+    """Each try again carries the last kind's note after the prompt, and the proposal keeps the
+    kinds noted (mqucifer/print-shop#505)."""
     part = _part(tmp_path)
-    tries: list[int] = []
+    tries: list[str] = []
+    broken = ["malformed_tool_call", "incomplete_tool_call"]
 
     def ask(system: str, user: str, shape: dict[str, Any]) -> dict[str, Any]:
-        tries.append(1)
-        if len(tries) < 3:
-            raise Malformed("incomplete_tool_call")
+        tries.append(user)
+        if broken:
+            raise Malformed(broken.pop(0))
         return {"reasoning": "r", "changes": [], "design_notes": [], "_call": {"seconds": 1.0}}
 
     made = propose_by_model(part.facts, part.skill, ask, "m")
     assert made.model == "m" and len(tries) == 3
-    assert made.call == {"seconds": 1.0, "malformed": ["incomplete_tool_call"] * 2}
+    assert made.call == {"seconds": 1.0,
+                         "malformed": ["malformed_tool_call", "incomplete_tool_call"],
+                         "noted": ["malformed_tool_call", "incomplete_tool_call"]}
+    asked, *again = tries
+    assert again == [f"{asked}\n\n{NOTES['malformed_tool_call']}",
+                     f"{asked}\n\n{NOTES['incomplete_tool_call']}"]
+    assert all(n not in asked for n in NOTES.values())
 
 
 def test_past_its_limit_the_proposal_says_the_models_reply_was_malformed(tmp_path: Path) -> None:
@@ -396,7 +502,8 @@ def test_past_its_limit_the_proposal_says_the_models_reply_was_malformed(tmp_pat
 
     made = propose_by_model(part.facts, part.skill, ask, "m", retries=1)
     assert made.model.startswith("malformed: ") and "2 times running" in made.model
-    assert made.call == {"malformed": ["malformed_tool_call"] * 2}
+    assert made.call == {"malformed": ["malformed_tool_call"] * 2,
+                         "noted": ["malformed_tool_call"]}
     text = render(_request(Proposal(model=made.model, call=made.call)))
     assert "the model's reply was malformed: " in " ".join(text.split())
     assert "unavailable" not in text

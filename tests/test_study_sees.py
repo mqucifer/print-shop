@@ -577,15 +577,19 @@ def test_a_model_that_fails_with_no_pictures_ends_as_before(part: StudyPart) -> 
 
 def test_a_broken_tool_call_is_asked_again_and_the_pictures_stay(part: StudyPart) -> None:
     """A turn the server refused for the model's broken tool call is the model's bad reply
-    (mqucifer/print-shop#501): asked again as it was, its pictures kept, and said by its kind."""
-    from print_shop.expert.malformed import Malformed  # noqa: PLC0415
+    (mqucifer/print-shop#501): asked again, its pictures kept, and said by its kind. Each try
+    again carries the note for the last one's kind after the history, and only that try does
+    (mqucifer/print-shop#505)."""
+    from print_shop.expert.malformed import NOTES, Malformed  # noqa: PLC0415
 
     part.picturing = Drawing()
     script = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
                    [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
     broken = [Malformed("incomplete_tool_call"), Malformed("malformed_tool_call")]
+    sent: list[list[dict[str, Any]]] = []
 
     def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        sent.append(list(messages))
         if broken:
             raise broken.pop(0)
         return script(messages, tools)
@@ -595,8 +599,14 @@ def test_a_broken_tool_call_is_asked_again_and_the_pictures_stay(part: StudyPart
     assert not result.pictures.startswith("the pictures were dropped")
     assert any(_images(m) for m in script.shown[0]), "the first turn still has its pictures"
     assert [c.result for c in result.calls if c.tool == "(model)"] == [
-        "malformed tool call: incomplete_tool_call, asked again",
-        "malformed tool call: malformed_tool_call, asked again"]
+        "malformed tool call: incomplete_tool_call, asked again with a note",
+        "malformed tool call: malformed_tool_call, asked again with a note"]
+    first, second, third, *later = sent
+    assert second == [*first, {"role": "user", "content": NOTES["incomplete_tool_call"]}]
+    assert third == [*first, {"role": "user", "content": NOTES["malformed_tool_call"]}]
+    notes = list(NOTES.values())  # a picture's content is a list, so not looked up by hash
+    assert later and all(m.get("content") not in notes for one in later for m in one), (
+        "the history never keeps a note")
 
 
 def test_past_its_limit_a_broken_tool_call_ends_the_study_as_the_models(part: StudyPart) -> None:

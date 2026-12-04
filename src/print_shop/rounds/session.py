@@ -32,7 +32,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed
+from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed, with_note
 from print_shop.rounds import cut_reasoning
 from print_shop.rounds.box import Gone
 from print_shop.rounds.send import OverWindow
@@ -1099,9 +1099,17 @@ class Session:
         if callable(keep):
             keep(self.events.parent / "streams" / f"{n}.jsonl")
         attempt = malformed = 0
+        # The kind of this call's last broken tool call, whose note each try after it carries,
+        # after the history and never in it (mqucifer/print-shop#505). A `call_retry` between
+        # keeps it: the model still hasn't been told, as the count isn't reset.
+        noted: str | None = None
         while True:
             try:
-                answer = self.send(body)
+                if noted is None:
+                    answer = self.send(body)
+                else:
+                    self._record("malformed_note", n=n, type=noted, malformed=malformed)
+                    answer = self.send({**body, "messages": with_note(self.messages, noted)})
                 break
             except Malformed as exc:
                 # The model's broken tool call, which the server refused: the same call is made
@@ -1116,6 +1124,7 @@ class Session:
                 if not again:
                     self.model_s += time.monotonic() - began
                     return {}, Ending("malformed_call", {"error": type(exc).__name__, **bad})
+                noted = exc.kind
             except Exception as exc:  # noqa: BLE001 - any failed call has a named ending
                 said: dict[str, Any] = {"error": type(exc).__name__, "attempts": attempt + 1}
                 status = None
