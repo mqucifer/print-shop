@@ -333,6 +333,9 @@ class Session:
     alias: str
     events: Path
     limits: Limits = field(default_factory=Limits)
+    # The reasoning effort each call's body sends, from the run's `--effort`
+    # (mqucifer/print-shop#509). None sends none, and the alias's goes.
+    effort: str | None = None
     stop_file: Path | None = None
     sleep: Callable[[float], None] = time.sleep
     messages: list[dict[str, Any]] = field(default_factory=list)
@@ -1090,6 +1093,10 @@ class Session:
             "tool_choice": "auto",
             "max_tokens": self.limits.max_tokens,
         }
+        if self.effort is not None:
+            # The run's own effort, which LiteLLM lets beat the alias's (mqucifer/print-shop#509).
+            # In the request's params, so `transcript.rebuild` and a replay send it too.
+            body["reasoning_effort"] = self.effort
         self._request(body)
         n = self.requests
         at = datetime.now(UTC)
@@ -1188,6 +1195,9 @@ class Session:
             finish=finish,
             message=message,
             usage=used,
+            # The effort the call went with where the run gave one; a call without it went with
+            # the alias's, as the run's `effort` event says (mqucifer/print-shop#509).
+            **({"effort": body["reasoning_effort"]} if "reasoning_effort" in body else {}),
             **({"runaway": runaway} if runaway else {}),
             **(
                 {"stream": answer["stream"]}

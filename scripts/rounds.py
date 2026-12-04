@@ -5,6 +5,7 @@ scripts/rounds.py start NAME --request FILE [--reference FILE]... [--right FILE]
                   [--trim-reasoning] [--start-lessons-chars N]    intake, then rounds; a right
                   [--assembly-run]                                answer is the scenario's ranges;
                   [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     the trim is an eval arm's, off;
+                  [--effort off|low|high|xhigh]
                                                                   the start's lessons fit N
                                                                   characters, 6000 unless given;
                                                                   an assembly run puts the given
@@ -12,9 +13,12 @@ scripts/rounds.py start NAME --request FILE [--reference FILE]... [--right FILE]
                                                                   glass lips are the request's
                                                                   rims by share, for `capture`,
                                                                   bare for every frame, or one
-                                                                  frame's as FRAME=...
+                                                                  frame's as FRAME=...; an
+                                                                  effort is sent in each call's
+                                                                  body, in place of the alias's
 scripts/rounds.py resume NAME [--note FILE] [--from WHO] [--reopen-needs] [--assembly-run]
-                  [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     go on after a stop
+                  [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     go on after a stop; an effort
+                  [--effort off|low|high|xhigh]                   holds from here on
 scripts/rounds.py resume NAME --approve --by WHO [--note FILE] [--study-limits FILE]
                                                                   a person's yes, a settings
                                                                   study queued of each part
@@ -40,10 +44,11 @@ scripts/rounds.py refined NAME                                      the latest p
 scripts/rounds.py proposal NAME ID --approve|--reject --by WHO [--note FILE]
 scripts/rounds.py scores NAME [--right FILE] [--ledger FILE] [--keep]   each round against the
                                   scenario's right answer: its distance, improvement and kind
-scripts/rounds.py replay NAME N [--times K] [--label L] [--out DIR] [CHANGE]   call N sent again
-                                  with one change: --skill NAME=FILE, --reply CALL.K=FILE,
-                                  --skills-card FILE, --lesson FILE, --replace OLD NEW or
-                                  --tool NAME=FILE; none is the control. Into
+scripts/rounds.py replay NAME N [--times K] [--label L] [--out DIR] [--effort E] [CHANGE]
+                                  call N sent again with one change: --skill NAME=FILE,
+                                  --reply CALL.K=FILE, --skills-card FILE, --lesson FILE,
+                                  --replace OLD NEW or --tool NAME=FILE; none is the control. An
+                                  effort sends it at that effort, its label saying so. Into
                                   ~/print-shop/replays/, never the run's folder
 
 scripts/rounds.py lessons [RUN] [--ledger FILE]                     what a run wrote, its evidence;
@@ -93,7 +98,7 @@ from print_shop.rounds.run import (
     summarise,
     what_next,
 )
-from print_shop.rounds.send import ALIAS, Sender
+from print_shop.rounds.send import ALIAS, EFFORTS, Sender
 from print_shop.rounds.session import TRIM_AT, TRIM_KEEP, Limits
 from print_shop.slicer.store import NoChoice
 
@@ -116,6 +121,12 @@ GLASS_LIPS = (
     "of its own. The harness's own `capture` reads each frame at its rule, and at capture's own "
     "least lip where it has none. Whoever starts the run or resumes it gives them, never the "
     "model; a resume's replace the ones before"
+)
+#: Said of `--effort`, at `start` and at `resume` (mqucifer/print-shop#509).
+EFFORT = (
+    "the reasoning effort sent in each call's body, in place of the alias's, which LiteLLM lets "
+    "it beat. The run's record says it. At a resume it holds from here on; with none, the run "
+    "goes on at whatever it had"
 )
 
 
@@ -440,7 +451,7 @@ def _replay(args: argparse.Namespace, folder: Path) -> int:
 
     done = replays.replay(
         folder, args.n, change, send, times=args.times, root=args.out, label=args.label,
-        commit=commit, public=host.REPOSITORY,
+        commit=commit, public=host.REPOSITORY, effort=args.effort,
     )
     print(json.dumps({"folder": done.folder, **done.summary()}, indent=1))
     return 0
@@ -482,6 +493,7 @@ def main() -> int:
         metavar=standing.LIPS_FORM,
         help=GLASS_LIPS,
     )
+    start.add_argument("--effort", choices=EFFORTS, help=EFFORT)
     resume = sub.add_parser("resume")
     resume.add_argument("name")
     resume.add_argument("--assembly-run", action="store_true", help=ASSEMBLY_RUN)
@@ -493,6 +505,7 @@ def main() -> int:
         metavar=standing.LIPS_FORM,
         help=GLASS_LIPS,
     )
+    resume.add_argument("--effort", choices=EFFORTS, help=EFFORT)
     resume.add_argument("--note", type=Path)
     resume.add_argument(
         "--from",
@@ -585,6 +598,12 @@ def main() -> int:
     again.add_argument("--lesson", help="FILE: a lesson added to the start's lessons")
     again.add_argument("--replace", nargs=2, metavar=("OLD", "NEW"), help="exact text, as files")
     again.add_argument("--tool", help="NAME=FILE: the tool's spec, as JSON, in the request's")
+    again.add_argument(
+        "--effort",
+        choices=EFFORTS,
+        help="the call sent at this reasoning effort, with the change or without it, its label "
+        "saying so (effort-high, or skill-effort-high)",
+    )
     taught = sub.add_parser("lessons")
     taught.add_argument("words", nargs="*", help="RUN, or a step: " + ", ".join(LESSON_ACTIONS))
     taught.add_argument("--ledger", type=Path, help="this ledger, not the one beside the runs")
@@ -642,6 +661,11 @@ def main() -> int:
             with only_session(args.out.expanduser()):
                 return _replay(args, folder)
         with only_session(root):
+            if args.command == "resume" and args.effort and (args.approve or args.close):
+                raise Refused(
+                    "--effort goes with a resume that goes on: an approval or a close sets none, "
+                    "and its after-action review goes at the run's own"
+                )
             if args.command == "resume" and args.approve:
                 note = args.note.read_text(encoding="utf-8") if args.note else ""
                 ending = Run.load(folder, _no_model).approve(args.by, note)
@@ -697,6 +721,7 @@ def main() -> int:
                     limits,
                     assembly_run=args.assembly_run,
                     glass_lips=args.glass_lips,
+                    effort=args.effort,
                 )
                 # Seen at the start, before the model's first call (mqucifer/print-shop#445).
                 print(run.state.toolset_line, flush=True)
@@ -718,6 +743,8 @@ def main() -> int:
                     run.mark_assembly_run(args.by or args.note_from)
                 if args.glass_lips:
                     run.set_glass_lips(args.glass_lips, args.by or args.note_from)
+                if args.effort:
+                    run.set_effort(args.effort, args.by or args.note_from)
                 if args.send_back:
                     told = run.send_back(args.by, note, args.reopen_needs, args.fresh)
                 else:

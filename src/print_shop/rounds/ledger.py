@@ -928,7 +928,8 @@ ADDED = (
     ("decisions", "superseded_by", "INTEGER"),
     ("decisions", "superseded_tweak", "INTEGER"),
     ("approvals", "tweak", "TEXT"),
-    # The reasoning effort the run's alias sends, read through LiteLLM, or `unknown`, and how.
+    # The reasoning effort the run's alias sends, read through LiteLLM, or `unknown`, and how; or
+    # the run's own `--effort`, the latest a resume gave (mqucifer/print-shop#509).
     ("runs", "reasoning_effort", "TEXT"),
     ("runs", "reasoning_effort_from", "TEXT"),
     # An assembly run's steps (mqucifer/print-shop#434).
@@ -1166,6 +1167,16 @@ class DesignLedger:
     def run_resumed(self, run: str) -> None:
         """It's going again, so it hasn't ended."""
         self.change("UPDATE runs SET ending=NULL, ending_said=NULL, ended_at=NULL WHERE run=?", run)
+
+    def run_effort(self, run: str, effort: str, said: str) -> None:
+        """A resume's `--effort`, the run's from here on (mqucifer/print-shop#509): its events
+        hold each one and the call it came at."""
+        self.change(
+            "UPDATE runs SET reasoning_effort=?, reasoning_effort_from=? WHERE run=?",
+            effort,
+            said,
+            run,
+        )
 
     def run_started(self, run: str, **facts: Any) -> None:
         with self._open() as db:
