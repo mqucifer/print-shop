@@ -488,6 +488,14 @@ def _bench_check(need: Need, check: dict[str, Any], wrong: list[str], shown: str
             "is checked by it: what it keeps shows where the load goes, and the part a run makes "
             "is read by `load` and the other checks"
         )
+    elif words[0] == "load" and any(w == "--judge" or w.startswith("--judge=") for w in words):
+        # A need judged on some parts only could pass with another failing: --judge is a
+        # settings study's, which reads its part beside stand-ins (mqucifer/print-shop#497).
+        wrong.append(
+            f"{shown}: `--judge` is a settings study's alone, judging the part it studies beside "
+            "stand-ins that have studies of their own. A run's need judges every part: leave "
+            "`--judge` out"
+        )
     verdicts = check.get("verdicts") or []
     if isinstance(verdicts, str):
         verdicts = [verdicts]

@@ -317,7 +317,9 @@ def test_the_solid_read_leaves_the_parts_print_out(tmp_path: Path) -> None:
         {"name": "post", "file": "post.step", "print": {"walls": 4}}]}))
     load = BenchLoad(tmp_path / "assembly.json", "bar", also=("twin",))
     job = load.solid_job(CASES[1], "-z", tmp_path / "solid")
-    assert job.args == ("load", "study-assembly.json", *CASES[1].args)
+    # It and its identical part are judged, `post` a stand-in (mqucifer/print-shop#497).
+    assert job.args == ("load", "study-assembly.json", *CASES[1].args, "--judge", "bar",
+                        "--judge", "twin")
     raw = json.loads((job.folder / "study-assembly.json").read_text())
     assert {p["name"]: (p.get("print"), p.get("layers")) for p in raw["parts"]} == {
         "bar": (None, "z"), "twin": (None, "z"), "post": ({"walls": 4}, None)}

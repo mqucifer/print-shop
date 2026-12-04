@@ -422,6 +422,9 @@ REPORTS: dict[str, tuple[str, ...]] = {
     ),
     # Joined parts under a weight, and each part against the bed (mqucifer/print-shop#156).
     "load": (
+        # With --judge, each stand-in's own reason against OK, said beside the verdict and never
+        # judged (mqucifer/print-shop#497).
+        "beside",
         "coarse_mesh_mm",
         # The parts whose verdict rests on the corner rule, a sharp inside corner's figure
         # judged against its limit times its factor (mqucifer/print-shop#407).
@@ -430,6 +433,8 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "force_n",
         "held",
         "joints",
+        # With --judge, the parts the verdict is (mqucifer/print-shop#497).
+        "judged",
         # The part the assembly is lifted by, where that's the load case
         # (mqucifer/print-shop#170).
         "lift",
@@ -1196,6 +1201,10 @@ SHAPES: dict[str, dict[str, Any]] = {
         "lift": TEXT,
         # The parts whose verdict rests on the corner rule (mqucifer/print-shop#407).
         "corner_rule": Rows(TEXT),
+        # With --judge, the parts the verdict is, and each stand-in's own reason against OK,
+        # said beside it and never judged (mqucifer/print-shop#497).
+        "judged": Rows(TEXT),
+        "beside": Rows(Row({"parts": Rows(TEXT), "verdict": TEXT, "why": TEXT})),
         "loads": Rows(
             Row(
                 {

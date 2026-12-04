@@ -236,7 +236,8 @@ def test_a_studys_load_is_a_job_whose_folder_holds_every_file_it_reads(
                                                     CASES[0], tmp_path / "c1" / "standing")
     assert record == {"verdict": "OK"}
     (job,) = given
-    assert job.args == ("load", "study-assembly.json", *CASES[0].args)
+    # The part is the one judged, every other a stand-in (mqucifer/print-shop#497).
+    assert job.args == ("load", "study-assembly.json", *CASES[0].args, "--judge", "bar")
     assert set(job.files) == {"study-assembly.json", "bar.step"}
     assert job.memory == "3g"
 

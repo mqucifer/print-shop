@@ -558,7 +558,8 @@ def test_load_reads_a_copy_of_the_assembly_with_the_part_as_sliced(
     record = BenchLoad(folder / "assembly.json", "bar")(candidate, sliced, CASES[0],
                                                          tmp_path / "out")
     assert record == {"verdict": "OK", "numbers": {}}
-    assert asked == [["load", "study-assembly.json", "--weight", "20", "--at", "75,10,10"]]
+    assert asked == [["load", "study-assembly.json", "--weight", "20", "--at", "75,10,10",
+                      "--judge", "bar"]]
     work = tmp_path / "out" / "load"
     copy = json.loads((work / "study-assembly.json").read_text())
     bar_part = next(p for p in copy["parts"] if p["name"] == "bar")
