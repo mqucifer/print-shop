@@ -94,6 +94,15 @@ judged, on both. The held faces' reaction, which CalculiX prints, against the we
 for a joint with every held face on one side of it, statics: what crosses it is the load beyond
 it, whatever the mesh. Two readings of one figure on opposite sides of its limit are `DISAGREE`.
 
+**Judged, and stand-ins** (`--judge PART`, mqucifer/print-shop#497): every part is judged
+unless `--judge` names some. Then the verdict is theirs alone, and every joint any of them is
+in: each other part is a stand-in, there to hold and load them as the assembly does, read and
+said as ever but never judged. What would have been a stand-in's `DISAGREE`, `FAIL`, `NO ANSWER`
+or `UNREAD`, a joint's between stand-ins alone too, is said beside the verdict as a note naming
+it and in `numbers.beside`; a stand-in failing beyond doubt is a note for its own study. What
+isn't a part's or a joint's own, a whole's two passes disagreeing on a joint's force, stays
+judged. A judged part's verdict is as it would be without `--judge`.
+
 **A part as printed** (mqucifer/print-shop#337, `as_printed.py` and `infill.py`): a part the
 assembly file gives a `print` is a solid skin, its walls and shells, round an infill core, each
 core fused into the body so the mesh has a face where it meets its skin. A core's stiffness is
@@ -5646,13 +5655,14 @@ def worst_unrefined(fine: dict[str, Any], coarse: dict[str, Any], places: list[R
     return found
 
 
-def worst_unread(read: dict[str, Any]) -> list[str]:
+def worst_unread(read: dict[str, Any], parts: set[str] | None = None) -> list[str]:
     """Each core whose worst moved past every place meshed again after one more read round it
-    (`worst_moved`), in words, with where: its verdict is NO ANSWER, never OK."""
+    (`worst_moved`), in words, with where: its verdict is NO ANSWER, never OK. Of `parts` only,
+    where given (mqucifer/print-shop#497)."""
     return [f"the part {name}'s core in {core.get('cell')} has its worst {one['reading']} at "
             f"{_xyz(one['at'])} in {one['mesh_mm']:g} mm elements, past every place meshed "
             "again"
-            for name, part in read.get("parts", {}).items()
+            for name, part in read.get("parts", {}).items() if parts is None or name in parts
             for core in part.get("cores") or [] for one in core.get("worst_moved") or ()]
 
 
@@ -5704,6 +5714,9 @@ def _run(
         raise NoAnswer(
             f"--lift {args.lift}: the parts are {', '.join(p.name for p in assembly.parts)}"
         )
+    # The parts the verdict is, every other a stand-in (mqucifer/print-shop#497).
+    judge = getattr(args, "judge", None)
+    judged = judged_parts(assembly, judge)
     stiff = {(p.material.modulus_mpa, p.material.poisson) for p in assembly.parts}
     if len(stiff) > 1:
         raise NoAnswer("parts of different stiffness aren't solved together yet: one material")
@@ -5895,16 +5908,19 @@ def _run(
     # The parts whose verdict rests on the corner rule (mqucifer/print-shop#407).
     cornered: list[str] = []
     lines, seconds_said = len(report.facts), len(report.second_check)
+    # Whose each reason is, for a read that judges some parts only (mqucifer/print-shop#497).
+    whose = Whose()
     _parts(
         report, fine, coarse, fails, apart, 0.0 if two_pass is None else load_parts.BAND,
-        cornered,
+        cornered, whose,
     )
     if cornered:
         report.numbers["corner_rule"] = cornered
     if two_pass is not None:
         _tag(report, lines, seconds_said, "pass 2, on its own: ", ("the part ",))
         lines, seconds_said = len(report.facts), len(report.second_check)
-    _joints(assembly, args, report, fine, coarse, fails, apart, (ways, placed, catches, plays))
+    _joints(assembly, args, report, fine, coarse, fails, apart, (ways, placed, catches, plays),
+            whose)
     unread = [n for n, j in report.numbers["joints"].items() if j.get("insert_unread")]
     glued = [n for n, j in report.numbers["joints"].items() if j.get("glue_unread")]
     report.numbers["loads"] = fine["loads"]
@@ -6009,6 +6025,14 @@ def _run(
             "piece while it holds: walls and infill, creep, a joint that opens and the parts' "
             "own weight aren't in it"
         )
+    # A stand-in's own reasons said beside the verdict, never judged; each joint's between
+    # stand-ins alone too (mqucifer/print-shop#497). Every part is judged without --judge.
+    own = judged_reasons(assembly, judged, whose, fine, apart, fails, unread, glued)
+    apart, fails, moved, unread, glued, aside = (own.apart, own.fails, own.moved, own.unread,
+                                                 own.glued, own.beside)
+    stand_ins = [p.name for p in assembly.parts if p.name not in judged]
+    if judge:
+        beside_said(report, aside, judged)
     if apart:
         report.verdict(
             "DISAGREE",
@@ -6019,7 +6043,7 @@ def _run(
         )
     elif fails:
         report.verdict("FAIL", "; and ".join(fails))
-    elif moved := worst_unread(fine):
+    elif moved:
         # Its worst past every place meshed again, after one more read round it: in doubt,
         # unresolved, so never OK (the operator on mqucifer/print-shop#481).
         report.verdict(
@@ -6055,10 +6079,12 @@ def _run(
             "UNREAD", "; and ".join(why) + ". Everything else read is within its limit"
         )
     else:
-        # Every part's, and where it's printed its skin's and each core's
+        # Every judged part's, and where it's printed its skin's and each core's
         # (mqucifer/print-shop#337).
         across = []
         for name, one in fine["parts"].items():
+            if name not in judged:
+                continue
             across.append((name + ("'s skin" if one.get("printed") else ""), one))
             across += [(f"{name}'s core in {c['cell']}", c) for c in one.get("cores", [])]
         worst = max(across, key=lambda p: p[1]["across_layers_pct"])
@@ -6067,16 +6093,23 @@ def _run(
             if args.lift is not None
             else f"under {args.weight:g} kg"
         )
-        rule = (f", {', '.join(cornered)} by the corner rule, at an inside corner within "
+        ruled = [n for n in cornered if n in judged]
+        rule = (f", {', '.join(ruled)} by the corner rule, at an inside corner within "
                 f"{CORNER_FACTOR:g} times its limit there (mqucifer/print-shop#407: round it),"
-                if cornered else "")
+                if ruled else "")
+        whom = (f"every part judged, {', '.join(sorted(judged))}, is" if stand_ins
+                else "every part is")
         report.verdict(
             "OK",
-            f"{under} every part is within its material's limits{rule} and every "
-            f"joint holds: the most across any part's layers is "
+            f"{under} {whom} within its material's limits{rule} and every "
+            f"joint {'any judged part is in ' if stand_ins else ''}holds: the most across any "
+            f"{'judged ' if stand_ins else ''}part's layers is "
             f"{worst[1]['across_layers_pct']:.3f}%, in {worst[0]}, and "
             + ("what hangs" if args.lift is not None else "the loaded place")
-            + f" moves {moves_most:.3f} mm",
+            + f" moves {moves_most:.3f} mm"
+            + (f"; each stand-in's own reason is said beside it, never judged: "
+               f"{', '.join(sorted({n for one in aside for n in one['parts']}))}"
+               if aside else ""),
         )
 
 
@@ -6252,6 +6285,115 @@ def _share(value: float, against: float) -> str:
     return f"{100 * abs(value - against) / abs(against):.1f}%" if abs(against) > 1e-12 else "n/a"
 
 
+@dataclasses.dataclass
+class Whose:
+    """Whose each of a read's reasons is, by its place in its `apart` or its `fails`: the parts a
+    part's own figure, or a joint's, is of (mqucifer/print-shop#497). A reason not named here is
+    no one part's, and is judged whoever is."""
+
+    apart: dict[int, tuple[str, ...]] = dataclasses.field(default_factory=dict)
+    fails: dict[int, tuple[str, ...]] = dataclasses.field(default_factory=dict)
+
+    def since(self, names: tuple[str, ...], first_apart: int, first_fail: int,
+              apart: list[str], fails: list[str]) -> None:
+        """Each reason in `apart` from `first_apart` on, and in `fails` from `first_fail`,
+        named as `names`'s."""
+        self.apart.update(dict.fromkeys(range(first_apart, len(apart)), names))
+        self.fails.update(dict.fromkeys(range(first_fail, len(fails)), names))
+
+
+#: What a stand-in's own verdict would have been, in words, as `beside` says it.
+BESIDE_SAID = {
+    "DISAGREE": "its reads disagree, DISAGREE, its own",
+    "FAIL": "it fails beyond doubt: a note for its own study, never this read's verdict",
+    "NO ANSWER": "it's in doubt, NO ANSWER, its own",
+    "UNREAD": "what holds it isn't read, UNREAD, its own",
+}
+
+
+def judged_parts(assembly: Assembly, judge: list[str] | None) -> set[str]:
+    """The parts whose figures the verdict is (`--judge`, mqucifer/print-shop#497): every part
+    unless some are named.
+
+    Raises:
+        NoAnswer: Naming one that isn't a part of it.
+    """
+    names = [p.name for p in assembly.parts]
+    if not judge:
+        return set(names)
+    if unknown := [n for n in judge if n not in names]:
+        raise NoAnswer(f"--judge {', '.join(unknown)}: the parts are {', '.join(names)}")
+    return set(judge)
+
+
+def beside(reasons: list[str], whose: dict[int, tuple[str, ...]], judged: set[str],
+           verdict: str, found: list[dict[str, Any]]) -> list[str]:
+    """`reasons` the judged parts', each stand-in's put in `found` (mqucifer/print-shop#497):
+    one is a stand-in's where it's named as of parts none of which is judged. Never one that's
+    no part's own, nor a joint any judged part is in."""
+    own = []
+    for at, reason in enumerate(reasons):
+        names = whose.get(at)
+        if names and not set(names) & judged:
+            found.append({"parts": list(names), "verdict": verdict, "why": reason})
+        else:
+            own.append(reason)
+    return own
+
+
+@dataclasses.dataclass
+class Reasons:
+    """A read's reasons against OK, the judged parts' own, in the order its verdict weighs
+    them: its two meshes either side of a limit, a figure over one, a core's worst past every
+    place meshed again, each bolted joint whose insert has no figure and each glued joint that
+    carries load; and each stand-in's, said beside it (mqucifer/print-shop#497)."""
+
+    apart: list[str]
+    fails: list[str]
+    moved: list[str]
+    unread: list[str]
+    glued: list[str]
+    beside: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+
+def judged_reasons(assembly: Assembly, judged: set[str], whose: Whose, fine: dict[str, Any],
+                   apart: list[str], fails: list[str], unread: list[str],
+                   glued: list[str]) -> Reasons:
+    """The read's reasons, the judged parts' own and each stand-in's apart
+    (mqucifer/print-shop#497): a part's own, and a joint's between stand-ins alone, is a
+    stand-in's; one that's no part's own, and a joint any judged part is in, is judged."""
+    found: list[dict[str, Any]] = []
+    own_apart = beside(apart, whose.apart, judged, "DISAGREE", found)
+    own_fails = beside(fails, whose.fails, judged, "FAIL", found)
+    found += [{"parts": [p.name], "verdict": "NO ANSWER", "why": why}
+              for p in assembly.parts if p.name not in judged
+              for why in worst_unread(fine, {p.name})]
+    between = {j.name: list(j.between) for j in assembly.joints}
+    stood = {n for n, parts in between.items() if not set(parts) & judged}
+    found += [{"parts": between[n], "verdict": "UNREAD",
+               "why": f"the joint {n}'s " + ("insert has no pull-out figure" if n in unread
+                                             else "glue carries load, and no glue line has one")}
+              for n in [*unread, *glued] if n in stood]
+    return Reasons(own_apart, own_fails, worst_unread(fine, judged),
+                   [n for n in unread if n not in stood], [n for n in glued if n not in stood],
+                   found)
+
+
+def beside_said(report: Report, found: list[dict[str, Any]], judged: set[str]) -> None:
+    """Each stand-in's reason said beside the verdict, a note naming it, and kept in
+    `numbers.beside`; the judged parts in `numbers.judged`, where any part is a stand-in."""
+    report.numbers["judged"] = sorted(judged)
+    report.numbers["beside"] = found
+    whom = f"{', '.join(sorted(judged))} {'is' if len(judged) == 1 else 'are'}"
+    for one in found:
+        names = one["parts"]
+        who = f"{' and '.join(names)} {'is' if len(names) == 1 else 'are'}"
+        report.note(
+            f"said beside the verdict, never judged: {who} a stand-in here, as only {whom} "
+            f"judged, and {BESIDE_SAID[one['verdict']]}: {one['why']}"
+        )
+
+
 def _parts(
     report: Report,
     fine: dict[str, Any],
@@ -6260,16 +6402,18 @@ def _parts(
     apart: list[str],
     band: float = 0.0,
     cornered: list[str] | None = None,
+    whose: Whose | None = None,
 ) -> None:
     """Each part against its material: pulled across its layers, and stretched any way. In
     two passes (mqucifer/print-shop#301), a strain within `band` of its share below its limit
     is either side of it. A printed part's skin and cores at a sharp inside corner by the corner
     rule (`_corner_judged`, mqucifer/print-shop#407), each part whose verdict rests on it named
-    in `cornered`."""
+    in `cornered`. Each reason, where `whose` is given, named as its part's."""
     cornered = [] if cornered is None else cornered
+    whose = Whose() if whose is None else whose
     report.numbers["parts"] = fine["parts"]
     for name, one in fine["parts"].items():
-        failed = len(fails)
+        failed, disagreed = len(fails), len(apart)
         other = coarse["parts"][name]
         one["coarse_across_layers_pct"] = other["across_layers_pct"]
         one["coarse_stretch_pct"] = other["stretch_pct"]
@@ -6333,6 +6477,7 @@ def _parts(
         # A part that fails anyway, at its corner or away from it, doesn't rest on the rule.
         if len(fails) > failed and name in cornered:
             cornered.remove(name)
+        whose.since((name,), disagreed, failed, apart, fails)
 
 
 def _core(
@@ -6503,15 +6648,20 @@ def _joints(
     through: tuple[
         dict[str, list[dict[str, Any]]], list[Any], dict[str, Any], dict[str, list[dict[str, Any]]]
     ],
+    whose: Whose | None = None,
 ) -> None:
-    """Each joint's force, and whether what holds it can."""
+    """Each joint's force, and whether what holds it can: each reason, where `whose` is given,
+    named as its parts'."""
     saved: dict[str, Any] = {}
+    whose = Whose() if whose is None else whose
     for joint in assembly.joints:
+        disagreed, failed = len(apart), len(fails)
         with step(
             f"judging the joint {joint.name}, {joint.kind}, between {' and '.join(joint.between)}"
         ):
             saved[joint.name] = _joint(assembly, joint, args, report, fine, coarse, fails, apart,
                                        through)  # fmt: skip
+        whose.since(tuple(joint.between), disagreed, failed, apart, fails)
     report.numbers["joints"] = saved
 
 

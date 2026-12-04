@@ -851,6 +851,14 @@ def parser() -> Parser:
         "--toward the way down",
     )
     load.add_argument(
+        "--judge",
+        action="append",
+        metavar="PART",
+        help="a part the verdict is, given once for each (mqucifer/print-shop#497): with it, "
+        "every other part is a stand-in, read and said as ever but never judged, its own "
+        "DISAGREE or FAIL a note beside the verdict. Every part is judged unless given",
+    )
+    load.add_argument(
         "--toward",
         type=_way,
         default="-z",

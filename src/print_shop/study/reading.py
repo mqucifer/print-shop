@@ -26,6 +26,14 @@ printer yet (mqucifer/print-shop#340); below the density they reach, provisional
 model has a row there (`infill.BELOW`, mqucifer/print-shop#473), and checked by none where it
 hasn't. What `load` solves again round a joint is read solid, stronger than printed, and the
 reply says so.
+
+**Its verdict is the part's own** (mqucifer/print-shop#497): `load` judges the part and each
+identical part that shares its study (`--judge`, mqucifer/print-shop#384), and every other part
+of the assembly is a stand-in, there to hold and load it as the assembly does, with a study of
+its own. A stand-in's figures are read and said beside the part's (`CaseRead.stand_ins`), never
+judged; a stand-in's DISAGREE, or its failing beyond doubt, is said as its own
+(`CaseRead.beside`), a note for its own study, and never rules the candidate out. The part's own
+DISAGREE is judged as ever.
 """
 
 from __future__ import annotations
@@ -254,6 +262,12 @@ class CaseRead:
     #: Where its `load` dumped core, as its record keeps it: its exit, signal, step, innermost
     #: frame and stack (`host.Crash`, mqucifer/print-shop#488); None where it didn't.
     crash: dict[str, Any] | None = None
+    #: The stand-ins' figures, each other part's in the assembly and each joint between them
+    #: alone, said beside its own and never judged: no share of them is its verdict, its worst
+    #: or its margin. And each stand-in's own reason against OK, as `load` said it beside the
+    #: verdict, named as the stand-in's (mqucifer/print-shop#497).
+    stand_ins: list[Figure] = field(default_factory=list)
+    beside: list[str] = field(default_factory=list)
 
     def where_said(self) -> str:
         """Where it was read, the most its container held of its memory, and how long it took:
@@ -285,6 +299,7 @@ class CaseRead:
                 "seconds": self.seconds, "host": self.host, "reused": self.reused,
                 "memory_mb": self.memory_mb, "peak_mb": self.peak_mb, "offered": self.offered,
                 "elements": self.elements, "cornered": self.cornered,
+                "stand_ins": [f.plain() for f in self.stand_ins], "beside": self.beside,
                 **({"crash": self.crash} if self.crash is not None else {})}
 
 
@@ -582,40 +597,76 @@ def figures(record: dict[str, Any], part: str, case: Case,
                     crash=record["crash"] if isinstance(record.get("crash"), dict) else None)
     names = (part, *also)
     read.cornered = [str(n) for n in numbers.get("corner_rule") or () if n in names]
+    parts = numbers.get("parts") or {}
     for each in names:
-        one = (numbers.get("parts") or {}).get(each)
-        if not isinstance(one, dict):
-            continue
-        whose = "its" if each == part else f"{each}'s"
-        printed = bool(one.get("printed"))
-        # The skin's figures rest on the core's stiffness too: what it carries is what the core
-        # doesn't. So a core no test checks leaves the skin's unchecked too, and a provisional
-        # core leaves them provisional (mqucifer/print-shop#473).
-        cores = one.get("cores") or ()
-        loose = any(bool(c.get("unchecked")) for c in cores)
-        read.figures += _strains(
-            one, f"{whose} skin" if printed else
-            ("the part (read solid)" if each == part else f"{each} (read solid)"),
-            printed, loose, kind="skin" if printed else "solid", name=each,
-            provisional=any(bool(c.get("provisional")) for c in cores))
-        for core in cores:
-            cell = str(core.get("cell", "the part"))
-            read.figures += _strains(core, f"{whose} core in {cell}", True,
-                                     bool(core.get("unchecked")), kind="core", cell=cell,
-                                     name=each, provisional=bool(core.get("provisional")))
+        read.figures += _part_figures(parts.get(each), each, part)
+    # Every other part is a stand-in, holding and loading it as the assembly does: its figures
+    # are said beside it, never judged (mqucifer/print-shop#497).
+    for each in parts:
+        if each not in names:
+            read.stand_ins += _part_figures(parts.get(each), str(each), part)
     for name, joint in (numbers.get("joints") or {}).items():
-        if not set(names) & set(str(name).split("+")) or not isinstance(joint, dict):
+        if not isinstance(joint, dict):
             continue
         share = _joint_share(joint)
         if share is not None:
             gives = joint.get("gives_first") or joint.get("holds_from") or "its nearest figure"
-            read.figures.append(Figure(f"joint {name}, {gives}", round(100 * share, 2), 100.0,
-                                       "%", share, joint=True, kind="joint", name=str(name)))
+            found = Figure(f"joint {name}, {gives}", round(100 * share, 2), 100.0, "%", share,
+                           joint=True, kind="joint", name=str(name))
+            # A joint it's in is its own; one between stand-ins alone is theirs.
+            (read.figures if set(names) & set(str(name).split("+"))
+             else read.stand_ins).append(found)
     if case.number:
         read.figures.append(_need(record, case))
+    read.beside = [_beside_said(one) for one in numbers.get("beside") or ()
+                   if isinstance(one, dict)]
     read.notes = [str(n) for n in record.get("notes") or ()
-                  if any(each in str(n) for each in names) or "infill" in str(n)]
+                  if (any(each in str(n) for each in names) or "infill" in str(n))
+                  and not str(n).startswith(BESIDE)]
     return read
+
+
+#: How `load` starts a stand-in's note (`load.beside_said`): said as the stand-in's, apart.
+BESIDE = "said beside the verdict, never judged"
+
+
+def _beside_said(one: dict[str, Any]) -> str:
+    """A stand-in's own reason, as `load` keeps it in `numbers.beside`, in words naming it: a
+    failure beyond doubt a note for its own study (mqucifer/print-shop#497)."""
+    names = [str(n) for n in one.get("parts") or ()]
+    who = " and ".join(names) or "a stand-in"
+    verdict = str(one.get("verdict", ""))
+    why = str(one.get("why", ""))
+    if verdict == "FAIL":
+        return (f"{who}, a stand-in here, fails beyond doubt: {why}. A note for "
+                f"{'its' if len(names) == 1 else 'their'} own study; it doesn't rule this "
+                "candidate out")
+    return f"{who}, a stand-in here, {verdict}, {'its' if len(names) == 1 else 'their'} own: {why}"
+
+
+def _part_figures(one: Any, each: str, part: str) -> list[Figure]:
+    """One part's figures in a reply, its skin's, or the part's read solid, and each core's,
+    each against its limit, named as `part`'s own or as `each`'s."""
+    if not isinstance(one, dict):
+        return []
+    whose = "its" if each == part else f"{each}'s"
+    printed = bool(one.get("printed"))
+    # The skin's figures rest on the core's stiffness too: what it carries is what the core
+    # doesn't. So a core no test checks leaves the skin's unchecked too, and a provisional
+    # core leaves them provisional (mqucifer/print-shop#473).
+    cores = one.get("cores") or ()
+    loose = any(bool(c.get("unchecked")) for c in cores)
+    found = _strains(
+        one, f"{whose} skin" if printed else
+        ("the part (read solid)" if each == part else f"{each} (read solid)"),
+        printed, loose, kind="skin" if printed else "solid", name=each,
+        provisional=any(bool(c.get("provisional")) for c in cores))
+    for core in cores:
+        cell = str(core.get("cell", "the part"))
+        found += _strains(core, f"{whose} core in {cell}", True,
+                          bool(core.get("unchecked")), kind="core", cell=cell,
+                          name=each, provisional=bool(core.get("provisional")))
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -752,6 +803,13 @@ class BenchLoad:
                     part["layers"] = layers
         return json.dumps(raw, indent=1), files
 
+    def command(self, case: Case) -> list[str]:
+        """`load`'s words under one case: the study's assembly, the case's own, and the part and
+        each of `also` as the parts it judges (`--judge`, mqucifer/print-shop#497). Every other
+        part is a stand-in, its figures said beside the verdict and never judged."""
+        judge = [word for name in (self.part, *self.also) for word in ("--judge", name)]
+        return ["load", "study-assembly.json", *case.args, *judge]
+
     def job(self, candidate: Candidate, sliced: Sliced, case: Case, out: Path) -> BenchJob:
         """The `load` of one candidate under one case, as a job over its files in `out/load`."""
         work = out / "load"
@@ -764,7 +822,7 @@ class BenchLoad:
                 shutil.copy2(source, target)
         name = "study-assembly.json"
         (work / name).write_text(text)
-        return BenchJob.of(["load", name, *case.args], work, [name, *files])
+        return BenchJob.of(self.command(case), work, [name, *files])
 
     def made_by(self) -> str | None:
         """The bench's image by its ID and its code's commit, as a reply is read by, read again
@@ -786,7 +844,7 @@ class BenchLoad:
             return None
         text, files = self._inputs(candidate, sliced)
         digest = hashlib.sha256()
-        for part in (made_by, shlex.join(["load", "study-assembly.json", *case.args]), text):
+        for part in (made_by, shlex.join(self.command(case)), text):
             digest.update(part.encode() + b"\0")
         for name in sorted(files):
             try:
@@ -818,7 +876,7 @@ class BenchLoad:
                 shutil.copy2(source, target)
         name = "study-assembly.json"
         (work / name).write_text(json.dumps(raw, indent=1))
-        return BenchJob.of(["load", name, *case.args], work, [name, *files])
+        return BenchJob.of(self.command(case), work, [name, *files])
 
     def solid(self, case: Case, up: str, out: Path) -> dict[str, Any]:
         """The part read solid under one case: `load`'s saved record (`solid_job`)."""

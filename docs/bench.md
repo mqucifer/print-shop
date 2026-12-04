@@ -463,6 +463,7 @@ A second check has to ask the same question as the first, or it only makes noise
 | Does each washer sit whole on its seat, on a face, in a counterbore or on a slot's floor? | `fit-bed assembly.json`, `washers.NAME` |
 | Does a split leg's dovetail hold with no glue counted: which way does the load drive its tail, and what holds it? | `load`'s reply, `joints.NAME.drive_n`, `faces` and `latch` |
 | Lifted by its top, does anything drop off? | `load assembly.json --lift top` |
+| Do these parts hold, the others only standing in to hold and load them? | `load assembly.json ... --judge top`: the verdict is `top`'s, and each joint it's in; every other part's own `DISAGREE` or `FAIL` is a note beside it and in `numbers.beside`, never judged (mqucifer/print-shop#497) |
 | Can a dovetail be put together the way the file says, and does its latch bend far enough to get on? | `load`'s reply, `ways_in.NAME`, read before anything is solved (mqucifer/print-shop#184 and mqucifer/print-shop#185); `clearance SOCKET TAIL --slide <way>`, `fit-on` and `bend` read the same by hand |
 
 ### The assembly file

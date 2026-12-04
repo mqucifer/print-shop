@@ -300,6 +300,8 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
                    "each candidate's reading.")
     elif not cases:
         out.append("No load cases: it was studied for time, grams and finish only.")
+    if any(c.get("stand_ins") or c.get("beside") for c in cases):
+        out += [OWN_AND_STAND_INS, ""]
     for case in cases:
         figures = [_figure(f) for f in case.get("figures", ())]
         worst = max(figures, key=lambda f: f.share, default=None)
@@ -311,6 +313,13 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
                    + (f", its worst figure {worst.said()}" if worst is not None else "")
                    + (f" ({case['why']})" if case.get("why") and case["verdict"] != "OK"
                       else ""))
+        # The stand-ins' beside it, never judged (mqucifer/print-shop#497).
+        theirs = max((_figure(f) for f in case.get("stand_ins") or ()),
+                     key=lambda f: f.share, default=None)
+        if theirs is not None:
+            out.append(f"  - beside it, a stand-in's worst figure, never judged: "
+                       f"{theirs.said()}")
+        out += [f"  - beside it: {said}" for said in case.get("beside") or ()]
     out += ["", "## What was tried", ""]
     for reading in plain.get("readings", ()):
         name = reading["candidate"]["name"]
@@ -322,6 +331,14 @@ def readme(plain: dict[str, Any], study_id: str, study: Path, kept: dict[str, An
     return "\n".join(out) + "\n"
 
 
+#: What the README says of whose figures it shows, where any case has a stand-in's
+#: (mqucifer/print-shop#497).
+OWN_AND_STAND_INS = (
+    "Each verdict and its worst figure are the part's own, and its identical parts' that share "
+    "its study: its settings are what the study chose. The other parts of its assembly are "
+    "stand-ins, there to hold and load it as the assembly does, each with a study of its own: "
+    "their figures are said beside it, never judged, and a stand-in that disagrees or fails is "
+    "named as itself, a note for its own study, never a reason against these settings.")
 #: The verdict of a read that ran and gave no answer, `load`'s own; and the solid pass's for a
 #: case no host took, never run.
 NO_ANSWER, NOT_READ = "NO ANSWER", "NOT READ"

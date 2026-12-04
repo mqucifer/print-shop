@@ -843,6 +843,13 @@ def reading_said(reading: Reading, base: Reading | None, most: int = 3) -> list[
             f", {case.why[:300]}" if case.verdict not in ("OK", "FAIL") else "")
             + (f" (read before: {case.reused}, so not read again)" if case.reused else ""))
         lines += [f"    {f.said()}; {margin_said(f.margin)}" for f in worst]
+        # A stand-in's worst and its own reasons, beside the part's, never judged
+        # (mqucifer/print-shop#497).
+        theirs = max(case.stand_ins, key=lambda f: f.share, default=None)
+        if theirs is not None:
+            lines.append(f"    beside it, a stand-in's, never judged: {theirs.said()}; "
+                         f"{margin_said(theirs.margin)}")
+        lines += [f"    beside it: {said}"[:600] for said in case.beside]
     if reading.sliced is not None:
         lines += [f"  {line}" for line in reading.sliced.band_said()]
         lines += [f"  not read from the layers, so load takes it as asked: {line}"
