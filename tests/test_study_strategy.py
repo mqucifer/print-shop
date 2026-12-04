@@ -166,20 +166,20 @@ def narrowing(first: dict[str, Any], lighter: dict[str, Any]) -> Callable[..., d
                     messages[1]["content"])
         if not done["first"]:
             done["first"] = True
-            steps = [call("read", {"why": "past what gives first", "settings": first}),
+            steps = [call("read", {"reason": "past what gives first", **first}),
                      call("wait", {})]
         elif (step := STEP.search(said)) is not None:
             value = float(step.group(2))
-            steps = [call("read", {"why": "halving it", "settings": {
-                step.group(1): int(value) if step.group(1) != "infill" else value}}),
+            steps = [call("read", {"reason": "halving it", 
+                step.group(1): int(value) if step.group(1) != "infill" else value}),
                 call("wait", {})]
         elif not done["lighter"]:
             done["lighter"] = True
-            steps = [call("read", {"why": "lighter where it has margin", "settings": lighter}),
+            steps = [call("read", {"reason": "lighter where it has margin", **lighter}),
                      call("wait", {})]
         else:
             best = BEST.search(said)
-            steps = [call("recommend", {"candidate": best.group(1) if best else "none",
+            steps = [call("recommend", {"recommended": best.group(1) if best else "none",
                                         "reason": "the lightest that passes"})]
         return {"content": "", "tool_calls": steps}
 
@@ -337,14 +337,14 @@ def test_a_candidate_making_stronger_what_doesnt_give_first_is_refused(
     loading, sliced = _with(part, skin=0.6, core=20.0)
     elsewhere = {"box": [[60, 0, 0], [80, 20, 10]], "infill": 40}
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 4}}),
-        ("read", {"why": "a region away from it", "regions": [elsewhere]}),
-        ("read", {"why": "a turn", "turn": list(AXIS_ALIGNED[1])}),
-        ("read", {"why": "denser, fewer walls", "settings": {"infill": 30, "walls": 1}}),
-        ("read", {"why": "a region at it", "regions": [
+        ("read", {"reason": "more walls", "walls": 4}),
+        ("read", {"reason": "a region away from it", "regions": [elsewhere]}),
+        ("read", {"reason": "a turn", "turn": list(AXIS_ALIGNED[1])}),
+        ("read", {"reason": "denser, fewer walls", "infill": 30, "walls": 1}),
+        ("read", {"reason": "a region at it", "regions": [
             {"box": [[30, 0, 0], [50, 20, 10]], "infill": 40}]}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "lighter and passes"}),
+        ("recommend", {"recommended": "c1", "reason": "lighter and passes"}),
     )), part)
     refused = _refused(result)
     assert len(refused) == 3
@@ -364,12 +364,12 @@ def test_a_joint_is_targeted_by_a_region_round_it_and_a_turn_only_where_allowed(
     part: StudyPart,
 ) -> None:
     _with(part, skin=4.4, core=3.0, across_hole=True)
-    ring = {"joints": ["bar+post-bolt-1"], "margin": 4, "walls": 3}
+    ring = {"joints": ["bar+post-bolt-1"], "depth": 4, "walls": 3}
     script = Script(
-        ("read", {"why": "a ring round the hole", "regions": [ring]}),
-        ("read", {"why": "turned on its side", "turn": list(AXIS_ALIGNED[2])}),
+        ("read", {"reason": "a ring round the hole", "regions": [ring]}),
+        ("read", {"reason": "turned on its side", "turn": list(AXIS_ALIGNED[2])}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "none", "reason": "none passes"}))
+        ("recommend", {"recommended": "none", "reason": "none passes"}))
     result = run(StudyLoop(chat=script), part)
     assert not _refused(result), [c.result for c in result.calls]
     aims = [r.candidate.aim for r in result.readings[1:]]
@@ -379,10 +379,10 @@ def test_a_joint_is_targeted_by_a_region_round_it_and_a_turn_only_where_allowed(
     part.may_turn, part.workdir = False, part.workdir.parent / "kept"
     _with(part, skin=4.4, core=3.0, across_hole=True)
     kept = run(StudyLoop(chat=Script(
-        ("read", {"why": "turned on its side", "turn": list(AXIS_ALIGNED[2])}),
-        ("read", {"why": "more walls", "settings": {"walls": 6}}), ("wait", {}),
-        ("read", {"why": "fewer walls", "settings": {"walls": 4}}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "passes"}))), part)
+        ("read", {"reason": "turned on its side", "turn": list(AXIS_ALIGNED[2])}),
+        ("read", {"reason": "more walls", "walls": 6}), ("wait", {}),
+        ("read", {"reason": "fewer walls", "walls": 4}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "passes"}))), part)
     (refused,) = _refused(kept)
     assert refused == ("refused: the request holds the part in its pose, 0,0,0: no other "
                        "turn is read")
@@ -396,11 +396,11 @@ def test_a_joint_is_targeted_by_a_region_round_it_and_a_turn_only_where_allowed(
 def test_a_candidate_the_reads_so_far_settle_is_never_read(part: StudyPart) -> None:
     loading, sliced = _with(part, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 8}}), ("wait", {}),
-        ("read", {"why": "lighter than a fail", "settings": {"walls": 2, "infill": 12}}),
-        ("read", {"why": "heavier than a pass", "settings": {"walls": 9}}),
-        ("read", {"why": "between", "settings": {"walls": 5}}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest with the margin"}))), part)
+        ("read", {"reason": "more walls", "walls": 8}), ("wait", {}),
+        ("read", {"reason": "lighter than a fail", "walls": 2, "infill": 12}),
+        ("read", {"reason": "heavier than a pass", "walls": 9}),
+        ("read", {"reason": "between", "walls": 5}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest with the margin"}))), part)
     lighter, heavier = _refused(result)
     assert lighter.startswith("refused: not read, as it's settled by defaults: it's no stronger "
                               "than defaults on any setting, and defaults fails (standing: its "
@@ -440,13 +440,13 @@ def test_a_candidate_heavier_and_slower_than_a_pass_is_sliced_and_dropped_withou
 ) -> None:
     loading, sliced = _with(part, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 6}}), ("wait", {}),
+        ("read", {"reason": "more walls", "walls": 6}), ("wait", {}),
         # More walls at a thinner infill: not settled by c1, as its infill is under c1's, but
         # heavier and slower than it; and c1's margin isn't thin, so nothing's open.
-        ("read", {"why": "more walls, less infill", "settings": {"walls": 7, "infill": 12}}),
+        ("read", {"reason": "more walls, less infill", "walls": 7, "infill": 12}),
         ("wait", {}),
-        ("read", {"why": "fewer walls", "settings": {"walls": 4, "infill": 15}}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest pass"}))), part)
+        ("read", {"reason": "fewer walls", "walls": 4, "infill": 15}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest pass"}))), part)
     c1, c2, c3 = result.readings[1:]
     assert c1.passes
     assert c2.candidate.name in sliced and c2.skipped.startswith(
@@ -467,10 +467,10 @@ def test_a_budget_spent_ends_with_its_best_pass_and_says_what_it_didnt_try(
 ) -> None:
     loading, _ = _with(part, skin=4.4, core=6.0)
     result = run(StudyLoop(strategy=Strategy(most_reads=3), chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 8}}), ("wait", {}),
-        ("read", {"why": "halving", "settings": {"walls": 5}}), ("wait", {}),
-        ("read", {"why": "halving", "settings": {"walls": 3}}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest with the margin"}))), part)
+        ("read", {"reason": "more walls", "walls": 8}), ("wait", {}),
+        ("read", {"reason": "halving", "walls": 5}), ("wait", {}),
+        ("read", {"reason": "halving", "walls": 3}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest with the margin"}))), part)
     (refused,) = _refused(result)
     assert refused == ("refused: the budget of 3 strength reads is spent: recommend c1, the "
                        "pass the rule picks")
@@ -514,10 +514,10 @@ def test_a_case_read_before_on_the_same_file_and_settings_isnt_read_again(
 
     def study() -> StudyResult:
         return run(StudyLoop(chat=Script(
-            ("read", {"why": "more walls", "settings": {"walls": 5}}), ("wait", {}),
-            ("read", {"why": "the same, laid outer first", "settings": {"walls": 5},
+            ("read", {"reason": "more walls", "walls": 5}), ("wait", {}),
+            ("read", {"reason": "the same, laid outer first", "walls": 5,
                       "wall_sequence": "outer wall/inner wall"}), ("wait", {}),
-            ("recommend", {"candidate": "c1", "reason": "it passes"}))), part)
+            ("recommend", {"recommended": "c1", "reason": "it passes"}))), part)
 
     first = study()
     assert {n for n, _ in loading.seen} == {DEFAULTS, "c1"}, "c2 reads as c1 did"
@@ -628,10 +628,10 @@ def test_a_pose_the_request_holds_is_never_turned_whatever_the_strategy_knows(
     part.may_turn = False
     _no_answer_first(part)
     result = run(StudyLoop(strategy=strategy, chat=Script(
-        ("read", {"why": "turned", "turn": list(AXIS_ALIGNED[1])}),
-        ("read", {"why": "more walls", "settings": {"walls": 3}}), ("wait", {}),
-        ("read", {"why": "fewer walls", "settings": {"walls": 1}}), ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "passes"}))), part)
+        ("read", {"reason": "turned", "turn": list(AXIS_ALIGNED[1])}),
+        ("read", {"reason": "more walls", "walls": 3}), ("wait", {}),
+        ("read", {"reason": "fewer walls", "walls": 1}), ("wait", {}),
+        ("recommend", {"recommended": "c2", "reason": "passes"}))), part)
     refused = _refused(result)
     assert refused and refused[0].startswith("refused: the request holds the part in its pose")
     assert all(tuple(r.candidate.turn) == tuple(part.turn) for r in result.readings)
@@ -643,11 +643,11 @@ def test_a_later_fail_at_a_new_place_is_what_gives_first_there_too(part: StudyPa
     so a region at the place it failed was refused."""
     _with(part, skin=0.6, core=20.0, core_at_region=(10.0, 10.0, 5.0))
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "a region at it", "regions": [
+        ("read", {"reason": "a region at it", "regions": [
             {"box": [[30, 0, 0], [50, 20, 10]], "infill": 40}]}), ("wait", {}),
-        ("read", {"why": "a region where c1 failed", "regions": [
+        ("read", {"reason": "a region where c1 failed", "regions": [
             {"box": [[0, 0, 0], [16, 20, 10]], "infill": 40}]}), ("wait", {}),
-        ("recommend", {"candidate": "none", "reason": "none passes"}))), part)
+        ("recommend", {"recommended": "none", "reason": "none passes"}))), part)
     assert not _refused(result), [c.result for c in result.calls]
     assert [g["at"] for g in result.gives_first] == [list(CORE_AT[0]), [10.0, 10.0, 5.0]]
 
@@ -689,7 +689,7 @@ def test_a_read_whose_key_changed_as_it_was_read_isnt_kept(part: StudyPart) -> N
 
     loading.key = moving
     part.known = MemoryKnown()
-    run(StudyLoop(chat=Script(("recommend", {"candidate": "none", "reason": "r"}))), part)
+    run(StudyLoop(chat=Script(("recommend", {"recommended": "none", "reason": "r"}))), part)
     assert isinstance(part.known, MemoryKnown) and part.known.reads == {}
 
 
@@ -720,5 +720,5 @@ def test_a_candidate_still_reading_is_never_recommended(part: StudyPart) -> None
                      [CaseRead("standing", "OK", "")]) for k in (1, 2)]
     state = _State(readings=[base, *ready], calls=[], own=2)
     state.pending["c1"] = Future()
-    said, done = _recommend(StudyLoop(chat=Script()), state, {"candidate": "c1", "reason": "r"})
+    said, done = _recommend(StudyLoop(chat=Script()), state, {"recommended": "c1", "reason": "r"})
     assert done is None and said.startswith("refused: c1 is still reading")

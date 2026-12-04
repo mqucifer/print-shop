@@ -142,8 +142,8 @@ def part(tmp_path: Path) -> StudyPart:
     return found
 
 
-THREE_WALLS = ("read", {"why": "more walls", "settings": {"walls": 3}})
-FOUR_WALLS = ("read", {"why": "more again", "settings": {"walls": 4}})
+THREE_WALLS = ("read", {"reason": "more walls", "walls": 3})
+FOUR_WALLS = ("read", {"reason": "more again", "walls": 4})
 
 
 def _images(message: dict[str, Any]) -> list[str]:
@@ -172,7 +172,7 @@ def test_a_picture_is_attached_per_limiting_place_before_the_first_turn(part: St
     drawing = Drawing()
     part.picturing = drawing
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.ended == "recommended"
     name, places, out = drawing.asked[0]
@@ -204,7 +204,7 @@ def test_each_candidate_s_places_come_as_it_lands_and_replace_those_before(
     drawing = Drawing()
     part.picturing = drawing
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     run(StudyLoop(strategy=None, chat=model), part)
     assert [a[0] for a in drawing.asked] == [DEFAULTS, "c1", "c2"]
     second = model.shown[1]
@@ -221,7 +221,7 @@ def test_where_the_model_takes_no_images_none_is_sent_and_the_text_says_so(
     drawing = Drawing()
     part.picturing = drawing
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     result = run(StudyLoop(strategy=None, chat=model, sees=False), part)
     assert result.ended == "recommended" and drawing.asked == []
     assert not any(_images(m) for shown in model.shown for m in shown)
@@ -232,7 +232,7 @@ def test_where_the_model_takes_no_images_none_is_sent_and_the_text_says_so(
 
 def test_with_nothing_to_draw_with_the_study_runs_as_before(part: StudyPart) -> None:
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.ended == "recommended"
     assert not any(_images(m) for shown in model.shown for m in shown)
@@ -243,7 +243,7 @@ def test_with_nothing_to_draw_with_the_study_runs_as_before(part: StudyPart) -> 
 def test_a_picture_that_cant_be_drawn_is_said_never_ending_the_study(part: StudyPart) -> None:
     part.picturing = Drawing(fails=True)
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.ended == "recommended"
     said = next(m for m in model.shown[0] if isinstance(m.get("content"), list))
@@ -266,7 +266,7 @@ def test_measure_returns_the_planted_section_and_corner(part: StudyPart) -> None
     point = [70.0, 10.0, 0.4]
     model = Model([("measure", {"points": [point]})], [("measure", {"points": [point]})],
                   [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.ended == "recommended"
     ((asked, out),) = measuring.asked
@@ -305,7 +305,7 @@ def test_measure_refuses_points_not_of_its_shape(part: StudyPart, points: Any,
                                                  says: str) -> None:
     part.measuring = Measuring()
     model = Model([("measure", {"points": points})], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     refused = next(c for c in result.calls if c.tool == "measure")
     assert refused.result.startswith("refused:") and says in refused.result
@@ -519,7 +519,7 @@ def test_a_model_that_takes_no_images_by_litellm_is_sent_none_and_study_md_says_
 
     part.picturing = Drawing()
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     loop = StudyLoop(strategy=None, chat=model, sees=False,
                      sees_why="LiteLLM's /model/info for `crew-study`, model_info.supports_vision")
     result = run(loop, part)
@@ -541,7 +541,7 @@ def test_a_model_that_rejects_a_turn_with_pictures_goes_on_with_text_alone(
 
     part.picturing = Drawing()
     script = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                   [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                   [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     refused: list[int] = []
 
     def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
@@ -584,7 +584,7 @@ def test_a_broken_tool_call_is_asked_again_and_the_pictures_stay(part: StudyPart
 
     part.picturing = Drawing()
     script = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                   [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                   [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     broken = [Malformed("incomplete_tool_call"), Malformed("malformed_tool_call")]
     sent: list[list[dict[str, Any]]] = []
 
@@ -646,7 +646,7 @@ def test_measure_is_capped_a_call_and_a_study_as_its_description_says(part: Stud
                                                  for n in range(sees.MOST_POINTS)]})]
                         for k in range(calls)]
     model = Model(*turns, [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the lightest pass"})])
+                  [("recommend", {"recommended": "c1", "reason": "the lightest pass"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     measured = [c for c in result.calls if c.tool == "measure"]
     assert len(measuring.asked) == calls - 1

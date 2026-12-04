@@ -360,7 +360,7 @@ def _study(part: StudyPart, tmp_path: Path, k: int, slots: Slots | Pool,  # noqa
     # Each study reads its own: one study's reads aren't taken by the next (`study.known`), as
     # it's where each was read that's compared.
     part.known = MemoryKnown()
-    recommend = ("recommend", {"candidate": "c1", "reason": "it passes for the least time"})
+    recommend = ("recommend", {"recommended": "c1", "reason": "it passes for the least time"})
     result = run(StudyLoop(strategy=None, chat=Model([THREE_WALLS], [FOUR_WALLS], [BOLT],
                                       *([WAIT],) * 8, [recommend], [recommend])), part)
     assert result.recommended == "c1"

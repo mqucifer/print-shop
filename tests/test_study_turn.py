@@ -440,8 +440,8 @@ def test_a_study_slices_the_long_bar_in_fit_beds_turn(tmp_path: Path) -> None:
     base = slicing(Candidate("defaults", Settings(), turn=turn), tmp_path / "defaults")
     assert base.printed["infill_angle"] == pytest.approx(9.5) and base.printed["up"] == "+z"
     assert base.time_s and base.grams
-    roomy = slicing(shaper.candidate("roomy", {"settings": {"infill_angle": 0}, "regions": [
-        {"joints": ["bar+post-bolt-1"], "margin": 6, "walls": 4, "infill": 50}]}),
+    roomy = slicing(shaper.candidate("roomy", {"infill_angle": 0, "regions": [
+        {"joints": ["bar+post-bolt-1"], "depth": 6, "walls": 4, "infill": 50}]}),
         tmp_path / "roomy")
     said = "\n".join(roomy.regions)
     assert "bar+post-bolt-1: built as asked" in said, said

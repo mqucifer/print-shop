@@ -199,14 +199,14 @@ def test_the_solid_passs_places_become_the_candidates_targets(part: StudyPart) -
     solid = SolidLoad(part, {"standing": (0.8, UNDERSIDE), "lifted": (0.6, UNDERSIDE)})
     loading = _set(part, solid, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 4}}),
-        ("read", {"why": "denser", "settings": {"infill": 30}}),
-        ("read", {"why": "a dense modifier under it", "regions": [
+        ("read", {"reason": "more walls", "walls": 4}),
+        ("read", {"reason": "denser", "infill": 30}),
+        ("read", {"reason": "a dense modifier under it", "regions": [
             {"box": _box(UNDERSIDE), "infill": 40}]}),
-        ("read", {"why": "a modifier elsewhere", "regions": [
+        ("read", {"reason": "a modifier elsewhere", "regions": [
             {"box": [[60, 0, 0], [80, 20, 10]], "infill": 40}]}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "none", "reason": "none passes"}))), part)
+        ("recommend", {"recommended": "none", "reason": "none passes"}))), part)
     infill, elsewhere = _refused(result)
     assert infill.startswith("refused: infill 15 to 30 would strengthen what doesn't give first")
     assert "gives first in the solid pass, across the layers, under standing, lifted" in infill
@@ -232,10 +232,10 @@ def test_the_budget_doesnt_count_the_solid_pass(part: StudyPart) -> None:
     solid = SolidLoad(part, {"standing": (0.8, UNDERSIDE), "lifted": (0.6, UNDERSIDE)})
     loading = _set(part, solid, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 8}}),
+        ("read", {"reason": "more walls", "walls": 8}),
         ("wait", {}),
-        ("read", {"why": "between", "settings": {"walls": 5}}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"})),
+        ("read", {"reason": "between", "walls": 5}),
+        ("recommend", {"recommended": "c1", "reason": "it passes"})),
         strategy=Strategy(most_reads=2)), part)
     assert result.strength_reads == 2
     assert len(loading.seen) == 2 * len(CASES), "the defaults and c1, under each case"
@@ -257,13 +257,13 @@ def test_a_disagreement_is_said_and_adds_the_as_printed_worst_place(part: StudyP
     solid = SolidLoad(part, {"standing": (0.8, FAR_END), "lifted": (0.7, FAR_END)})
     _set(part, solid, skin=0.6, core=20.0)
     script = Script(
-        ("read", {"why": "a dense modifier at the as-printed worst", "regions": [
+        ("read", {"reason": "a dense modifier at the as-printed worst", "regions": [
             {"box": _box(CORE_AT[0], 3.0), "infill": 40}]}),
-        ("read", {"why": "denser", "settings": {"infill": 30}}),
+        ("read", {"reason": "denser", "infill": 30}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "it passes"}),
+        ("recommend", {"recommended": "c2", "reason": "it passes"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "it passes"}))
+        ("recommend", {"recommended": "c2", "reason": "it passes"}))
     result = run(StudyLoop(chat=script), part)
     (own,) = _refused(result)
     assert own.startswith("refused: the study isn't done") and "c3, a modifier region at " \
@@ -293,11 +293,11 @@ def test_with_no_place_from_the_solid_pass_the_defaults_as_printed_read_says_whe
     solid = SolidLoad(part, {"standing": (0.8, UNDERSIDE)}, none=("standing", "lifted"))
     _set(part, solid, skin=0.6, core=20.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "denser", "settings": {"infill": 30}}),
-        ("read", {"why": "a modifier at it", "regions": [
+        ("read", {"reason": "denser", "infill": 30}),
+        ("read", {"reason": "a modifier at it", "regions": [
             {"box": _box(CORE_AT[0], 3.0), "infill": 40}]}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}))), part)
+        ("recommend", {"recommended": "c1", "reason": "it passes"}))), part)
     assert not _refused(result)
     assert [g["of"] for g in result.gives_first] == [DEFAULTS]
     assert result.readings[1].candidate.aim.startswith("infill 15 to 30 strengthens its core "
@@ -350,13 +350,13 @@ def test_a_joint_figure_of_the_solid_pass_agrees_with_an_as_printed_worst_at_its
     solid = JointSolidLoad(part, {"standing": (0.8, FAR_END), "lifted": (0.6, FAR_END)})
     _set(part, solid, skin=4.4, core=3.0, across_hole=True)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "a ring round the hole", "regions": [
-            {"joints": ["bar+post-bolt-1"], "margin": 4, "walls": 3}]}),
-        ("read", {"why": "more walls", "settings": {"walls": 5}}),
+        ("read", {"reason": "a ring round the hole", "regions": [
+            {"joints": ["bar+post-bolt-1"], "depth": 4, "walls": 3}]}),
+        ("read", {"reason": "more walls", "walls": 5}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "it passes"}),
+        ("recommend", {"recommended": "c2", "reason": "it passes"}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c3", "reason": "the margin"}))), part)
+        ("recommend", {"recommended": "c3", "reason": "the margin"}))), part)
     # c2 passes thin, at 88%, and the far end's place has no modifier: the study reads a
     # stronger c2 and one there, each once (mqucifer/print-shop#433).
     (own,) = _refused(result)
@@ -377,12 +377,12 @@ def test_a_disagreement_in_kind_is_said_and_the_as_printed_kind_chooses_there(
     solid = SolidLoad(part, {"standing": (0.8, UNDERSIDE), "lifted": (0.6, UNDERSIDE)})
     _set(part, solid, skin=0.6, core=20.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "denser", "settings": {"infill": 30}}),
-        ("read", {"why": "more walls", "settings": {"walls": 4}}),
+        ("read", {"reason": "denser", "infill": 30}),
+        ("read", {"reason": "more walls", "walls": 4}),
         ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}),
+        ("recommend", {"recommended": "c1", "reason": "it passes"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"})), least_own=1), part)
+        ("recommend", {"recommended": "c1", "reason": "it passes"})), least_own=1), part)
     walls, own = _refused(result)
     # No modifier at the solid pass's place: the study's own there takes the as-printed kind,
     # infill +10 points deep (mqucifer/print-shop#433).
@@ -411,13 +411,13 @@ def test_a_case_the_solid_pass_had_no_answer_under_is_read_as_before(part: Study
     solid = SolidLoad(part, {"standing": (0.8, DEEP)}, none=("lifted",))
     _set(part, solid, skin=0.6, core=20.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "denser", "settings": {"infill": 30}}),
-        ("read", {"why": "a modifier at lifted's worst", "regions": [
+        ("read", {"reason": "denser", "infill": 30}),
+        ("read", {"reason": "a modifier at lifted's worst", "regions": [
             {"box": _box(CORE_AT[1], 0.5), "infill": 40}]}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}),
+        ("recommend", {"recommended": "c1", "reason": "it passes"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}))), part)
+        ("recommend", {"recommended": "c1", "reason": "it passes"}))), part)
     # c2's box lies off the solid pass's place, so the study reads one there itself
     # (mqucifer/print-shop#433).
     (own,) = _refused(result)

@@ -122,11 +122,11 @@ def test_a_thin_pass_leads_to_a_stronger_read_at_what_gives_first(
     And the rule recommends the stronger pass, as c1's margin is thin."""
     loading = _with(part, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 5}}), ("wait", {}),
-        ("read", {"why": "denser, for margin", "settings": {"infill": 30}}),
-        ("read", {"why": "more margin", "settings": stronger}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest that passes"}),
-        ("recommend", {"candidate": "c2", "reason": "the margin"}))), part)
+        ("read", {"reason": "more walls", "walls": 5}), ("wait", {}),
+        ("read", {"reason": "denser, for margin", "infill": 30}),
+        ("read", {"reason": "more margin", **stronger}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest that passes"}),
+        ("recommend", {"recommended": "c2", "reason": "the margin"}))), part)
     infill, rule = _refused(result)
     assert infill.startswith("refused: infill 15 to 30 would strengthen what doesn't give first")
     c1, c2 = _named(result, "c1"), _named(result, "c2")
@@ -150,9 +150,9 @@ def test_without_a_thin_margin_the_same_candidate_isnt_read(
     or heavier and slower than one, has no strength read, as before."""
     loading = _with(part, skin=4.4, core=6.0)
     run(StudyLoop(strategy=Strategy(thin_margin=0.0), chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 5}}), ("wait", {}),
-        ("read", {"why": "more margin", "settings": stronger}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest that passes"}))), part)
+        ("read", {"reason": "more walls", "walls": 5}), ("wait", {}),
+        ("read", {"reason": "more margin", **stronger}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest that passes"}))), part)
     assert "c2" not in _read(loading)
 
 
@@ -163,11 +163,11 @@ def test_where_the_model_ends_without_a_stronger_read_the_study_reads_one(
     reads 5 walls +2 itself before it ends, and its margin makes it the rule's choice."""
     loading = _with(part, skin=4.4, core=6.0)
     script = Script(
-        ("read", {"why": "more walls", "settings": {"walls": 5}}),
-        ("read", {"why": "fewer", "settings": {"walls": 4}}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest that passes"}),
+        ("read", {"reason": "more walls", "walls": 5}),
+        ("read", {"reason": "fewer", "walls": 4}), ("wait", {}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest that passes"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c3", "reason": "the margin"}))
+        ("recommend", {"recommended": "c3", "reason": "the margin"}))
     result = run(StudyLoop(chat=script), part)
     (own,) = _refused(result)
     assert own.startswith("refused: the study isn't done: its budget has reads and these were "
@@ -211,11 +211,11 @@ def test_each_place_at_40_percent_gets_a_modifier_read_including_one_the_model_d
     changed."""
     loading = _with(part, _three_places(part), modified=True, skin=0.6, core=6.0)
     script = Script(
-        ("read", {"why": "walls under it", "regions": [{"cylinder": UNDER, "walls": 4}]}),
-        ("read", {"why": "lighter", "settings": {"walls": 1}}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "the lightest, with margin"}),
+        ("read", {"reason": "walls under it", "regions": [{"cylinder": UNDER, "walls": 4}]}),
+        ("read", {"reason": "lighter", "walls": 1}), ("wait", {}), ("wait", {}),
+        ("recommend", {"recommended": "c2", "reason": "the lightest, with margin"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "the lightest, with margin"}))
+        ("recommend", {"recommended": "c2", "reason": "the lightest, with margin"}))
     result = run(StudyLoop(chat=script), part)
     assert MODIFIER_AT == 0.4
     c1 = _named(result, "c1")
@@ -253,10 +253,10 @@ def test_the_budget_takes_the_most_loaded_place_first_and_the_rest_is_said(
     under what it didn't try."""
     _with(part, _far_apart(part), skin=0.6, core=6.0)
     result = run(StudyLoop(strategy=Strategy(most_reads=3), least_own=1, chat=Script(
-        ("read", {"why": "lighter", "settings": {"walls": 1}}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest"}),
+        ("read", {"reason": "lighter", "walls": 1}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest"}))), part)
+        ("recommend", {"recommended": "c1", "reason": "the lightest"}))), part)
     (own,) = _refused(result)
     assert "c2, a modifier region at (45, 10, 0)" in own and "(5, 10, 10)" not in own
     (region,) = _named(result, "c2").candidate.regions
@@ -277,13 +277,13 @@ def test_the_study_doesnt_end_with_budget_left_and_a_target_open(part: StudyPart
     with a target open queues the study's own, and none is accepted until it's read."""
     _with(part, _far_apart(part), skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 5}}),
-        ("read", {"why": "fewer", "settings": {"walls": 4}}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}),
+        ("read", {"reason": "more walls", "walls": 5}),
+        ("read", {"reason": "fewer", "walls": 4}), ("wait", {}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "it passes"}),
+        ("recommend", {"recommended": "c1", "reason": "it passes"}),
         ("wait", {}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}),
-        ("recommend", {"candidate": "c3", "reason": "the rule's"}))), part)
+        ("recommend", {"recommended": "c1", "reason": "it passes"}),
+        ("recommend", {"recommended": "c3", "reason": "the rule's"}))), part)
     own, pending, rule = _refused(result)
     # c1 passes at 88%: a stronger c1, then the underside's modifier and the far end's, the most
     # loaded first, each on c1, the lightest pass.
@@ -304,8 +304,8 @@ def test_a_target_the_study_cant_build_is_said_and_the_recommendation_stands(
     part.limits = Limits(most_walls=2, most_infill=15.0)
     _with(part, SolidLoad(part, {"standing": (0.8, UNDERSIDE)}), skin=0.6, core=6.0)
     result = run(StudyLoop(least_own=1, chat=Script(
-        ("read", {"why": "lighter", "settings": {"walls": 1}}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest"}))), part)
+        ("read", {"reason": "lighter", "walls": 1}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest"}))), part)
     assert not _refused(result) and result.recommended == "c1"
     (line,) = [u for u in result.untried if u.startswith("a modifier region at (45, 10, 0)")]
     assert "the study couldn't build one" in line and "past the Sponsor's most, 2" in line
@@ -347,11 +347,11 @@ def test_the_readme_and_study_md_show_both_options_and_recommend_by_the_rule(
     rule recommends c3."""
     _with(part, skin=4.4, core=6.0)
     result = run(StudyLoop(chat=Script(
-        ("read", {"why": "more walls", "settings": {"walls": 5}}),
-        ("read", {"why": "fewer", "settings": {"walls": 4}}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest that passes"}),
+        ("read", {"reason": "more walls", "walls": 5}),
+        ("read", {"reason": "fewer", "walls": 4}), ("wait", {}), ("wait", {}),
+        ("recommend", {"recommended": "c1", "reason": "the lightest that passes"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c3", "reason": "the margin"}))), part)
+        ("recommend", {"recommended": "c3", "reason": "the margin"}))), part)
     study = part.workdir.parent
     plain = as_plain(result, "bar")
     assert [(o["name"], o["role"]) for o in plain["choice"]["options"]] == [
@@ -493,12 +493,12 @@ def _thin_core(strategy: Strategy | None = None) -> StudyLoop:
     20%, heavier and slower than the defaults, a pass, and targets the core that gives first in
     them."""
     return StudyLoop(strategy=strategy or Strategy(), least_own=1, chat=Script(
-        ("read", {"why": "denser", "settings": {"infill": 16}}), ("wait", {}),
-        ("read", {"why": "across the layers, grid", "settings": {"pattern": "grid",
-                                                                 "infill": 20}}),
+        ("read", {"reason": "denser", "infill": 16}), ("wait", {}),
+        ("read", {"reason": "across the layers, grid", "pattern": "grid",
+                  "infill": 20}),
         ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "the margin"}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"})))
+        ("recommend", {"recommended": "c2", "reason": "the margin"}),
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"})))
 
 
 def test_under_a_thin_margin_a_heavier_grid_at_the_core_is_read_after_another_took_it(
@@ -513,13 +513,13 @@ def test_under_a_thin_margin_a_heavier_grid_at_the_core_is_read_after_another_to
     pattern there, c4, is read thin as well, c3's margin is what the rule recommends."""
     loading = _with(part, skin=0.6, core=13.5)
     result = run(StudyLoop(least_own=1, chat=Script(
-        ("read", {"why": "denser", "settings": {"infill": 16}}), ("wait", {}),
-        ("read", {"why": "across the layers, grid", "settings": {"pattern": "grid",
-                                                                 "infill": 20}}),
+        ("read", {"reason": "denser", "infill": 16}), ("wait", {}),
+        ("read", {"reason": "across the layers, grid", "pattern": "grid",
+                  "infill": 20}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c3", "reason": "the margin"}),
+        ("recommend", {"recommended": "c3", "reason": "the margin"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c3", "reason": "the margin"}))), part)
+        ("recommend", {"recommended": "c3", "reason": "the margin"}))), part)
     base, c1, c2, c3, c4 = (_named(result, n) for n in (DEFAULTS, "c1", "c2", "c3", "c4"))
     assert thin(base) and base.passes
     assert c1.candidate.why.startswith("the study's own, read first") and thin(c1)
@@ -565,15 +565,15 @@ def test_under_a_thin_margin_a_pass_with_the_margin_still_drops_a_heavier_one(
     recommend the 20% first."""
     loading = _with(part, skin=0.6, core=13.5)
     result = run(StudyLoop(least_own=1, chat=Script(
-        ("read", {"why": "grid", "settings": {"pattern": "grid", "infill": 20}}), ("wait", {}),
+        ("read", {"reason": "grid", "pattern": "grid", "infill": 20}), ("wait", {}),
         ("wait", {}),
-        ("read", {"why": "grid, denser", "settings": {"pattern": "grid", "infill": 30}}),
-        ("read", {"why": "grid, denser, turned", "settings": {
-            "pattern": "grid", "infill": 30, "infill_angle": 0}}),
+        ("read", {"reason": "grid, denser", "pattern": "grid", "infill": 30}),
+        ("read", {"reason": "grid, denser, turned", 
+            "pattern": "grid", "infill": 30, "infill_angle": 0}),
         ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "the margin"}),
+        ("recommend", {"recommended": "c2", "reason": "the margin"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "the margin"}))), part)
+        ("recommend", {"recommended": "c2", "reason": "the margin"}))), part)
     settled, own = _refused(result)
     assert settled.startswith("refused: not read, as it's settled by c2: it's no lighter than "
                               "c2 on any setting, and c2 passes")
@@ -595,12 +595,12 @@ def test_reads_go_by_the_models_rank_then_the_lightest_where_the_budget_cant_tak
     defaults."""
     loading = _with(part, skin=0.6, core=11.0)
     result = run(StudyLoop(strategy=Strategy(most_reads=3), chat=Script(
-        ("read", {"why": "lighter", "settings": {"infill": 11}}),
-        ("read", {"why": "a little lighter, most likely to keep the margin", "rank": 1,
-                  "settings": {"infill": 13}}),
-        ("read", {"why": "lightest", "settings": {"infill": 10}}),
+        ("read", {"reason": "lighter", "infill": 11}),
+        ("read", {"reason": "a little lighter, most likely to keep the margin", "rank": 1,
+                  "infill": 13}),
+        ("read", {"reason": "lightest", "infill": 10}),
         ("wait", {}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the rule's"}))), part)
+        ("recommend", {"recommended": DEFAULTS, "reason": "the rule's"}))), part)
     c1, c2, c3 = (_named(result, n) for n in ("c1", "c2", "c3"))
     assert c2.candidate.rank == 1 and c1.candidate.rank is None
     assert all(r.sliced is not None for r in (c1, c2, c3)), "each is sliced"
@@ -697,12 +697,12 @@ def test_a_wide_margin_no_test_checks_doesnt_drop_a_stronger_checked_candidate(
     loading = Unchecked(part, skin=0.6, core=9.0)
     part.loading = loading
     result = run(StudyLoop(least_own=1, chat=Script(
-        ("read", {"why": "checked", "settings": {"pattern": "grid", "infill": 20}}),
+        ("read", {"reason": "checked", "pattern": "grid", "infill": 20}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
         ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
-        ("recommend", {"candidate": "c2", "reason": "a checked margin"}))), part)
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": "c2", "reason": "a checked margin"}))), part)
     base, c1, c2, c3 = (_named(result, n) for n in (DEFAULTS, "c1", "c2", "c3"))
     assert base.passes and not thin(base) and base.worst is not None and base.worst.unchecked
     for own in (c1, c3):
@@ -760,9 +760,9 @@ def test_a_15_percent_figure_is_provisional_and_its_margin_counts(
     loading = Provisional(part, skin=0.6, core=9.0)
     part.loading = loading
     result = run(StudyLoop(least_own=1, chat=Script(
-        ("read", {"why": "checked", "settings": {"pattern": "grid", "infill": 20}}),
+        ("read", {"reason": "checked", "pattern": "grid", "infill": 20}),
         ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest, with margin"}))), part)
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest, with margin"}))), part)
     base = _named(result, DEFAULTS)
     assert base.worst is not None and base.worst.provisional and not base.worst.unchecked
     assert has_margin(base) and not _refused(result)
@@ -811,10 +811,10 @@ def test_the_defaults_plus_a_region_resting_on_a_provisional_figure_can_be_recom
     part.loading = loading
     deep = {"at": [40.0, 10.0, 5.0], "axis": "z", "radius": 4.0, "length": 4.0}
     result = run(StudyLoop(least_own=1, chat=Script(
-        ("read", {"why": "denser at the core's worst", "regions": [{"cylinder": deep,
+        ("read", {"reason": "denser at the core's worst", "regions": [{"cylinder": deep,
                                                                     "infill": 25}]}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the lightest with margin"}))), part)
+        ("recommend", {"recommended": "c1", "reason": "the lightest with margin"}))), part)
     base, c1 = _named(result, DEFAULTS), _named(result, "c1")
     assert thin(base) and base.worst is not None and base.worst.provisional
     assert c1.candidate.why.startswith("the study's own, read first")

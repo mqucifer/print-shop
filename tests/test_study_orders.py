@@ -105,10 +105,10 @@ def test_the_study_keeps_to_the_limits_and_the_table_says_what_they_ruled_out(
     seen: list[Candidate] = []
     part.slicing = fake_slicing(seen)
     part.limits = Limits.of({"most_minutes": 36, "patterns": ["rectilinear", "grid"]})
-    gyroid = ("read", {"why": "w", "settings": {"pattern": "gyroid", "infill": 30}})
+    gyroid = ("read", {"reason": "w", "pattern": "gyroid", "infill": 30})
     model = Model([gyroid], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c2", "reason": "r"})],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c2", "reason": "r"})],
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     said = [c.result for c in result.calls]
     assert said[0].startswith("refused: the part's gyroid infill is past the Sponsor's limit")
@@ -137,12 +137,12 @@ def test_the_defaults_past_a_limit_are_read_but_never_recommended(
     part: StudyPart,  # noqa: F811
 ) -> None:
     part.limits = Limits.of({"patterns": ["grid"]})
-    model = Model([("read", {"why": "w", "settings": {"pattern": "grid", "walls": 3,
-                                                      "infill": 25}}), WAIT],
-                  [("read", {"why": "w", "settings": {"pattern": "grid", "walls": 4,
-                                                      "infill": 30}}), WAIT],
-                  [("recommend", {"candidate": "defaults", "reason": "r"})],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+    model = Model([("read", {"reason": "w", "pattern": "grid", "walls": 3,
+                             "infill": 25}), WAIT],
+                  [("read", {"reason": "w", "pattern": "grid", "walls": 4,
+                             "infill": 30}), WAIT],
+                  [("recommend", {"recommended": "defaults", "reason": "r"})],
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     base = result.readings[0]
     assert base.cases, "read under every case, as the baseline"
@@ -159,10 +159,10 @@ def test_a_study_with_no_load_cases_is_of_time_grams_and_finish(
     loaded: list[tuple[str, str]] = []
     part.cases = ()
     part.loading = fake_loading(loaded)
-    finish = ("read", {"why": "a cleaner face", "wall_sequence": "inner-outer-inner wall",
-                       "settings": {"walls": 3}})
+    finish = ("read", {"reason": "a cleaner face", "wall_sequence": "inner-outer-inner wall",
+                       "walls": 3})
     model = Model([finish, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "the finish, for 2 min"})])
+                  [("recommend", {"recommended": "c1", "reason": "the finish, for 2 min"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     assert "It has no load cases: it's studied for time, grams and finish only" in \
         model.shown[0][1]["content"]
@@ -196,7 +196,7 @@ def test_a_setting_a_candidate_leaves_unset_is_held_to_the_limits_as_the_profile
         Limits.of({"wall_sequences": ["outer wall/inner wall"]}).check(
             Candidate("c1", Settings()), part.defaults, "inner wall/outer wall")
     part.limits = Limits.of({"patterns": ["gyroid"]})
-    model = Model([("read", {"why": "w", "settings": {"infill": 30}})])
+    model = Model([("read", {"reason": "w", "infill": 30})])
     result = run(StudyLoop(strategy=None, chat=model, max_calls=1), part)
     assert result.calls[0].result.startswith("refused: the part's rectilinear infill, the "
                                              "profile's, is past")
@@ -761,10 +761,10 @@ def test_a_flagged_study_with_real_slices_keeps_to_the_grams_allowed(tmp_path: P
         loading=fake_loading([]), defaults=defaults(STORE_PROFILES, stl, (0.0, 0.0, 0.0)),
         material=None, workdir=tmp_path / "study",
         limits=Limits.of({"most_grams": round(base.grams + 1.0, 2)}))
-    heavy = ("read", {"why": "w", "settings": {"walls": 6, "infill": 60}})
-    light = ("read", {"why": "w", "settings": {"walls": 3}})
+    heavy = ("read", {"reason": "w", "walls": 6, "infill": 60})
+    light = ("read", {"reason": "w", "walls": 3})
     model = Model([heavy, WAIT], [light, WAIT],
-                  [("recommend", {"candidate": "c2", "reason": "within the grams"})])
+                  [("recommend", {"recommended": "c2", "reason": "within the grams"})])
     result = run(StudyLoop(strategy=None, chat=model), flagged)
     c1, c2 = result.readings[1:]
     assert c1.ruled_out.endswith(f"past the Sponsor's most of {base.grams + 1.0:g} g"), c1

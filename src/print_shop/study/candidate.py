@@ -51,7 +51,9 @@ from print_shop.slicer.regions import (
 
 __all__ = [
     "DEFAULTS",
+    "JOINT_ONLY",
     "PATTERNS",
+    "READ",
     "WALL_SEQUENCES",
     "Candidate",
     "Shaper",
@@ -88,10 +90,16 @@ WALL_SEQUENCES = {
 #: shells 3 to 15). The study keeps under them: every wall and shell is plastic `load` reads.
 WALLS = (1, 10)
 SHELLS = (3, 15)
-#: The settings a candidate gives the part, and the keys of a region's own besides its shape.
+#: The settings a candidate gives the part, and the keys of a region's own besides its shape. A
+#: candidate's are at the top of `read`'s arguments, as a region's are at the top of its own, so
+#: a setting has one name and one place wherever it's given (mqucifer/print-shop#504).
 OWN = ("walls", "top", "bottom", "infill", "pattern", "infill_angle")
-_REGION = frozenset({"name", "why", "box", "cylinder", "layers", *OWN})
-_JOINT = frozenset({"joints", "margin", "faces", "why", *OWN})
+#: What `read` takes: the model's reason, under the one name every study tool gives it.
+READ = ("reason", "rank", *OWN, "wall_sequence", "turn", "regions")
+_REGION = frozenset({"name", "reason", "box", "cylinder", "layers", *OWN})
+_JOINT = frozenset({"joints", "depth", "faces", "reason", *OWN})
+#: What only a region round joints takes.
+JOINT_ONLY = _JOINT - _REGION
 #: A face mesh reaches this far out of the part's face, so the face's own layer is inside it,
 #: in mm. Only what of the part lies inside a region takes its settings.
 PROUD = 0.5
@@ -270,9 +278,11 @@ class Shaper:
         Raises:
             ValueError: Naming what can't be read, and what it takes.
         """
-        settings = own_settings(args.get("settings") or {}, name)
-        if extra := set(args.get("settings") or {}) - set(OWN):
-            raise ValueError(f"{name}'s settings are {', '.join(OWN)}: not {', '.join(extra)}")
+        if extra := set(args) - set(READ):
+            # The loop refuses these first, naming the tool each belongs to (`loop._strays`):
+            # here for a candidate made any other way.
+            raise ValueError(f"read takes {', '.join(READ)}: not {', '.join(sorted(extra))}")
+        settings = own_settings(args, name)
         sequence = args.get("wall_sequence")
         if sequence is not None and sequence not in WALL_SEQUENCES:
             raise ValueError(f"wall_sequence is one of {', '.join(WALL_SEQUENCES)}: not "
@@ -302,7 +312,7 @@ class Shaper:
             rank = int(_number(rank, f"{name}'s rank", 1, 1000, whole=True))
         notes = self._depths(whole.regions, (turn[0], turn[1], turn[2]))
         return Candidate(name, settings, whole.regions, (turn[0], turn[1], turn[2]),
-                         sequence, str(args.get("why", "")), meshes, notes, rank=rank)
+                         sequence, str(args.get("reason", "")), meshes, notes, rank=rank)
 
     def _depths(self, regions: Sequence[Region], turn: tuple[float, float, float]
                 ) -> tuple[str, ...]:
@@ -341,7 +351,7 @@ class Shaper:
                 refused.append(
                     f"region {region.name} asks {asked} walls, but it {depth.held()}: {fewer}, "
                     f"or make it at least {need:.2f} mm deep in the part (a joint region's "
-                    "margin, a cylinder's radius past its hole)")
+                    "depth, a cylinder's radius past its hole)")
             else:
                 notes.append(depth.said())
         if refused:
@@ -353,25 +363,31 @@ class Shaper:
 
     def _region(self, item: dict[str, Any], k: int) -> Region:
         if extra := set(item) - _REGION:
-            raise ValueError(f"region {k} takes a shape (box, cylinder, layers, or joints) and "
-                             f"{', '.join(OWN)}: not {', '.join(sorted(extra))}")
+            raise ValueError(f"region {k} takes name, reason, a shape (box, cylinder, layers, or "
+                             f"joints with depth and faces) and {', '.join(OWN)}: not "
+                             f"{', '.join(sorted(extra))}" + (
+                                 ", which only a region round joints takes"
+                                 if extra <= _JOINT else ""))
         own = own_settings(item, f"region {k}")
         if not own.given():
             raise ValueError(f"region {k} sets nothing of its own")
         shape = {s: item[s] for s in ("box", "cylinder", "layers") if s in item}
         region = read({"regions": [{"name": item.get("name", f"region-{k}"), **shape,
-                                    **own.given(), "why": str(item.get("why", ""))}]},
+                                    **own.given(), "why": str(item.get("reason", ""))}]},
                       f"region {k}").regions[0]
         return region
 
     def _round_joints(self, item: dict[str, Any], k: int) -> tuple[list[Region], dict[str, Path]]:
         if extra := set(item) - _JOINT:
-            raise ValueError(f"region {k} round joints takes joints, margin, faces, why and "
-                             f"{', '.join(OWN)}: not {', '.join(sorted(extra))}")
+            raise ValueError(f"region {k} round joints takes joints, depth, faces, reason and "
+                             f"{', '.join(OWN)}: not {', '.join(sorted(extra))}" + (
+                                 ", which only a region of a box, cylinder or layers takes"
+                                 if extra <= _REGION else ""))
         own = own_settings(item, f"region {k}")
         if not own.given():
             raise ValueError(f"region {k} sets nothing of its own")
-        margin = _number(item.get("margin", 3.0), f"region {k}'s margin", 0.0, 20.0)
+        # How far it reaches into the part round each joint's faces: `round_joints`' margin.
+        margin = _number(item.get("depth", 3.0), f"region {k}'s depth", 0.0, 20.0)
         found = round_joints(own, margin, self.mesh, self.context, self.assembly, self.part)
         wanted = item["joints"]
         names = [r.name for r in found.regions]
@@ -386,7 +402,7 @@ class Shaper:
         if not chosen:
             raise ValueError(f"region {k}: the part has no joint a region can be put round"
                              + (f" ({'; '.join(found.notes)})" if found.notes else ""))
-        why = str(item.get("why", ""))
+        why = str(item.get("reason", ""))
         out: list[Region] = []
         files: dict[str, Path] = {}
         for region in chosen:

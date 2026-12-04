@@ -98,6 +98,7 @@ from print_shop.slicer.regions import (
 )
 from print_shop.study.candidate import (
     DEFAULTS,
+    JOINT_ONLY,
     OWN,
     PATTERNS,
     WALL_SEQUENCES,
@@ -266,7 +267,7 @@ _MEASURE = (
     " `measure` a place before you propose a region at it: the section through it, the nearest "
     "edge or corner with its radius and distance, and how deep it lies against the skin. Size "
     "the region to the section measured, its radius and depth to what's there, and say in its "
-    "`why` what you measured."
+    "`reason` what you measured."
 )
 
 
@@ -280,21 +281,32 @@ def _fn(name: str, description: str, properties: dict[str, Any],
 
 _TEXT = {"type": "string", "maxLength": 400}
 _NUMBER = {"type": "number"}
+#: The model's reason, under one name in every study tool that asks for one
+#: (mqucifer/print-shop#504): `read` and each region called it `why` and `recommend` `reason`,
+#: and a model that mixed the two up wrote a call that was refused.
+REASON = "reason"
+#: The part's own settings, at the top of `read`'s arguments as of each region's: one name and
+#: one place for a setting wherever it's given (mqucifer/print-shop#504). Nested under `read`'s
+#: `settings`, `pattern` at its top level, as `published` and a region take it, was refused.
 _OWN: dict[str, Any] = {
     "walls": {"type": "integer"}, "top": {"type": "integer"}, "bottom": {"type": "integer"},
     "infill": _NUMBER, "pattern": {"type": "string", "enum": list(PATTERNS)},
     "infill_angle": _NUMBER,
 }
 _POINT = {"type": "array", "items": _NUMBER, "minItems": 3, "maxItems": 3}
+#: A region round joints reaches `depth` into the part from their faces: never `margin`, which
+#: in the study is a figure's room under its limit.
 _REGION = {"type": "object", "properties": {
-    "name": {"type": "string", "maxLength": 40}, "why": _TEXT,
+    "name": {"type": "string", "maxLength": 40}, REASON: _TEXT,
     "joints": {"description": "\"all\", or the joints' names, for a region round each"},
-    "margin": _NUMBER, "faces": {"type": "boolean"},
+    "depth": {**_NUMBER, "description": "how far a region round joints reaches into the part "
+              "from their faces, in mm"},
+    "faces": {"type": "boolean"},
     "box": {"type": "array", "items": _POINT, "minItems": 2, "maxItems": 2},
     "cylinder": {"type": "object"},
     "layers": {"type": "array", "items": _NUMBER, "minItems": 2, "maxItems": 2},
     **_OWN,
-}}
+}, "additionalProperties": False}
 
 #: The tools, as the model is given them.
 TOOLS: list[dict[str, Any]] = [
@@ -305,10 +317,11 @@ TOOLS: list[dict[str, Any]] = [
         {"pattern": {"type": "string", "enum": list(PATTERNS)}}, []),
     _fn("read", "Queue a candidate, to be sliced through Orca for its time and grams and read "
         "with load under each of the part's load cases: it replies at once, and `wait` gives its "
-        "reading as it lands. Give only what differs from the defaults. A region with walls of "
+        "reading as it lands. Give only what differs from the defaults: the part's settings "
+        "here, and each region's in it. A region with walls of "
         "its own is walled round its own outline from every side, so it holds one wall for each "
         "two bead spacings of its depth in the part (a face mesh 1 mm deep holds 1): choose its "
-        "depth (margin) and walls together. One asking more than it holds is refused before "
+        "depth and walls together. One asking more than it holds is refused before "
         "it's sliced, saying what fits. A region at a place is read at least 3 of load's "
         "elements across, or has no answer: size it to the section it's in, across its whole "
         "width and depth through the place and along the part by at least its depth either "
@@ -316,12 +329,11 @@ TOOLS: list[dict[str, Any]] = [
         "read every candidate queued, "
         "each is sliced and the reads go by `rank` (1 first: what most likely gains margin for "
         "each gram), then the lightest first.",
-        {"why": _TEXT, "rank": {"type": "integer", "minimum": 1},
-         "settings": {"type": "object", "properties": _OWN, "additionalProperties": False},
+        {REASON: _TEXT, "rank": {"type": "integer", "minimum": 1}, **_OWN,
          "wall_sequence": {"type": "string", "enum": list(WALL_SEQUENCES)},
          "turn": {"type": "array", "items": _NUMBER, "minItems": 3, "maxItems": 3},
          "regions": {"type": "array", "maxItems": 8, "items": _REGION}},
-        ["why"]),
+        [REASON]),
     _fn("wait", "Wait for a queued candidate to land, and read each that has: its time and "
         "grams, each case's worst figures against their limits, where and which way, what Orca "
         "built in each region, and the trade-off so far.", {}, []),
@@ -335,16 +347,16 @@ TOOLS: list[dict[str, Any]] = [
         f"{MOST_POINTS} points a call at the most, and {MOST_MEASURED} a study.",
         {"points": {"type": "array", "items": _POINT, "minItems": 1, "maxItems": MOST_POINTS}},
         ["points"]),
-    _fn("recommend", "The candidate to print with, by its name (or \"none\" where none "
-        "passes), why against the defaults, and what you found as lessons for later parts. "
-        "Ends the study.",
-        {"candidate": {"type": "string", "maxLength": 40},
-         "reason": {"type": "string", "maxLength": 1200},
+    _fn("recommend", "The candidate to print with, `recommended` by its name (or \"none\" "
+        "where none passes), your reason against the defaults, and what you found as lessons "
+        "for later parts. Ends the study.",
+        {"recommended": {"type": "string", "maxLength": 40},
+         REASON: {"type": "string", "maxLength": 1200},
          "lessons": {"type": "array", "maxItems": 4, "items": {
              "type": "object", "additionalProperties": False, "required": ["text", "shown_by"],
              "properties": {"text": _TEXT, "shown_by": {"type": "array", "items": {
                  "type": "string", "maxLength": 40}, "maxItems": 6}}}}},
-        ["candidate", "reason"]),
+        ["recommended", REASON]),
 ]
 
 
@@ -1664,7 +1676,7 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
 
     def made(name: str, setting: str, value: float, item: dict[str, Any]) -> Candidate:
         asked: float = int(value) if setting == "walls" else value
-        args: dict[str, Any] = {"settings": base.candidate.settings.given(),
+        args: dict[str, Any] = {**base.candidate.settings.given(),
                                 "turn": list(base.candidate.turn),
                                 "regions": [{**item, setting: asked}]}
         if base.candidate.wall_sequence:
@@ -1712,7 +1724,7 @@ def _proposals(loop: StudyLoop, part: StudyPart, state: _State, target: _Target
             depth = walls_depth(int(value), width, height) if setting == "walls" else room
             margin = min(max(JOINT_MARGIN_MM, math.ceil(10 * depth + 5) / 10), 20.0)
             found.append((f"{on} with a region round {', '.join(named)}, {said}", region(
-                setting, value, [{"joints": named, "margin": margin, **extra}])))
+                setting, value, [{"joints": named, "depth": margin, **extra}])))
         if first.at is None:
             continue
         # Sized to the part's section through the place (mqucifer/print-shop#481): a region
@@ -2340,7 +2352,7 @@ def _user(part: StudyPart, loop: StudyLoop, base: Reading,
            "known before slicing is refused; one Orca slices past the time or grams is ruled "
            "out, and can't be recommended."] if part.limits.given() else []),
         "Its joints, each a region can be put round (`regions: [{\"joints\": [NAME], "
-        "\"margin\": MM, \"faces\": true, ...settings}]`):",
+        "\"depth\": MM, \"faces\": true, \"reason\": \"...\", ...settings}]`):",
         *(f"- {name}: {said}" if name else f"- ({said})" for name, said in joints),
     ]
     if not joints:
@@ -2621,9 +2633,106 @@ def _stop_all(part: StudyPart, state: _State) -> None:
         state.reads.shutdown(wait=True, cancel_futures=True)
 
 
+def _named(names: list[str] | tuple[str, ...]) -> str:
+    return ", ".join(f"`{n}`" for n in names) or "nothing"
+
+
+#: The study tools' arguments renamed by mqucifer/print-shop#504, by their old names: the new
+#: name, or None where it's gone. A stray of an old name is still refused, saying its new one.
+RETIRED: dict[str, str | None] = {"why": REASON, "margin": "depth", "candidate": "recommended",
+                                  "settings": None}
+#: The 600 characters the loop's other refusals are cut to.
+REFUSAL_CHARS = 600
+
+
+def _stray_where(arg: str, offered: list[dict[str, Any]], shown: str, inside: str | None) -> str:
+    """Where on offer an argument is taken, other than where it was given, as a predicate: "is
+    `recommend`'s", "goes in a region round joints, in `read`'s `regions`". "" where nowhere."""
+    tops, items = [], []
+    for tool in offered:
+        fn = tool["function"]
+        name, properties = fn["name"], fn["parameters"]["properties"]
+        if arg in properties and (name != shown or inside is not None):
+            tops.append(f"`{name}`'s" if name != shown else f"`{name}`'s own, beside `{inside}`")
+        for key, spec in properties.items():
+            held = spec.get("items", {}).get("properties", {}) if spec.get("type") == "array" \
+                else {}
+            if arg in held and (name, key) != (shown, inside):
+                items.append(f"a region round joints, in `{name}`'s `{key}`"
+                             if (name, key) == ("read", "regions") and arg in JOINT_ONLY
+                             else f"each of `{name}`'s `{key}`")
+    said = []
+    if tops:
+        said.append(f"is {' and '.join(tops)}")
+    if items:
+        said.append(f"goes in {' and '.join(items)}")
+    return ", and ".join(said)
+
+
+def _taken_by(arg: str, offered: list[dict[str, Any]], shown: str, inside: str | None) -> str:
+    """Where on offer an argument a call doesn't take is taken, said: another tool's, this tool's
+    own beside the list it was given in, or an item's of a tool's list (mqucifer/print-shop#504).
+    In a Qwen4 trial `read` was given `candidate`, `recommend`'s, and `pattern`, a setting, where
+    neither belonged: the refusal names where each does, so the next try mends it. An old name
+    says its new one, and where that's taken where it isn't here. "" where no tool on offer takes
+    it, and it was never a study tool's."""
+    if arg in RETIRED:
+        new = RETIRED[arg]
+        if new is None:
+            return (f" `{arg}` is no more: give each setting at the top level, as a region's "
+                    "are.")
+        here = next(t["function"]["parameters"]["properties"] for t in offered
+                    if t["function"]["name"] == shown)
+        if inside is not None:
+            here = here[inside]["items"]["properties"]
+        where = "" if new in here else _stray_where(new, offered, shown, inside)
+        return f" `{arg}` is now `{new}`" + (f", which {where}" if where else "") + "."
+    where = _stray_where(arg, offered, shown, inside)
+    return f" `{arg}` {where}." if where else ""
+
+
+def _strays(name: str, args: dict[str, Any], offered: list[dict[str, Any]]) -> str:
+    """Why a call to a study tool on offer isn't run, by its schema: an argument it doesn't take,
+    at its top level or in an item of one of its lists, or one it needs left out. Never loosened:
+    an argument the schema doesn't name is refused, whatever it holds (mqucifer/print-shop#504).
+    The refusal says what the tool takes, and where on offer each stray is taken (`_taken_by`),
+    in `REFUSAL_CHARS` at most, as the loop's other refusals are. "" where it's of the tool's
+    shape, as far as names go: the tool checks its values."""
+    spec = next(t["function"] for t in offered if t["function"]["name"] == name)
+    properties = spec["parameters"]["properties"]
+    takes = _named(list(properties))
+    if unknown := [a for a in args if a not in properties]:
+        return (f"refused: `{name}` wasn't run: it doesn't take {_named(unknown)}. It takes "
+                f"{takes}." + "".join(_taken_by(a, offered, name, None) for a in unknown)
+                )[:REFUSAL_CHARS]
+    if missing := [a for a in spec["parameters"].get("required", []) if a not in args]:
+        return (f"refused: `{name}` wasn't run: it needs {_named(missing)}. It takes {takes}."
+                )[:REFUSAL_CHARS]
+    for key, given in args.items():
+        held = properties[key].get("items", {})
+        if properties[key].get("type") != "array" or held.get("additionalProperties") is not False \
+                or not isinstance(given, list):
+            continue
+        one = key.removesuffix("s")
+        for k, item in enumerate(given, 1):
+            if not isinstance(item, dict):
+                continue
+            if unknown := [a for a in item if a not in held["properties"]]:
+                return (f"refused: `{name}` wasn't run: its {one} {k} doesn't take "
+                        f"{_named(unknown)}. Each of its `{key}` takes "
+                        f"{_named(list(held['properties']))}."
+                        + "".join(_taken_by(a, offered, name, key) for a in unknown)
+                        )[:REFUSAL_CHARS]
+    return ""
+
+
 def _tool(loop: StudyLoop, part: StudyPart, state: _State, name: str, args: dict[str, Any],
           started: float = 0.0, stop: threading.Event | None = None,
           ) -> tuple[str, dict[str, Any] | None]:
+    offered = _tools(part)
+    if any(t["function"]["name"] == name for t in offered) and (
+            refused := _strays(name, args, offered)):
+        return refused, None
     if name == "published":
         pattern = args.get("pattern")
         return published(str(pattern) if pattern else None, part.material,
@@ -2653,8 +2762,7 @@ def _tool(loop: StudyLoop, part: StudyPart, state: _State, name: str, args: dict
                     "them in hand:\n" + "\n".join(
                         _landed_said(state, _strategy_said(loop, part, state))), None)
         return _recommend(loop, state, args, part)
-    offered = ", ".join(t["function"]["name"] for t in _tools(part))
-    return f"no tool {name!r}: {offered}", None
+    return f"no tool {name!r}: {', '.join(t['function']['name'] for t in offered)}", None
 
 
 def _read(loop: StudyLoop, part: StudyPart, state: _State, args: dict[str, Any]) -> str:
@@ -2817,7 +2925,7 @@ def _wait(loop: StudyLoop, state: _State, started: float,
 
 def _recommend(loop: StudyLoop, state: _State, args: dict[str, Any],
                part: StudyPart | None = None) -> tuple[str, dict[str, Any] | None]:
-    chosen = str(args["candidate"]).strip()
+    chosen = str(args["recommended"]).strip()
     names = {r.candidate.name: r for r in state.readings}
     # A budget spent leaves no strength read for candidates of its own.
     spent = (loop.strategy is not None and part is not None and bool(part.cases)
@@ -2863,5 +2971,5 @@ def _recommend(loop: StudyLoop, state: _State, args: dict[str, Any],
             return ("refused: a lesson has its text", None)
         lessons.append({"text": str(item["text"]).strip(), "shown_by": shown})
     return (f"recommended: {chosen}", {"recommended": None if chosen == "none" else chosen,
-                                        "reason": str(args["reason"]).strip(),
+                                        "reason": str(args[REASON]).strip(),
                                         "lessons": lessons})

@@ -274,7 +274,7 @@ def _slow(seen: list[Any], seed: int) -> tuple[Any, Any, dict[str, int]]:
 
 def _script() -> Model:
     return Model([THREE_WALLS], [FOUR_WALLS], [BOLT], [WAIT], [WAIT], [WAIT],
-                 [("recommend", {"candidate": "c1", "reason": "it passes for the least time"})])
+                 [("recommend", {"recommended": "c1", "reason": "it passes for the least time"})])
 
 
 def _without_budget(text: str) -> str:
@@ -348,8 +348,8 @@ def test_the_model_goes_on_while_its_candidates_are_read(part: StudyPart) -> Non
         return [WAIT, WAIT]
 
     model = Model([THREE_WALLS, FOUR_WALLS],
-                  [("recommend", {"candidate": "c1", "reason": "r"})], let_go,
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c1", "reason": "r"})], let_go,
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     tables: list[str] = []
     result = run(StudyLoop(strategy=None, chat=model), part,
                  progress=lambda so_far: tables.append(table(so_far, "bar", ["standing",
@@ -543,10 +543,10 @@ def test_recommend_hands_over_readings_the_model_never_saw(part: StudyPart) -> N
         # c2 lands meanwhile, and isn't given until asked for.
         assert both.wait(10)
         time.sleep(0.1)
-        return [("recommend", {"candidate": "c2", "reason": "r"})]
+        return [("recommend", {"recommended": "c2", "reason": "r"})]
 
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS], later,
-                  [("recommend", {"candidate": "c2", "reason": "r"})])
+                  [("recommend", {"recommended": "c2", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     refused = [c.result for c in result.calls if c.tool == "recommend"][0]
     assert refused.startswith("refused: these landed and you haven't read them yet")
@@ -560,8 +560,8 @@ def test_mid_study_the_table_reads_queued_ones_as_reading_never_as_failing(
     from print_shop.study.loop import StudyResult  # noqa: PLC0415
     from print_shop.study.reading import Reading  # noqa: PLC0415
 
-    model = Model([THREE_WALLS, WAIT], [("recommend", {"candidate": "c1", "reason": "r"})],
-                  [FOUR_WALLS, WAIT], [("recommend", {"candidate": "c1", "reason": "r"})])
+    model = Model([THREE_WALLS, WAIT], [("recommend", {"recommended": "c1", "reason": "r"})],
+                  [FOUR_WALLS, WAIT], [("recommend", {"recommended": "c1", "reason": "r"})])
     done = run(StudyLoop(strategy=None, chat=model), part)
     so_far = StudyResult("reading", [*done.readings[:2], Reading(done.readings[2].candidate)],
                          [], 0, 0.0, "m")
