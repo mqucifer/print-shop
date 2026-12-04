@@ -162,7 +162,9 @@ def index(ledger: DesignLedger, run: str, upto: int | None = None) -> list[str]:
     person sent, each marked `[said N]`, and each compaction, with what it cut, and each new
     conversation. After it, each refusal and failed edit, nudge, runaway, and a conversation
     that wouldn't fit (mqucifer/print-shop#40), and a call that ended without a tool call, with
-    what it was asked (mqucifer/print-shop#47). It's what a lesson's calls are named from."""
+    what it was asked (mqucifer/print-shop#47). A call refused as over the window, or as a broken
+    tool call (mqucifer/print-shop#501), is said before the next. It's what a lesson's calls are
+    named from."""
     ended = {
         int(r["last_call"]): int(r["round"])
         for r in ledger.rows(
@@ -173,7 +175,8 @@ def index(ledger: DesignLedger, run: str, upto: int | None = None) -> list[str]:
     after: dict[int, list[str]] = {}
     for t in ledger.rows(
         "SELECT kind, name, at_call, said, estimated_before, prompt_after FROM timeline "
-        "WHERE run=? AND kind IN ('compaction', 'restart', 'stop', 'asked', 'over_window') "
+        "WHERE run=? AND kind IN ('compaction', 'restart', 'stop', 'asked', 'over_window', "
+        "'malformed_call') "
         "ORDER BY seq",
         run,
     ):
@@ -202,6 +205,15 @@ def index(ledger: DesignLedger, run: str, upto: int | None = None) -> list[str]:
             before.setdefault(at + 1, []).append(
                 f"(before call {at + 1}: call {at} was refused as over the model's window, "
                 f"{then})"
+            )
+        elif t["kind"] == "malformed_call":
+            # A broken tool call the server refused (mqucifer/print-shop#501): its answer never
+            # came, so it's said before the next call, by its kind alone.
+            again = json.loads(t["said"] or "{}").get("again")
+            then = "made again" if again else "past its tries again: malformed_call"
+            before.setdefault(at + 1, []).append(
+                f"(before call {at + 1}: call {at} came back as a broken tool call, "
+                f"{t['name']}, which the server refused, {then})"
             )
         elif t["name"] == "context_full":
             after.setdefault(at, []).append("   it wouldn't fit even compacted: context_full")

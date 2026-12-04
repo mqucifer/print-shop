@@ -7574,6 +7574,16 @@ def summarise(folder: Path) -> dict[str, Any]:
             None,
         ),
         "over_window": sum(1 for e in transcript.events_of(events) if e["kind"] == "over_window"),
+        # Calls the model answered with a broken tool call, by kind (mqucifer/print-shop#501).
+        "malformed_calls": dict(
+            sorted(
+                Counter(
+                    str(e.get("type"))
+                    for e in transcript.events_of(events)
+                    if e["kind"] == "malformed_call"
+                ).items()
+            )
+        ),
     }
     (folder / "summary.json").write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
     return found

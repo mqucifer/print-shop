@@ -210,6 +210,9 @@ class Ending(StrEnum):
     CUT_OFF = "cut off"
     TIMED_OUT = "timed out"
     UNAVAILABLE = "unavailable"
+    #: The model's reply was a broken tool call past its tries again: its own bad reply, never
+    #: the model unavailable (mqucifer/print-shop#501).
+    MALFORMED = "malformed"
     #: The person went on without it.
     WENT_ON = "went on"
     #: The part was turned to another pose first.

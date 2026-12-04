@@ -25,6 +25,7 @@ from collections.abc import Callable
 from typing import Any
 
 from print_shop.expert.client import CutOff, LLMConfig, TimedOut, stream_json_call
+from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed
 from print_shop.setup.bounds import SETTINGS, check
 from print_shop.setup.context import Seen
 from print_shop.setup.proposal import Change, PartFacts, Proposal, Source
@@ -123,15 +124,31 @@ def schema(feature_ids: list[str], skill: Skill) -> dict[str, Any]:
     }
 
 
-def propose_by_model(facts: PartFacts, skill: Skill, ask: Ask, model: str) -> Proposal:
-    """The model's reading of the part and its bounded changes; refusals recorded."""
+def propose_by_model(
+    facts: PartFacts, skill: Skill, ask: Ask, model: str, retries: int = MALFORMED_RETRIES
+) -> Proposal:
+    """The model's reading of the part and its bounded changes; refusals recorded. A reply the
+    server refused as a broken tool call is asked again, up to `retries` times, and each one's
+    kind is kept in the proposal's `call` (mqucifer/print-shop#501)."""
     read = Proposal(skill_groups=skill.ids, skill_sha256=skill.sha256)
+    malformed: list[str] = []
     try:
-        reply = ask(
-            _SYSTEM + skill.text,
-            prompt(facts, skill),
-            schema([f.id for f in facts.features], skill),
-        )
+        while True:
+            try:
+                reply = ask(
+                    _SYSTEM + skill.text,
+                    prompt(facts, skill),
+                    schema([f.id for f in facts.features], skill),
+                )
+                break
+            except Malformed as exc:
+                malformed.append(exc.kind)
+                if len(malformed) > retries:
+                    # The model's own bad reply, never the model unavailable.
+                    return read.model_copy(update={
+                        "model": f"malformed: {exc}, {len(malformed)} times running",
+                        "call": {"malformed": malformed},
+                    })
         suggestions = list(reply["changes"])
         reasoning = str(reply.get("reasoning", ""))
         design = tuple(str(n) for n in reply.get("design_notes", ()))
@@ -178,7 +195,7 @@ def propose_by_model(facts: PartFacts, skill: Skill, ask: Ask, model: str) -> Pr
     return read.model_copy(update={
         "changes": tuple(changes), "kept": tuple(kept), "reasoning": reasoning,
         "design_notes": design, "refused": tuple(refused), "model": model,
-        "call": dict(reply.get("_call") or {}),
+        "call": {**(reply.get("_call") or {}), **({"malformed": malformed} if malformed else {})},
     })
 
 

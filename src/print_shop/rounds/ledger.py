@@ -214,7 +214,9 @@ CREATE TABLE IF NOT EXISTS timeline (
     -- start, resume, stop, compaction, restart, after_action, or asked: a call that ended
     -- without a tool call, asked what's missing. reasoning_trimmed: the reasoning-trim
     -- switch's one step, on an eval's arm that turns it on. over_window: a call refused as over
-    -- the model's window, compacted and made again (mqucifer/print-shop#178). A restart's
+    -- the model's window, compacted and made again (mqucifer/print-shop#178). malformed_call:
+    -- a call the model answered with a broken tool call, which the server refused, its `name`
+    -- malformed_tool_call or incomplete_tool_call (mqucifer/print-shop#501). A restart's
     -- `name` is why the conversation started again from the record: context_full, end_checks
     -- or send_back, and none for a run from before mqucifer/print-shop#150, whose restarts
     -- were all context_full.

@@ -32,6 +32,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from print_shop.expert.malformed import MALFORMED_RETRIES, Malformed
 from print_shop.rounds import cut_reasoning
 from print_shop.rounds.box import Gone
 from print_shop.rounds.send import OverWindow
@@ -252,6 +253,10 @@ class Limits:
     # A failed call is tried this many times more before the run ends on it.
     call_retries: int = 8
     retry_wait_s: float = 15.0
+    # A call the model answered with a broken tool call, which the server refused, is made again
+    # this many times more, at once, before the run ends `malformed_call`: the model's bad reply,
+    # counted for each call and apart from `call_retries` (mqucifer/print-shop#501).
+    malformed_retries: int = MALFORMED_RETRIES
     # A run's or a bench command's seconds: the container's own limit.
     command_seconds: int = 600
     work_gb: float = 40.0
@@ -1093,10 +1098,24 @@ class Session:
         keep = getattr(self.send, "keep_stream", None)
         if callable(keep):
             keep(self.events.parent / "streams" / f"{n}.jsonl")
-        for attempt in range(self.limits.call_retries + 1):
+        attempt = malformed = 0
+        while True:
             try:
                 answer = self.send(body)
                 break
+            except Malformed as exc:
+                # The model's broken tool call, which the server refused: the same call is made
+                # again at once, as sampling differs, and past the limit it's the model's ending,
+                # never the server's (mqucifer/print-shop#501). Only the kind is kept. The count
+                # is this call's: a `call_retry` between two broken replies doesn't reset it.
+                malformed += 1
+                again = malformed <= self.limits.malformed_retries
+                # `type` is SGLang's error type: an event's `kind` is its own.
+                bad = {"type": exc.kind, "malformed": malformed}
+                self._record("malformed_call", n=n, again=again, **bad)
+                if not again:
+                    self.model_s += time.monotonic() - began
+                    return {}, Ending("malformed_call", {"error": type(exc).__name__, **bad})
             except Exception as exc:  # noqa: BLE001 - any failed call has a named ending
                 said: dict[str, Any] = {"error": type(exc).__name__, "attempts": attempt + 1}
                 status = None
@@ -1125,6 +1144,7 @@ class Session:
                     return {}, Ending("call_failed", said)
                 self._record("call_retry", n=n, **said)
                 self.sleep(self.limits.retry_wait_s * (attempt + 1))
+                attempt += 1
         took = time.monotonic() - began
         self.last_seconds = took
         self.model_s += took
