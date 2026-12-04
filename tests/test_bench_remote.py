@@ -429,7 +429,7 @@ def test_no_host_holds_a_job_past_every_budget() -> None:
 
 def _script() -> Model:
     return Model([THREE_WALLS], [FOUR_WALLS], [BOLT], [WAIT], [WAIT], [WAIT],
-                 [("recommend", {"candidate": "c1", "reason": "it passes for the least time"})])
+                 [("recommend", {"recommended": "c1", "reason": "it passes for the least time"})])
 
 
 def _without_budget(text: str) -> str:

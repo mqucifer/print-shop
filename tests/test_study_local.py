@@ -132,10 +132,10 @@ def test_defaults_passing_with_one_hot_place_get_a_region_there_lighter_than_a_w
     and the README shows the defaults plus regions first, the whole part as the alternative."""
     loading = _with(part, skin=0.6, core=13.5)
     script = Script(
-        ("read", {"why": "the whole part's core, fewer walls",
-                  "settings": {"walls": 1, "infill": 25}}),
+        ("read", {"reason": "the whole part's core, fewer walls",
+                  "walls": 1, "infill": 25}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the defaults plus a region where it's hot"}))
+        ("recommend", {"recommended": "c1", "reason": "the defaults plus a region where it's hot"}))
     result = run(StudyLoop(chat=script), part)
     base, c1, c2 = (_named(result, n) for n in (DEFAULTS, "c1", "c2"))
     assert base.passes and thin(base)
@@ -194,12 +194,12 @@ def test_where_no_region_gives_the_margin_the_study_goes_on_to_the_whole_part(
     loading = _with(part, regions_read=False, skin=0.6, core=13.5)
     script = Script(
         ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
         ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
         ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
-        ("recommend", {"candidate": "c3", "reason": "the rule's"}))
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": "c3", "reason": "the rule's"}))
     result = run(StudyLoop(least_own=1, chat=script), part)
     pattern, whole, rule = _refused(result)
     c1, c2, c3 = (_named(result, n) for n in ("c1", "c2", "c3"))
@@ -242,9 +242,9 @@ def test_regions_at_two_places_combine_into_the_lightest_pass_with_the_margin(
     _with(part, skin=1.8, core=6.0)
     script = Script(
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "it passes"}),
+        ("recommend", {"recommended": "c1", "reason": "it passes"}),
         ("wait", {}),
-        ("recommend", {"candidate": "c3", "reason": "both places"}))
+        ("recommend", {"recommended": "c3", "reason": "both places"}))
     result = run(StudyLoop(least_own=1, chat=script), part)
     (combined,) = _refused(result)
     assert "c3, the defaults plus the regions that each gave their place the margin, together: " \
@@ -319,7 +319,7 @@ def test_a_local_place_lets_a_region_there_through_and_nothing_else(part: StudyP
         return region.contains(point)
 
     def with_box(at: tuple[float, float, float]) -> Candidate:
-        return part.shaper.candidate("c1", {"why": "x", "regions": [{"cylinder": {
+        return part.shaper.candidate("c1", {"reason": "x", "regions": [{"cylinder": {
             "at": [at[0], at[1], min(at[2], 6.0)], "axis": "z", "radius": 4.0, "length": 4.0},
             "walls": 3}]})
 
@@ -379,9 +379,9 @@ def test_regions_at_three_places_leave_a_read_for_the_whole_part(part: StudyPart
     loading = _three(part)
     script = Script(
         ("wait", {}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c4", "reason": "the margin"}))
+        ("recommend", {"recommended": "c4", "reason": "the margin"}))
     result = run(StudyLoop(least_own=1, chat=script), part)
     (own,) = _refused(result)
     regions = [_named(result, n).candidate.regions for n in ("c1", "c2", "c3")]
@@ -404,9 +404,9 @@ def test_a_place_the_budget_holds_no_read_for_is_said(part: StudyPart) -> None:
     _three(part)
     script = Script(
         ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c2", "reason": "the margin"}))
+        ("recommend", {"recommended": "c2", "reason": "the margin"}))
     result = run(StudyLoop(strategy=Strategy(most_reads=4), least_own=1, chat=script), part)
     assert result.strength_reads == 4 and result.recommended == "c2"
     assert len(_named(result, "c1").candidate.regions) == 1
@@ -430,11 +430,11 @@ def test_a_lighter_whole_part_read_by_the_model_leaves_the_kept_read_for_the_who
     recommended (the review of mqucifer/print-shop#470)."""
     _three(part)
     script = Script(
-        ("read", {"why": "lighter", "settings": {"walls": 1}}),
+        ("read", {"reason": "lighter", "walls": 1}),
         ("wait", {}), ("wait", {}), ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": DEFAULTS, "reason": "the lightest"}),
+        ("recommend", {"recommended": DEFAULTS, "reason": "the lightest"}),
         ("wait", {}), ("wait", {}),
-        ("recommend", {"candidate": "c5", "reason": "the margin"}))
+        ("recommend", {"recommended": "c5", "reason": "the margin"}))
     result = run(StudyLoop(chat=script), part)
     c4, c5 = _named(result, "c4"), _named(result, "c5")
     assert c4.candidate.settings.walls == 1 and c4.passes and thin(c4)
@@ -499,7 +499,7 @@ def test_15_percent_defaults_plus_a_region_are_recommended_on_a_provisional_marg
     part.loading = loading
     result = run(StudyLoop(least_own=1, chat=Script(
         ("wait", {}),
-        ("recommend", {"candidate": "c1", "reason": "the defaults plus a region"}))), part)
+        ("recommend", {"recommended": "c1", "reason": "the defaults plus a region"}))), part)
     base, c1 = _named(result, DEFAULTS), _named(result, "c1")
     assert base.passes and thin(base) and base.worst is not None and base.worst.provisional
     assert [(p.at, p.case) for p in result_places(result)] == [(CORE_AT[0], "standing")]

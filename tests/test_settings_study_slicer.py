@@ -33,21 +33,21 @@ def read(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Sliced]:
     stl = bar(folder)
     shaper = Shaper(read_part(stl), folder / "meshes", None, _assembly(folder), "bar")
     slicing = OrcaSlicing(stl, STORE_PROFILES, folder / "meshes")
-    fitting = shaper.candidate("fitting", {"settings": {"walls": 3}, "regions": [
-        {"joints": "all", "margin": 2, "faces": True, "walls": 2, "infill": 50}]})
+    fitting = shaper.candidate("fitting", {"walls": 3, "regions": [
+        {"joints": "all", "depth": 2, "faces": True, "walls": 2, "infill": 50}]})
     # Past what the regions' 2 mm hold: the shaper refuses it before slicing
     # (mqucifer/print-shop#357), so it's made here as it was asked, for the reader to find.
     thin = replace(fitting, name="joints", regions=tuple(
         replace(r, settings=replace(r.settings, walls=5)) for r in fitting.regions))
     asked = {
         "defaults": Candidate("defaults", Settings()),
-        "walls": shaper.candidate("walls", {"settings": {"walls": 4, "infill": 30,
-                                                         "pattern": "grid", "infill_angle": 0},
+        "walls": shaper.candidate("walls", {"walls": 4, "infill": 30,
+                                            "pattern": "grid", "infill_angle": 0,
                                             "wall_sequence": "inner-outer-inner wall"}),
         "joints": thin,
         "fitting": fitting,
-        "roomy": shaper.candidate("roomy", {"settings": {"walls": 2}, "regions": [
-            {"joints": ["bar+post-bolt-1"], "margin": 6, "walls": 4, "infill": 50}]}),
+        "roomy": shaper.candidate("roomy", {"walls": 2, "regions": [
+            {"joints": ["bar+post-bolt-1"], "depth": 6, "walls": 4, "infill": 50}]}),
     }
     return {name: slicing(candidate, folder / name) for name, candidate in asked.items()}
 

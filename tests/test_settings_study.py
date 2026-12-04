@@ -168,12 +168,12 @@ def part(tmp_path: Path) -> StudyPart:
     )
 
 
-THREE_WALLS = ("read", {"why": "the skin is pulled across its layers: more walls",
-                        "settings": {"walls": 3, "infill": 25}})
-FOUR_WALLS = ("read", {"why": "between", "settings": {"walls": 4, "infill": 30,
-                                                       "pattern": "grid", "infill_angle": 0}})
-BOLT = ("read", {"why": "a ring round the hole", "settings": {"walls": 3, "infill": 25},
-                 "regions": [{"joints": ["bar+post-bolt-1"], "margin": 2, "walls": 2}]})
+THREE_WALLS = ("read", {"reason": "the skin is pulled across its layers: more walls",
+                        "walls": 3, "infill": 25})
+FOUR_WALLS = ("read", {"reason": "between", "walls": 4, "infill": 30,
+                       "pattern": "grid", "infill_angle": 0})
+BOLT = ("read", {"reason": "a ring round the hole", "walls": 3, "infill": 25,
+                 "regions": [{"joints": ["bar+post-bolt-1"], "depth": 2, "walls": 2}]})
 #: Each read is queued, and its reading given as it lands (mqucifer/print-shop#364).
 WAIT: Step = ("wait", {})
 
@@ -187,9 +187,9 @@ def test_the_defaults_are_read_first_and_two_of_its_own_before_it_recommends(
     part: StudyPart,
 ) -> None:
     model = Model(
-        [("recommend", {"candidate": DEFAULTS, "reason": "they pass"})],
+        [("recommend", {"recommended": DEFAULTS, "reason": "they pass"})],
         [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-        [("recommend", {"candidate": "c2", "reason": "the least margin it needs, for 1 min",
+        [("recommend", {"recommended": "c2", "reason": "the least margin it needs, for 1 min",
                         "lessons": [{"text": "a bar pulled across its layers needs 3 walls",
                                      "shown_by": ["defaults", "c1"]}]})],
     )
@@ -214,10 +214,10 @@ def test_a_candidate_that_fails_a_case_or_was_never_read_isnt_recommended(
     part: StudyPart,
 ) -> None:
     model = Model([THREE_WALLS, FOUR_WALLS, WAIT, WAIT],
-                  [("recommend", {"candidate": "defaults", "reason": "cheapest"})],
-                  [("recommend", {"candidate": "c9", "reason": "?"})],
-                  [("recommend", {"candidate": "none", "reason": "?"})],
-                  [("recommend", {"candidate": "c1", "reason": "the least time that passes"})])
+                  [("recommend", {"recommended": "defaults", "reason": "cheapest"})],
+                  [("recommend", {"recommended": "c9", "reason": "?"})],
+                  [("recommend", {"recommended": "none", "reason": "?"})],
+                  [("recommend", {"recommended": "c1", "reason": "the least time that passes"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     said = [c.result for c in result.calls if c.tool == "recommend"]
     assert said[0].startswith("refused: defaults doesn't pass every case: standing: its core "
@@ -231,7 +231,7 @@ def test_each_reading_says_where_the_worst_figure_is_which_way_and_the_trade_off
     part: StudyPart,
 ) -> None:
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     first, second = (c.result for c in result.calls if c.tool == "wait")
     assert first.startswith("c1: 3 walls, 25% infill\n  Orca: 35 min 30 s, 25.5 g "
@@ -251,7 +251,7 @@ def test_the_same_candidate_is_read_once(part: StudyPart) -> None:
     seen: list[Candidate] = []
     part.slicing = fake_slicing(seen)
     model = Model([THREE_WALLS, WAIT], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     assert [c.name for c in seen] == [DEFAULTS, "c1", "c2"]
     again = [c.result for c in result.calls if c.tool == "read"][1]
@@ -259,10 +259,10 @@ def test_the_same_candidate_is_read_once(part: StudyPart) -> None:
 
 
 @pytest.mark.parametrize("asked,refusal", [
-    ({"settings": {"infill": 80}}, "infill is 10 to 60"),
-    ({"settings": {"pattern": "cubic"}}, "pattern is one load reads as printed"),
-    ({"settings": {"walls": 0}}, "walls is 1 to 10"),
-    ({"settings": {"layer_height": 0.1}}, "settings are walls, top, bottom"),
+    ({"infill": 80}, "infill is 10 to 60"),
+    ({"pattern": "cubic"}, "pattern is one load reads as printed"),
+    ({"walls": 0}, "walls is 1 to 10"),
+    ({"layer_height": 0.1}, "it doesn't take `layer_height`. It takes `reason`, `rank`, `walls`"),
     ({"turn": [45, 0, 0]}, "isn't one of the poses"),
     ({"wall_sequence": "outside in"}, "wall_sequence is one of"),
     ({"regions": [{"joints": ["nothing"], "walls": 4}]}, "no joint nothing"),
@@ -271,8 +271,8 @@ def test_the_same_candidate_is_read_once(part: StudyPart) -> None:
 def test_what_neither_side_reads_is_refused_with_its_bound(
     part: StudyPart, asked: dict[str, Any], refusal: str,
 ) -> None:
-    model = Model([("read", {"why": "w", **asked})], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+    model = Model([("read", {"reason": "w", **asked})], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     assert result.calls[0].result.startswith("refused:")
     assert refusal in result.calls[0].result
@@ -282,9 +282,9 @@ def test_what_neither_side_reads_is_refused_with_its_bound(
 def test_arguments_not_of_the_tools_shape_are_refused_never_a_crash(part: StudyPart) -> None:
     """The first real run's model gave its lessons as words alone, and the study crashed."""
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("read", {"why": "w", "regions": ["round the hole"]})],
-                  [("recommend", {"candidate": "c1", "reason": "r", "lessons": [7]})],
-                  [("recommend", {"candidate": "c1", "reason": "r",
+                  [("read", {"reason": "w", "regions": ["round the hole"]})],
+                  [("recommend", {"recommended": "c1", "reason": "r", "lessons": [7]})],
+                  [("recommend", {"recommended": "c1", "reason": "r",
                                   "lessons": ["3 walls carry it across its layers"]})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     said = [c.result for c in result.calls if c.tool != "wait"]
@@ -305,7 +305,7 @@ def test_past_its_limits_it_ends_with_the_table_and_no_recommendation(part: Stud
 
 def test_it_reads_no_more_than_its_most_candidates(part: StudyPart) -> None:
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT], [BOLT, WAIT],
-                  [("recommend", {"candidate": "c2", "reason": "r"})])
+                  [("recommend", {"recommended": "c2", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model, max_candidates=2), part)
     assert [c.result for c in result.calls if c.tool == "read"][2].startswith(
         "refused: 2 candidates of your own is the most")
@@ -478,9 +478,9 @@ def test_the_walls_band_is_read_against_loads_thickness() -> None:
 def test_regions_round_the_joints_are_cylinders_round_holes_and_meshes_of_their_faces(
     part: StudyPart,
 ) -> None:
-    candidate = part.shaper.candidate("c1", {"why": "w", "regions": [
-        {"joints": "all", "margin": 2, "faces": True, "walls": 2, "infill": 40,
-         "why": "the joints carry it"},
+    candidate = part.shaper.candidate("c1", {"reason": "w", "regions": [
+        {"joints": "all", "depth": 2, "faces": True, "walls": 2, "infill": 40,
+         "reason": "the joints carry it"},
         {"name": "root", "layers": [0, 2], "top": 6},
     ]})
     bolt, latch, band = candidate.regions
@@ -591,7 +591,7 @@ def test_a_design_runs_load_needs_are_its_cases(tmp_path: Path) -> None:
 
 def _studied(part: StudyPart) -> Any:
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT], [BOLT, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "it passes for the least time",
+                  [("recommend", {"recommended": "c1", "reason": "it passes for the least time",
                                   "lessons": [{"text": "3 walls carry a bar across its layers",
                                                "shown_by": ["defaults", "c1"]}]})])
     return run(StudyLoop(strategy=None, chat=model, model="scripted"), part)
@@ -667,7 +667,7 @@ def test_past_studies_gives_the_kept_lessons_and_what_earlier_studies_recommende
     part.lessons = ("lesson 4: 3 walls carry a bar across its layers",)
     part.earlier = ("rail (rail.stl), study s: recommended 4 walls",)
     model = Model([("past_studies", {})], [THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     said = result.calls[0].result
     assert "Kept lessons for parts with these keys (long_and_narrow, joint:bolted):" in said
@@ -701,8 +701,8 @@ def test_a_region_orca_didnt_build_as_asked_fails_as_not_as_sliced_and_isnt_read
 
     part.slicing, part.loading = thinner, fake_loading(loaded)
     model = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT], [BOLT, WAIT],
-                  [("recommend", {"candidate": "c3", "reason": "the ring holds the bolt"})],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c3", "reason": "the ring holds the bolt"})],
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     ring = result.readings[3]
     assert not ring.passes and not ring.cases
@@ -814,9 +814,9 @@ def test_the_recommendation_says_what_no_test_checks_and_the_star_marks_only_tha
 ) -> None:
     """Zigzag has no row below its tests, so at 18% it's unchecked, marked *; the defaults'
     15% rectilinear is in a provisional row, marked † (mqucifer/print-shop#473)."""
-    model = Model([THREE_WALLS, WAIT], [("read", {"why": "low", "settings": {
-                      "walls": 4, "infill": 18, "pattern": "zigzag"}}), WAIT],
-                  [("recommend", {"candidate": "c2", "reason": "the least plastic"})])
+    model = Model([THREE_WALLS, WAIT], [("read", {"reason": "low", 
+                      "walls": 4, "infill": 18, "pattern": "zigzag"}), WAIT],
+                  [("recommend", {"recommended": "c2", "reason": "the least plastic"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     text = table(result, "bar", [c.name for c in CASES])
     para = text.split("**Recommended: c2**", 1)[1].split("## ", 1)[0]
@@ -831,7 +831,7 @@ def test_the_recommendation_says_what_no_test_checks_and_the_star_marks_only_tha
     assert "*" in rows["| c2"] and "†" not in rows["| c2"]
     assert "†" in rows["| defaults"] and "*" not in rows["| defaults"]
     other = Model([THREE_WALLS, WAIT], [FOUR_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     text = table(run(StudyLoop(strategy=None, chat=other), part), "bar", [c.name for c in CASES])
     assert "every core's density is within what the tests of its pattern reach" in text
 

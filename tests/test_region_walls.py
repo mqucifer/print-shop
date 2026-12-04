@@ -199,9 +199,9 @@ def test_the_models_regions_round_the_joints_are_held_to_their_depth(tmp_path: P
                                          r"(1\.9\d|2\.0\d) mm deep in the part along most of "
                                          r"its outline, which holds at most 2 walls of 0\.41 "
                                          r"mm: ask 2 or fewer"):
-        shaper.candidate("c1", {"regions": [{"joints": ["bar+post-bolt-1"], "margin": 2,
+        shaper.candidate("c1", {"regions": [{"joints": ["bar+post-bolt-1"], "depth": 2,
                                              "walls": 6}]})
-    fits = shaper.candidate("c1", {"regions": [{"joints": "all", "margin": 2, "faces": True,
+    fits = shaper.candidate("c1", {"regions": [{"joints": "all", "depth": 2, "faces": True,
                                                 "walls": 2}]})
     assert [n.split(" is ")[0] for n in fits.notes] == ["bar+post-bolt-1", "bar+lid-latch"]
     assert all(n.endswith("deep in the part along most of its outline, which holds at most 2 "
@@ -212,12 +212,12 @@ def test_the_models_regions_round_the_joints_are_held_to_their_depth(tmp_path: P
 def test_a_refused_region_isnt_sliced_and_its_reason_reaches_the_model(part: StudyPart) -> None:  # noqa: F811
     seen: list[Candidate] = []
     part.slicing, part.loading = fake_slicing(seen), fake_loading([])
-    six = ("read", {"why": "a thick ring round the hole", "regions": [
-        {"joints": ["bar+post-bolt-1"], "margin": 2, "walls": 6}]})
-    two = ("read", {"why": "the walls its depth holds", "regions": [
-        {"joints": ["bar+post-bolt-1"], "margin": 2, "walls": 2}]})
+    six = ("read", {"reason": "a thick ring round the hole", "regions": [
+        {"joints": ["bar+post-bolt-1"], "depth": 2, "walls": 6}]})
+    two = ("read", {"reason": "the walls its depth holds", "regions": [
+        {"joints": ["bar+post-bolt-1"], "depth": 2, "walls": 2}]})
     model = Model([six], [two, WAIT], [THREE_WALLS, WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     reads = [c.result for c in result.calls if c.tool == "read"]
     assert reads[0].startswith("refused: region bar+post-bolt-1 asks 6 walls")
@@ -257,9 +257,9 @@ def test_each_candidates_orca_project_is_linked_from_its_row_and_the_recommendat
 
     part.slicing, part.loading = projects, fake_loading([])
     part.workdir = out / "candidates"
-    model = Model([THREE_WALLS, WAIT], [("recommend", {"candidate": "c1", "reason": "r"})],
-                  [("read", {"why": "w", "settings": {"walls": 4}}), WAIT],
-                  [("recommend", {"candidate": "c1", "reason": "r"})])
+    model = Model([THREE_WALLS, WAIT], [("recommend", {"recommended": "c1", "reason": "r"})],
+                  [("read", {"reason": "w", "walls": 4}), WAIT],
+                  [("recommend", {"recommended": "c1", "reason": "r"})])
     result = run(StudyLoop(strategy=None, chat=model), part)
     text = table(result, "bar", [c.name for c in CASES], where=out)
     assert "| Passes | Orca project |" in text
@@ -280,9 +280,9 @@ def test_without_its_folder_the_link_is_the_projects_whole_path(
         return sliced
 
     part.slicing, part.loading = projects, fake_loading([])
-    model = Model([THREE_WALLS, WAIT], [("recommend", {"candidate": "none", "reason": "r"})],
-                  [("read", {"why": "w", "settings": {"walls": 4}}), WAIT],
-                  [("recommend", {"candidate": "none", "reason": "r"})])
+    model = Model([THREE_WALLS, WAIT], [("recommend", {"recommended": "none", "reason": "r"})],
+                  [("read", {"reason": "w", "walls": 4}), WAIT],
+                  [("recommend", {"recommended": "none", "reason": "r"})])
     text = table(run(StudyLoop(strategy=None, chat=model), part), "bar", [c.name for c in CASES])
     assert f"[part.3mf](<{(part.workdir / 'defaults' / 'part.3mf').as_posix()}>)" in text
 
