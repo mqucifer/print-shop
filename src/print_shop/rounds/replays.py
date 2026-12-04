@@ -27,6 +27,11 @@ asks for, and writes nothing in the run's folder: each replay is a folder of its
 
 A change that finds nothing to change is refused, so a replay never runs as a control by mistake.
 
+**An effort,** with the change or without it: the call sent at that reasoning effort, one of
+`send.EFFORTS`, in place of the recorded call's, under a label of its own (`effort-high`, or
+`skill-effort-high` with a change), so the same call can be compared at each
+(mqucifer/print-shop#509). With none, the call goes at the recorded call's, as its request sent it.
+
 **Each try records** the reasoning's length (characters, and tokens where the proxy says), the
 call it ends in (`build`: `write`, `edit` or `run`; `bench`; `ask`: `ask`, `send_ask` or
 `questions`; `other`, naming the tools; or `none`, with no tool call), its seconds, its finish,
@@ -53,6 +58,7 @@ from typing import Any
 from print_shop.expert.malformed import Malformed
 from print_shop.rounds import transcript
 from print_shop.rounds.lessons import ABOUT, HEADING
+from print_shop.rounds.send import EFFORTS
 from print_shop.rounds.session import _sendable
 
 DEFAULT_ROOT = Path("~/print-shop/replays")
@@ -406,6 +412,15 @@ class Replay:
         return {**asdict(self), "summary": self.summary()}
 
 
+def labelled(label: str, effort: str | None) -> str:
+    """A replay's label, with the effort it's sent at where one is given: `effort-high` for the
+    control, `skill-effort-high` for a change, and a label given keeps it after its own
+    (mqucifer/print-shop#509)."""
+    if effort is None:
+        return label
+    return f"effort-{effort}" if label == "none" else f"{label}-effort-{effort}"
+
+
 def _folder(root: Path, run: str, n: int, label: str) -> Path:
     base = root / run / f"call-{n:03}"
     for i in range(1, 1000):
@@ -425,9 +440,14 @@ def replay(
     label: str = "",
     commit: str = "",
     public: Path | None = None,
+    effort: str | None = None,
 ) -> Replay:
     """Call `n` of the run in `run_folder`, sent `times` times with `change` made, each answer
-    kept in a folder of its own under `root`. Nothing in the run's folder is written."""
+    kept in a folder of its own under `root`. Nothing in the run's folder is written. `effort`
+    sends the call at that reasoning effort, and its label says it, so the same call can be
+    compared at each (mqucifer/print-shop#509); with none, it goes as recorded."""
+    if effort is not None and effort not in EFFORTS:
+        raise Refused(f"an effort is one of {', '.join(EFFORTS)}: not {effort!r}")
     run_folder = run_folder.resolve()
     events = run_folder / "events.jsonl"
     if not events.is_file():
@@ -439,7 +459,7 @@ def replay(
         raise Refused(f"{root} is inside the run's folder: a replay changes no run's records")
     if public is not None and root.is_relative_to(public.resolve()):
         raise Refused(f"{root} is inside this repository, which is public")
-    label = label or change.kind
+    label = labelled(label or change.kind, effort)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", label):
         raise Refused(f"a label is letters, digits, `.`, `_` and `-`: not {label!r}")
     try:
@@ -447,6 +467,8 @@ def replay(
     except LookupError as exc:
         raise Refused(str(exc)) from exc
     made, places = changed(body, change, events)
+    if effort is not None:
+        made["reasoning_effort"] = effort
     folder = _folder(root, run_folder.name, n, label)
     folder.mkdir(parents=True)
     if change.text:
@@ -462,6 +484,10 @@ def replay(
             "request_sha_recorded": _body_sha(body),
             "request_sha_sent": _body_sha(made),
             "commit": commit,
+            # The effort the tries were sent at where one was given, and the recorded call's
+            # where its body sent one: with neither, the alias's (mqucifer/print-shop#509).
+            "effort": effort,
+            "effort_recorded": body.get("reasoning_effort"),
         },
         places_changed=places,
         folder=str(folder),
@@ -569,8 +595,10 @@ def _write(folder: Path, done: Replay) -> None:
             f"{', '.join(t['read_required'])} |"
         )
     change = done.change
+    at = f", at effort {change['effort']}" if change.get("effort") else ""
     head = (
         f"# {done.run}, call {done.call}: {change['kind']} {change['target']}".rstrip()
+        + at
         + f"\n\nChanged in {done.places_changed} place(s). From `{change['from']}`, at "
         f"{change['commit'] or 'an unrecorded commit'}. `replay.json` has every figure, and "
         "`request.json` what was sent.\n\n"

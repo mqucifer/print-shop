@@ -79,7 +79,7 @@ from print_shop.rounds.box import Box, Gone, Ran
 from print_shop.rounds.judge import SPONSOR, STAND_IN
 from print_shop.rounds.ledger import DesignLedger, now
 from print_shop.rounds.needs import GEOMETRY, UNSURE, Need, Reading
-from print_shop.rounds.send import ALIAS, UNKNOWN
+from print_shop.rounds.send import ALIAS, EFFORT_GIVEN, EFFORTS, UNKNOWN
 from print_shop.rounds.session import Ending, Judged, Limits, Session
 from print_shop.rounds.tools import WorkTools, recorded
 
@@ -348,6 +348,10 @@ class State:
     # person at a resume, never by the model (mqucifer/print-shop#400). None reads at
     # `capture`'s own.
     glass_lips: dict[str, Any] | None = None
+    # The reasoning effort each call's body sends, one of `send.EFFORTS`, from `--effort` at the
+    # start or a resume, never the model's to set (mqucifer/print-shop#509). None sends none, and
+    # the alias's goes. It holds for every process of the run until a resume gives another.
+    effort: str | None = None
     # Each ruling a person made in a pick on a held check (`holding.Ruling`,
     # mqucifer/print-shop#410): the check as they named it, who, their words and the ask. It
     # stays shown with the check, and the model is told it needs nothing more.
@@ -455,6 +459,12 @@ def _who_decides(by: str, path: object) -> None:
             f'{path}: `by` says who picked: "{SPONSOR}" only if they did, or '
             f'"{STAND_IN} <who>" for anyone standing in. Not {by!r}'
         )
+
+
+def _effort_known(effort: str | None) -> None:
+    """A run's `--effort` is one the served model lists, or none (mqucifer/print-shop#509)."""
+    if effort is not None and effort not in EFFORTS:
+        raise Refused(f"an effort is one of {', '.join(EFFORTS)}: not {effort!r}")
 
 
 def _rulings_read(
@@ -788,12 +798,15 @@ class Run:
         sleep: Callable[[float], None] | None = None,
         assembly_run: bool = False,
         glass_lips: dict[str, Any] | None = None,
+        effort: str | None = None,
     ) -> Run:
         """A new run's folder, made once, before any call. `assembly_run` marks a run given
         approved parts to put together, which finishes with its assembly file
-        (mqucifer/print-shop#310)."""
+        (mqucifer/print-shop#310). `effort` is the reasoning effort each call's body sends, in
+        place of the alias's (mqucifer/print-shop#509)."""
         if not NAME.fullmatch(name):
             raise Refused(f"a run's name is letters, digits, `.`, `_` and `-`: not {name!r}")
+        _effort_known(effort)
         resolved = root.expanduser().resolve()
         if resolved.is_relative_to(host.REPOSITORY.resolve()):
             raise Refused(f"{resolved} is inside this repository, which is public")
@@ -852,10 +865,15 @@ class Run:
         run.state.toolset_line = run.toolset.line(form.kind)
         run.state.start_toolset = _toolset_key(run.toolset)
         run.tools.use(run.toolset)
-        read = getattr(send, "effort", None)
-        effort, effort_from = (
-            read(alias) if callable(read) else (UNKNOWN, "its sender doesn't read LiteLLM")
-        )
+        if effort is not None:
+            # The run's own, sent in each call's body: the alias's isn't read, as it isn't sent.
+            run.state.effort = run.session.effort = effort
+            effort_from = EFFORT_GIVEN
+        else:
+            read = getattr(send, "effort", None)
+            effort, effort_from = (
+                read(alias) if callable(read) else (UNKNOWN, "its sender doesn't read LiteLLM")
+            )
         run.session._record("effort", alias=alias, effort=effort, said=effort_from)
         run._read_window()
         run.ledger.run_started(
@@ -999,6 +1017,8 @@ class Run:
             trim = run.state.trim_reasoning
             run.limits = replace(run.limits, trim_reasoning_at=trim["at"], trim_keep=trim["keep"])
             run.session.limits = run.limits
+        # Its `--effort` holds for every process of the run (mqucifer/print-shop#509).
+        run.session.effort = run.state.effort
         run.tools.use(run.toolset, run._start_toolset().required)
         run.session.restore()
         if not run.state.progress_at:
@@ -1409,6 +1429,26 @@ class Run:
         any set before. Kept in its state and its events, never the model's to set."""
         self.state.glass_lips = {**lips, "by": who}
         self.session._record("glass_lips", by=who, at_call=self.session.requests, **lips)
+        self.save()
+
+    def set_effort(self, effort: str, who: str) -> None:
+        """A person's reasoning effort for each call from here on, at a resume, in place of the
+        alias's or any given before (mqucifer/print-shop#509). Kept in its state, its events and
+        the ledger's `runs` row, never the model's to set. The same effort again changes
+        nothing."""
+        _effort_known(effort)
+        if effort == self.state.effort:
+            return
+        self.state.effort = self.session.effort = effort
+        self.session._record(
+            "effort",
+            alias=self.session.alias,
+            effort=effort,
+            said=EFFORT_GIVEN,
+            by=who,
+            at_call=self.session.requests,
+        )
+        self.ledger.run_effort(self.state.name, effort, EFFORT_GIVEN)
         self.save()
 
     def approve(self, by: str, note: str = "") -> Ending:
@@ -7554,10 +7594,12 @@ def summarise(folder: Path) -> dict[str, Any]:
         "tool_calls": len(tools),
         "by_tool_and_outcome": dict(sorted(tally.items())),
         "compactions": sum(1 for e in transcript.events_of(events) if e["kind"] == "compacted"),
+        # The run's effort as it stands: a resume's `--effort` takes the start's place
+        # (mqucifer/print-shop#509), and `calls_by_effort` says which went with which.
         "reasoning_effort": next(
             (
                 {"effort": e["effort"], "from": e["said"]}
-                for e in transcript.events_of(events)
+                for e in reversed(list(transcript.events_of(events)))
                 if e["kind"] == "effort"
             ),
             {"effort": UNKNOWN, "from": "not recorded: a run from before mqucifer/print-shop#40"},
@@ -7585,6 +7627,14 @@ def summarise(folder: Path) -> dict[str, Any]:
             )
         ),
     }
+    # The calls by the effort their body sent, where a run's `--effort` gave one; any other went
+    # with the alias's (mqucifer/print-shop#509). A run with no `--effort` has none of it.
+    given = Counter(str(c["effort"]) for c in calls if "effort" in c)
+    if given:
+        found["calls_by_effort"] = {
+            **dict(sorted(given.items())),
+            **({"alias": len(calls) - given.total()} if given.total() < len(calls) else {}),
+        }
     (folder / "summary.json").write_text(json.dumps(found, indent=1) + "\n", encoding="utf-8")
     return found
 

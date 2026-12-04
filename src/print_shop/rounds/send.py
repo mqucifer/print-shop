@@ -48,6 +48,13 @@ EFFORT_AT = (
     ("extra_body", "reasoning_effort"),
     ("extra_body", "chat_template_kwargs", "reasoning_effort"),
 )
+#: The efforts a run's or a replay's `--effort` may send as `reasoning_effort` in each call's body,
+#: as the served model's card lists them (mqucifer/print-shop#509). LiteLLM lets a request's own
+#: value beat the alias's (mqucifer/infra#91). With none given, the body sends none, and the
+#: alias's goes, read as `effort` reads it.
+EFFORTS = ("off", "low", "high", "xhigh")
+#: What the run's record says its effort came from when `--effort` set it.
+EFFORT_GIVEN = "the run's --effort"
 #: What in a 400's body says the prompt was over the model's window: LiteLLM's own error name, or
 #: the server's words, which LiteLLM passes on. Only whether it matches is kept, never the body.
 OVER_WINDOW = re.compile(
