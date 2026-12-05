@@ -1,6 +1,6 @@
 ---
 name: designing-enclosures
-description: Designs a printed enclosure, a case of a base and a lid round bought parts such as boards, a fan or a plug, from the references through each bench check, with softened edges. Use when the request's kind is enclosure, or it asks for a case, box, housing, lid, standoffs, a port or plug opening, vents, a fan mount or an LED window, and before settling needs for fit, a lid's play or edges.
+description: Designs a printed enclosure, a case of a base and a lid round bought parts such as boards, a fan or a plug, from the references through each bench check, with softened edges. Use when the request's kind is enclosure, or it asks for a case, box, housing, lid, standoffs, a port or plug opening, vents, a fan mount or an LED window, and before settling needs for fit, a lid's play, edges, or the load a clip or mount carries.
 ---
 
 # Designing enclosures
@@ -83,6 +83,14 @@ Each bench need gives `measures`, what it's about, and its command has to measur
 - An `edges` need's limit is the request's radius, in its quote. "Softened" with no figure is a question to ask.
 
 `references/checks.md` (the skill `checking-enclosures`) says what `edges` and `clearance --max-gap` answer and how to read them.
+
+**A part that carries a load.** An enclosure, a clip or a mount that something pushes or hangs on, such as a fin a cushion presses sideways, is read with `load` as well as `edges`. The figure is the request's, with no default, as an edge's radius is:
+
+- **The need** is `measures` `load`: `load clip.json --weight W --at X,Y,Z --toward DIR`, with W and the way it pushes from the request, and its quote the words that give W. `--weight` is in kg, so where the request gives a push in newtons, or no figure, ask with `questions`.
+- **The assembly file** names the part, its `material` and its `layers`, and `held`, the plane of the flat faces it's fixed by, such as `{"plane": "x=0", "how": "fixed"}`. One part needs no joints. `fit-bed clip.json` reads it against the bed, `measures` `bed-fit`.
+- **Read its weakest place:** where the reply puts the worst pull across the layers. A fin pushed sideways bends most at its root, so lay it so its layers run along that bend, or thicken the root. Then round its edges, last as ever.
+
+The skill `designing-furniture` says what the assembly file holds, how to lay a part so its layers suit its pull, and how to read `load`'s reply: read it with `skill` before writing the need.
 
 ### 5. The base and the lid
 

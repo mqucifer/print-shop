@@ -46,6 +46,11 @@ SPECS_BEFORE = {
     "enclosure": 27843,
     "furniture": 28210,
 }
+#: An enclosure has furniture's `load` and `fit-bed` too (mqucifer/print-shop#512): furniture's
+#: list, and `edges`' share as it was, each within what it was before.
+SPECS_BEFORE["enclosure"] = SPECS_BEFORE["furniture"] + (
+    SPECS_BEFORE["enclosure"] - SPECS_BEFORE["core"]
+)
 TOOLSETS: dict[str, toolsets.Toolset] = {
     "every": toolsets.EVERY,
     "core": toolsets.CORE,

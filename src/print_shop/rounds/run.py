@@ -5082,7 +5082,9 @@ class Run:
             named,
             part=list(self.state.part or []),
             assigned=joints.given_this_run(request, self._breakdown_latest()),
-            expected="fit-bed" in self.toolset.commands,
+            # A furniture run's, by its toolset: an enclosure has `fit-bed` too, and isn't
+            # built to a skeleton (mqucifer/print-shop#512).
+            expected=self.toolset is toolsets.FURNITURE,
             given=self.state.given or {},
         )
         if found is None:

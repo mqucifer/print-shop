@@ -270,17 +270,54 @@ STAINED_GLASS = Toolset(
     added=STAINED_GLASS_COMMANDS,
     standing=("light", "capture", "pause"),
 )
+#: `load` and `fit-bed`, with their measures: the parts under the request's weight, and each
+#: against the bed (mqucifer/print-shop#156). Furniture has them, and an enclosure too, as a clip
+#: or a mount carries a load as well as having edges a finger meets (mqucifer/print-shop#512).
+#: The weight is the request's, with no default, so a `load` need quotes it; a `lift` need, the
+#: assembly lifted by one part with the rest hanging by their own weight
+#: (mqucifer/print-shop#170), has no figure to quote. **No standing checks:** which file is the
+#: assembly, and what weight goes where, are a need's to say.
+LOAD_COMMANDS = ("load", "fit-bed")
+LOAD_MEASURES = (
+    Measure(
+        "load",
+        "the joined parts under the request's weight: each part's strain against its "
+        "layers, each joint's force, and how far the loaded place moves",
+        ("load",),
+        "load assembly.json --weight KG --at X,Y,Z",
+        limits=("--weight",),
+        limited=True,
+    ),
+    # Lifted by one part (mqucifer/print-shop#170): its limit is the parts' own weight, which
+    # the bench works out, so the request gives none.
+    Measure(
+        "lift",
+        "the joined parts lifted by one of them, every other hanging by its own weight: "
+        "each joint's force, and a dovetail's latch against what it has to hold",
+        ("load",),
+        "load assembly.json --lift PART",
+        flag="--lift",
+    ),
+    Measure(
+        "bed-fit",
+        "each part fits the bed, laid on the side it's printed on",
+        ("fit-bed",),
+        "fit-bed assembly.json",
+    ),
+)
 #: A case round bought parts: a box and its lid, fitted to boards, a fan or a plug, with softened
 #: edges (mqucifer/print-shop#60). The core holds most of what it needs: references drawn by
 #: whoever writes the request, `clearance` round them, its `--max-gap` for a lid that mustn't be
 #: loose (a `fit` need), and `rays`, `thin`, `wall`, `info` and `render --cut`. It adds `edges`,
-#: each outside edge sharp or rounded, and its skill.
+#: each outside edge sharp or rounded, and its skill. A clip, a mount or a bracket is soft-edged
+#: and carries a load, so it adds `load` and `fit-bed` as furniture has them, and
+#: `designing-furniture` to read for how (mqucifer/print-shop#512).
 #:
 #: **No standing checks.** A standing check runs with no need behind it, so it needs a limit of
 #: the bench's own and the files it reads. An edge's radius is the request's, with no default,
 #: and which files close the case is the model's to say, so `edges` is a need's check, settled
 #: with the request's radius, and `thin` reads every file as for any kind.
-ENCLOSURE_COMMANDS = ("edges",)
+ENCLOSURE_COMMANDS = ("edges", *LOAD_COMMANDS)
 ENCLOSURE = Toolset(
     "enclosure",
     "enclosure",
@@ -296,8 +333,10 @@ ENCLOSURE = Toolset(
             limits=("--min-radius",),
             limited=True,
         ),
-    ),
-    CORE_SKILLS + ("designing-enclosures",),
+    )
+    + LOAD_MEASURES,
+    # Its own skill last: `said` names it as the one that says how to use the kind's commands.
+    CORE_SKILLS + ("designing-furniture", "designing-enclosures"),
     # Its own, the core's two, and the clearances and walls a printed case is sized by
     # (mqucifer/print-shop#60, mqucifer/print-shop#61).
     required=("designing-enclosures", *CORE_REQUIRED, "ref-fdm"),
@@ -305,44 +344,13 @@ ENCLOSURE = Toolset(
 )
 #: Furniture: a part bigger than the bed, printed as several and joined, that carries a weight
 #: (mqucifer/print-shop#156, M20's side table). `load` reads the joined parts under the request's
-#: weight, with FreeCAD's FEM in the second image, and `fit-bed` each part against the bed. The
-#: weight is the request's, with no default, so a `load` need quotes it; a `lift` need, the
-#: assembly lifted by one part with the rest hanging by their own weight
-#: (mqucifer/print-shop#170), has no figure to quote. **No standing checks:**
-#: which file is the assembly, and what weight goes where, are a need's to say.
-FURNITURE_COMMANDS = ("load", "fit-bed")
+#: weight, with FreeCAD's FEM in the second image, and `fit-bed` each part against the bed.
+FURNITURE_COMMANDS = LOAD_COMMANDS
 FURNITURE = Toolset(
     "furniture",
     "furniture",
     CORE_COMMANDS + FURNITURE_COMMANDS,
-    CORE_MEASURES
-    + (
-        Measure(
-            "load",
-            "the joined parts under the request's weight: each part's strain against its "
-            "layers, each joint's force, and how far the loaded place moves",
-            ("load",),
-            "load assembly.json --weight KG --at X,Y,Z",
-            limits=("--weight",),
-            limited=True,
-        ),
-        # Lifted by one part (mqucifer/print-shop#170): its limit is the parts' own weight,
-        # which the bench works out, so the request gives none.
-        Measure(
-            "lift",
-            "the joined parts lifted by one of them, every other hanging by its own weight: "
-            "each joint's force, and a dovetail's latch against what it has to hold",
-            ("load",),
-            "load assembly.json --lift PART",
-            flag="--lift",
-        ),
-        Measure(
-            "bed-fit",
-            "each part fits the bed, laid on the side it's printed on",
-            ("fit-bed",),
-            "fit-bed assembly.json",
-        ),
-    ),
+    CORE_MEASURES + LOAD_MEASURES,
     CORE_SKILLS + ("designing-furniture",),
     required=("designing-furniture", *CORE_REQUIRED),
     added=FURNITURE_COMMANDS,
@@ -419,7 +427,8 @@ def refusal(kind: str | None) -> str | None:
         why = f"names more than one kind's toolset, {_listed(tuple(str(t.kind) for t in found))}"
     else:
         why = "has no toolset"
-    own = tuple(c for t in KINDS.values() for c in t.added)
+    # Once each: `load` and `fit-bed` come in two kinds' (mqucifer/print-shop#512).
+    own = tuple(dict.fromkeys(c for t in KINDS.values() for c in t.added))
     return (
         f"the request's `## Kind`, `{kind.strip()}`, {why}, so it would get the core toolset, "
         f"without any kind's own bench commands ({_listed(own)}). The kinds with a toolset are "
@@ -433,9 +442,19 @@ def of_run(kind: str | None, toolsets: bool) -> Toolset:
     return named(kind) if toolsets else EVERY
 
 
-def where(command: str) -> Toolset | None:
-    """The kind's toolset a command comes in, if it isn't the core's."""
-    return next((t for t in KINDS.values() if command in t.added), None)
+def homes(command: str) -> tuple[Toolset, ...]:
+    """The kinds' toolsets a command comes in, none for the core's: `load` comes in both
+    furniture's and an enclosure's (mqucifer/print-shop#512)."""
+    return tuple(t for t in KINDS.values() if command in t.added)
+
+
+def said_in(found: tuple[Toolset, ...]) -> str:
+    """Where a command or a measure is, as a refusal says it: `the furniture toolset`, or `the
+    enclosure and furniture toolsets`."""
+    titles = [t.title for t in found]
+    if len(titles) == 1:
+        return f"the {titles[0]} toolset"
+    return f"the {', '.join(titles[:-1])} and {titles[-1]} toolsets"
 
 
 def _listing(toolset: Toolset) -> str:
@@ -457,10 +476,10 @@ def wrong_with(need: Need, toolset: Toolset, said: str = "") -> list[str]:
     words = need.argv()
     command = words[0] if words else ""
     if command and command not in toolset.commands:
-        home = where(command)
-        if home is not None:
+        home = homes(command)
+        if home:
             return [
-                f"{shown}: `{command}` is in the {home.title} toolset, and this run's is "
+                f"{shown}: `{command}` is in {said_in(home)}, and this run's is "
                 f"{toolset.title}: a request's `## Kind` loads it"
             ]
         return [f"{shown}: `{command}` isn't a bench command of this run's"]
@@ -470,8 +489,8 @@ def wrong_with(need: Need, toolset: Toolset, said: str = "") -> list[str]:
         ]
     measure = toolset.measure(need.measures)
     if measure is None:
-        other = next((t for t in KINDS.values() if t.measure(need.measures)), None)
-        there = f": it's in the {other.title} toolset" if other is not None else ""
+        other = tuple(t for t in KINDS.values() if t.measure(need.measures))
+        there = f": it's in {said_in(other)}" if other else ""
         return [
             f"{shown}: `{need.measures}` isn't a measure of this run's toolset{there}. Its "
             f"measures are: {_listing(toolset)}"

@@ -696,6 +696,19 @@ def test_a_furniture_run_given_no_skeleton_says_so_at_the_stop(tmp_path: Path) -
     ) in stop_of(run)
 
 
+def test_an_enclosure_run_given_no_skeleton_reads_none_though_it_has_fit_bed(
+    tmp_path: Path,
+) -> None:
+    """mqucifer/print-shop#512: an enclosure has `fit-bed` for a clip or a mount, and isn't a
+    furniture run built to a skeleton, so it isn't told none was found."""
+    request = REQUEST.replace("## Stops", "## Kind\nenclosure\n\n## Stops")
+    run = started(tmp_path, None, SLOT, request=request)
+    assert "fit-bed" in run.toolset.commands
+    assert run.drive().name == "met"
+    assert joints.HEADING not in (run.folder / "approvals" / "1" / "stop.md").read_text()
+    assert not (run.folder / "rounds" / "001" / "joints.json").exists()
+
+
 # The skeleton's own faults, read with no run
 
 

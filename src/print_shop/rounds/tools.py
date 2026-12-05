@@ -1534,8 +1534,8 @@ class WorkTools:
         """A command of another kind's toolset, which this run hasn't loaded."""
         if command not in COMMANDS or command in self.toolset.commands:
             return None
-        home = toolsets.where(command)
-        kind = f"the {home.title} toolset" if home is not None else "no toolset of this run's"
+        home = toolsets.homes(command)
+        kind = toolsets.said_in(home) if home else "no toolset of this run's"
         mine = ", ".join(f"`{c}`" for c in self.toolset.commands)
         reply = (
             f"`{command}` is in {kind}, and this run's is {self.toolset.title}: a request's "
