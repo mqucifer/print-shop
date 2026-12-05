@@ -435,7 +435,7 @@ def test_a_read_with_no_stated_memory_that_only_a_remote_holds_waits_bounded_too
     assert len(_waits(said)) == 1
 
 
-def test_a_memfree_that_rises_in_time_lets_it_run_there(tmp_path: Path) -> None:
+def test_a_memavailable_that_rises_in_time_lets_it_run_there(tmp_path: Path) -> None:
     clock = _Stepped()
     found, root, said = _pool(tmp_path, 15.0, bound=30.0, clock=clock)
     read = _Read(found)

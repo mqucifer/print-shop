@@ -274,7 +274,7 @@ def test_where_no_host_states_more_the_honest_no_answer_stands(tmp_path: Path) -
     assert "no host states more for a load: its answer stands" in pool.said()
 
 
-def test_a_host_whose_memfree_holds_no_more_leaves_the_answer_and_says_why(
+def test_a_host_whose_memavailable_holds_no_more_leaves_the_answer_and_says_why(
     tmp_path: Path,
 ) -> None:
     """Its MemAvailable under its floor plus the 8g, with nothing of this process's there to
