@@ -7,14 +7,14 @@ own, the same `docker run`, what it saved brought back. Here it stands for a hos
 state a larger memory for a load. The CAE suite's `load/one.json` is read in a container of
 `SMALL`, which it meets: a check of a step's need against its room refuses it, or the kernel
 stops it, and the host says so (`host.killed_met`). Offered
-the stand-in's `OFFERED` (it holds about 120 MiB at most, so a busy Docker's MemFree holds it
-too), it reads, and every figure is the same read's in 3g here, but for the seconds
+the stand-in's `OFFERED` (it holds about 120 MiB at most, so a busy Docker's MemAvailable holds
+it too), it reads, and every figure is the same read's in 3g here, but for the seconds
 each step took.
 
 Docker here is shared with other sessions' benches, which the stand-in's reservation would count
-against its MemFree as any remote's does (`Remote.others`, tested in `tests/test_bench_remote.py`
-and `tests/test_bench_offer.py`): here they're left out, as a remote of its own wouldn't have
-them.
+against its MemAvailable as any remote's does (`Remote.others`, tested in
+`tests/test_bench_remote.py` and `tests/test_bench_offer.py`): here they're left out, as a remote
+of its own wouldn't have them.
 """
 
 from __future__ import annotations

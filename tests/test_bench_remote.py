@@ -77,7 +77,10 @@ def _log(root: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def _meminfo(root: Path, free_gib: float, available_gib: float = 90.0) -> None:
+def _meminfo(root: Path, available_gib: float, free_gib: float = 2.0) -> None:
+    """The made-up host's `/proc/meminfo`: its MemAvailable `available_gib`, and its MemFree
+    small, as a host whose page cache holds its files reads it: never what its floor counts
+    (mqucifer/print-shop#516)."""
     (root / "meminfo").write_text(f"MemTotal: 127000000 kB\nMemFree: {int(free_gib * 1024**2)} "
                                   f"kB\nMemAvailable: {int(available_gib * 1024**2)} kB\n")
 
@@ -274,16 +277,22 @@ def test_a_host_whose_images_arent_this_ones_by_id_is_refused(tmp_path: Path) ->
     assert "doesn't answer" in (down.refused() or "")
 
 
-def test_a_job_isnt_started_where_memfree_is_under_its_floor_plus_the_job(
+def test_a_job_isnt_started_where_memavailable_is_under_its_floor_plus_the_job(
     tmp_path: Path,
 ) -> None:
+    """MemAvailable is read, never MemFree (mqucifer/print-shop#516): both low, it's refused,
+    saying MemAvailable; MemFree low and MemAvailable over the floor plus the job, a page cache
+    the kernel gives back, it's taken."""
     root = tmp_path / "spark"
     there = _remote(root, memory="15g")
-    _meminfo(root, free_gib=12.5, available_gib=90)
-    with pytest.raises(NoRoom, match="MemFree is 12.5 GiB, under its floor of 10.0 GiB plus "
-                                     "the job's 3.0 GiB"):
+    _meminfo(root, available_gib=12.5, free_gib=2.5)
+    with pytest.raises(NoRoom, match="MemAvailable is 12.5 GiB, under its floor of 10.0 GiB "
+                                     "plus the job's 3.0 GiB") as refused:
         there.reserve(3072)
-    _meminfo(root, free_gib=15.5)
+    assert "MemFree" not in str(refused.value)
+    assert refused.value.available_mb == 12800 and refused.value.need_mb == 13312
+    assert "needs MemAvailable 13.0 GiB, has 12.5" in refused.value.needs()
+    _meminfo(root, available_gib=15.5, free_gib=2.5)
     first = there.reserve(3072)
     with pytest.raises(NoRoom, match="3.0 GiB this study's other jobs there may take yet"):
         there.reserve(3072)
@@ -291,17 +300,31 @@ def test_a_job_isnt_started_where_memfree_is_under_its_floor_plus_the_job(
     assert there.reserve(3072)
 
 
-def test_what_its_running_jobs_hold_already_is_out_of_memfree(tmp_path: Path) -> None:
+def test_a_host_whose_meminfo_says_no_memavailable_is_refused(tmp_path: Path) -> None:
+    """Its MemFree alone, however much, is never read in its place: the host is lost to the
+    study, as one whose `/proc/meminfo` said nothing at all (mqucifer/print-shop#516)."""
+    root = tmp_path / "spark"
+    there = _remote(root)
+    (root / "meminfo").write_text("MemTotal: 127000000 kB\nMemFree: 90000000 kB\n")
+    with pytest.raises(HostLost, match="spark's /proc/meminfo didn't say MemAvailable"):
+        there.reserve(3072)
+    assert not there.held()
+    (root / "meminfo").write_text("MemTotal: 127000000 kB\nMemFree: 90000000 kB\n"
+                                  "MemAvailable: 90000000 kB\n")
+    assert there.reserve(3072)
+
+
+def test_what_its_running_jobs_hold_already_is_out_of_memavailable(tmp_path: Path) -> None:
     """A job of 3g holding 1 GiB now (as `docker stats` says) may take 2 GiB more."""
     root = tmp_path / "spark"
     there = _remote(root)
     name = there.reserve(3072)
     (root / "running").mkdir(exist_ok=True)
     (root / "running" / name).write_text("3g")
-    _meminfo(root, free_gib=14.9)
+    _meminfo(root, available_gib=14.9)
     with pytest.raises(NoRoom):
         there.reserve(3072)
-    _meminfo(root, free_gib=15.0)
+    _meminfo(root, available_gib=15.0)
     assert there.reserve(3072)
 
 
@@ -385,7 +408,7 @@ def test_the_fastest_host_for_a_kind_is_preferred_as_measured(tmp_path: Path) ->
 def test_a_host_refused_for_its_memory_is_passed_over_and_asked_again(tmp_path: Path) -> None:
     root = tmp_path / "spark"
     there = _remote(root)
-    _meminfo(root, free_gib=11.0)
+    _meminfo(root, available_gib=11.0)
     pool = Pool(Slots(Budget(3 * 1024, 2)), [there], here_runner=_here)
     here_full = threading.Event()
     let_go = threading.Event()
@@ -400,14 +423,14 @@ def test_a_host_refused_for_its_memory_is_passed_over_and_asked_again(tmp_path: 
     here_full.wait(timeout=30)
     threading.Timer(1.0, let_go.set).start()
     with pool.take(3072, 2, kind="load b"):
-        assert pool.where() == "here", "spark's MemFree held none: it waited"
+        assert pool.where() == "here", "spark's MemAvailable held none: it waited"
     holding.join()
     assert pool.places[1].refusals == 1, "asked once, then not again until a job ended"
-    assert "spark's free memory held no more 1 times" in pool.said()
+    assert "spark's MemAvailable or disk held no more 1 times" in pool.said()
     pool.places[1].no_room_until = 0.0
-    _meminfo(root, free_gib=30.0)
+    _meminfo(root, available_gib=30.0)
     with pool.take(3072, 2, kind="load c"), pool.take(3072, 2, kind="load d"):
-        assert pool.where() == "spark", "its MemFree holds one now"
+        assert pool.where() == "spark", "its MemAvailable holds one now"
 
 
 def test_a_job_runs_only_in_the_slot_its_thread_holds(tmp_path: Path) -> None:
@@ -529,11 +552,13 @@ def test_the_hosts_command_checks_each_host_and_starts_no_job(
     root = tmp_path / "spark"
     fake = _remote(root)
     monkeypatch.setattr(RemoteHost, "docker", lambda self: fake.docker)
-    _meminfo(root, free_gib=27.0)
+    _meminfo(root, available_gib=27.0)
     assert remote.main(["hosts"], SETTINGS) == 0
     said = capsys.readouterr().out
-    assert "spark (spark): cores 5-9,15-19, 15.0 GiB for jobs, MemFree kept over 10.0 GiB" in said
-    assert "MemFree 27.0 GiB, 5 jobs of 3g over its floor now" in said
+    assert ("spark (spark): cores 5-9,15-19, 15.0 GiB for jobs, MemAvailable kept over "
+            "10.0 GiB") in said
+    assert "MemAvailable 27.0 GiB, 5 jobs of 3g over its floor now" in said
+    assert "MemFree" not in said
     assert not any("extracted" in e for e in _log(root))
     assert remote.main(["hosts"], {}) == 0
     assert remote.main(["send", "pc"], SETTINGS) == 2
@@ -730,7 +755,7 @@ def test_every_bench_container_on_the_host_counts_at_its_limit(tmp_path: Path) -
     one with no label counts at the most a bench command takes."""
     root = tmp_path / "spark"
     there = _remote(root)
-    _meminfo(root, free_gib=19.5)
+    _meminfo(root, available_gib=19.5)
     (root / "others").write_text("print-bench-aaaaaaaaaaaa 3072\nprint-bench-bbbbbbbbbbbb\n"
                                  "llm-server 99999\n")
     with pytest.raises(NoRoom, match="7.0 GiB other bench containers there hold"):
@@ -878,7 +903,7 @@ def test_a_job_holds_its_memory_on_the_host_from_its_reservation_to_its_end(
     process counts the job at its whole limit: by one labelled container of its own."""
     root = tmp_path / "spark"
     there = _remote(root)
-    _meminfo(root, free_gib=15.5)
+    _meminfo(root, available_gib=15.5)
     (root / "slow_in").write_text("1.5")
     name = there.reserve(3072)
     with pytest.raises(NoRoom, match="3.0 GiB other bench containers there hold"):

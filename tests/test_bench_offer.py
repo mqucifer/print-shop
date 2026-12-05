@@ -274,14 +274,14 @@ def test_where_no_host_states_more_the_honest_no_answer_stands(tmp_path: Path) -
     assert "no host states more for a load: its answer stands" in pool.said()
 
 
-def test_a_host_whose_memfree_holds_no_more_leaves_the_answer_and_says_why(
+def test_a_host_whose_memavailable_holds_no_more_leaves_the_answer_and_says_why(
     tmp_path: Path,
 ) -> None:
-    """Its MemFree under its floor plus the 8g, with nothing of this process's there to end:
-    nothing is started, and the first answer stands, said."""
+    """Its MemAvailable under its floor plus the 8g, with nothing of this process's there to
+    end: nothing is started, and the first answer stands, said."""
     root = tmp_path / "spark"
     there = _remote(root)
-    _meminfo(root, free_gib=17.0)
+    _meminfo(root, available_gib=17.0)
     pool = Pool(Slots(Budget(4 * 1024, 4)), [there], here_runner=_here())
     planted = _planted(tmp_path / "job")
     with pool.take(3072, 2, kind="load standing"):
@@ -289,7 +289,8 @@ def test_a_host_whose_memfree_holds_no_more_leaves_the_answer_and_says_why(
     assert done.host == HERE and _record(planted.folder, done)["verdict"] == "NO ANSWER"
     assert _runs(root) == []
     said = pool.said()
-    assert "no host with more read it: spark: spark's MemFree is 17.0 GiB, under its floor" in said
+    assert ("no host with more read it: spark: spark's MemAvailable is 17.0 GiB, under its "
+            "floor") in said
     assert "plus the job's 8.0 GiB" in said
 
 
