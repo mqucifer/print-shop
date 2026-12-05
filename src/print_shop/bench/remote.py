@@ -12,7 +12,7 @@ run it. This runs one on a host named in the Mac's settings:
     BENCH_HOST_SPARK_CORES=5-9,15-19
     # the memory its jobs may hold at once
     BENCH_HOST_SPARK_MEMORY=15g
-    # the MemFree never to go under
+    # the MemAvailable never to go under
     BENCH_HOST_SPARK_FLOOR=10g
 
 Each comment is a line of its own: the settings' reader takes all of a line after `=` as its
@@ -27,8 +27,8 @@ states one larger than that container's: the same command, read there in this me
 the host's budget and over its floor as any job is (`pool.Pool.offer`). A host that states none is
 offered nothing; one that states it as anything but a size over 4g is refused. The budget,
 `_MEMORY`, is this process's own, not shared with another process's jobs there; what keeps the
-host safe across them is the MemFree floor, which counts every bench container there by its
-label.
+host safe across them is the MemAvailable floor, which counts every bench container there by
+its label.
 
 **What a job does there** is what it does here (`host.run`), by that host's own Docker
 (`docker -H ssh://TARGET`): the same `docker run`, with the same limits, user and no network, its
@@ -39,15 +39,20 @@ saved are brought back into the job's folder. Its record names the host (`BENCH_
 `report.how_it_ran`). Its volumes are removed as it ends, however it ends.
 
 **It touches only its own:** every container and volume it makes is named `print-bench-` and a
-new id, and it never asks Docker about anything else on the host. What a host's free memory
-is, it reads from `/proc/meminfo` in a container of its own.
+new id, and it never asks Docker about anything else on the host. What a host's MemAvailable
+is, it reads from `/proc/meminfo` in a container of its own; one whose `/proc/meminfo` doesn't
+say it is refused (`Remote.probe`).
 
 **Refusals:**
 - A host whose image IDs differ from this host's, either image, or that has one missing, is
   refused (`Remote.refused`): the same figures need the same image.
-- A job isn't started where the host's MemFree is under its floor plus the job's limit, plus
-  what this process's other jobs there may still take up (`Remote.reserve`). MemFree, not
-  MemAvailable: on a unified-memory GPU machine the GPU's memory is counted in MemFree.
+- A job isn't started where the host's MemAvailable is under its floor plus the job's limit,
+  plus what this process's other jobs there may still take up (`Remote.reserve`). MemAvailable,
+  not MemFree (mqucifer/print-shop#516; the Sponsor, 2026-12-05: count reclaimable memory): the
+  host's page cache, which the kernel gives back to a job, is in MemAvailable and not in
+  MemFree, and a host whose cache held its files read its MemFree under the floor for every
+  job. A GPU's allocations on a unified-memory machine lower MemAvailable too, so its share is
+  still counted.
 
 **Images go over** by `docker save` piped into the host's `docker load`, and are checked by ID
 (`send`, as `scripts/bench.py send HOST`), where its disk keeps `host.FLOOR_GB` free with the
@@ -175,7 +180,7 @@ class RemoteHost:
     name: str
     ssh: str
     cores: tuple[int, ...]
-    #: The memory its jobs may hold at once, and the MemFree never to go under, in MiB.
+    #: The memory its jobs may hold at once, and the MemAvailable never to go under, in MiB.
     memory_mb: int
     floor_mb: int
     #: The larger memory a `load` that met its container's is offered there, in MiB, or 0 where
@@ -188,7 +193,7 @@ class RemoteHost:
 
     def said(self) -> str:
         return (f"{self.name} ({self.ssh}): cores {cpuset(self.cores)}, "
-                f"{self.memory_mb / 1024:.1f} GiB for jobs, MemFree kept over "
+                f"{self.memory_mb / 1024:.1f} GiB for jobs, MemAvailable kept over "
                 f"{self.floor_mb / 1024:.1f} GiB"
                 + (f", a load that met its memory offered {self.load_mb / 1024:.1f} GiB"
                    if self.load_mb else ""))
@@ -241,24 +246,26 @@ def stated(env: dict[str, str]) -> list[RemoteHost]:
 
 
 class NoRoom(RuntimeError):
-    """A host's free memory or disk, read now, holds no more of this job: its message says
-    why, and its figures what it needs and has (mqucifer/print-shop#429). By memory: `free_mb`,
-    the MemFree read, and `need_mb`, the least that holds it: its floor (`floor_mb`), the job's
-    limit (`job_mb`), what this process's other jobs there may take yet (`pending_mb`) and what
-    other bench containers there hold (`others_mb`), each in MiB. By disk (`disk`): the GB free
-    on its Docker disk, `free_gb`, and the least that holds it, `need_gb`."""
+    """A host's MemAvailable or Docker disk, read now, holds no more of this job: its message
+    says why, and its figures what it needs and has (mqucifer/print-shop#429). By memory:
+    `available_mb`, the MemAvailable read, and `need_mb`, the least that holds it: its floor
+    (`floor_mb`), the job's limit (`job_mb`), what this process's other jobs there may take yet
+    (`pending_mb`) and what other bench containers there hold (`others_mb`), each in MiB. By
+    disk (`disk`): the GB free on its Docker disk, `free_gb`, and the least that holds it,
+    `need_gb`."""
 
-    def __init__(self, message: str, *, free_mb: int = 0, need_mb: int = 0, floor_mb: int = 0,
-                 job_mb: int = 0, pending_mb: int = 0, others_mb: int = 0, disk: bool = False,
-                 free_gb: float = 0.0, need_gb: float = 0.0) -> None:
+    def __init__(self, message: str, *, available_mb: int = 0, need_mb: int = 0,
+                 floor_mb: int = 0, job_mb: int = 0, pending_mb: int = 0, others_mb: int = 0,
+                 disk: bool = False, free_gb: float = 0.0, need_gb: float = 0.0) -> None:
         super().__init__(message)
-        self.free_mb, self.need_mb, self.floor_mb, self.job_mb = free_mb, need_mb, floor_mb, job_mb
+        self.available_mb, self.need_mb = available_mb, need_mb
+        self.floor_mb, self.job_mb = floor_mb, job_mb
         self.pending_mb, self.others_mb = pending_mb, others_mb
         self.disk, self.free_gb, self.need_gb = disk, free_gb, need_gb
 
     def needs(self) -> str:
-        """What it needs and has, plainly: `needs MemFree 24.0 GiB, has 20.4`, and what makes up
-        the need."""
+        """What it needs and has, plainly: `needs MemAvailable 24.0 GiB, has 20.4`, and what
+        makes up the need."""
         if self.disk:
             return (f"needs {self.need_gb:.1f} GB free on its Docker disk, has "
                     f"{self.free_gb:.1f}")
@@ -267,8 +274,8 @@ class NoRoom(RuntimeError):
             parts.append(f"{self.pending_mb / 1024:.1f} this study's other jobs there may take yet")
         if self.others_mb:
             parts.append(f"{self.others_mb / 1024:.1f} other bench containers there hold")
-        return (f"needs MemFree {self.need_mb / 1024:.1f} GiB, has {self.free_mb / 1024:.1f} "
-                f"({' plus '.join(parts)})")
+        return (f"needs MemAvailable {self.need_mb / 1024:.1f} GiB, has "
+                f"{self.available_mb / 1024:.1f} ({' plus '.join(parts)})")
 
 
 class RanPastThere(HostLost):
@@ -562,26 +569,30 @@ class Remote:
     def _new(self) -> str:
         return f"{PREFIX}{uuid.uuid4().hex[:12]}"
 
-    def memory_free_mb(self) -> int:
-        """The host's MemFree now, in MiB, read in a container of its own."""
+    def memory_available_mb(self) -> int:
+        """The host's MemAvailable now, in MiB, read in a container of its own."""
         return self.probe()[0]
 
     def probe(self) -> tuple[int, float]:
-        """The host's MemFree now, in MiB, and its Docker disk's free space, in GB: read in one
-        container of its own."""
+        """The host's MemAvailable now, in MiB, and its Docker disk's free space, in GB: read in
+        one container of its own.
+
+        Raises:
+            HostLost: If its `/proc/meminfo` doesn't say MemAvailable, or its `df` its disk.
+        """
         uid, gid = _user()
         done = self._run("--rm", "--name", self._new(), *self._helper(), "--user",
                           f"{uid}:{gid}", self._bench_image(), "sh", "-c",
                           "cat /proc/meminfo && df -B1 /")
         text = done.stdout.decode(errors="replace")
         found = _meminfo(text)
-        if "MemFree" not in found:
-            raise HostLost(f"{self.name}'s /proc/meminfo didn't say MemFree")
+        if "MemAvailable" not in found:
+            raise HostLost(f"{self.name}'s /proc/meminfo didn't say MemAvailable")
         try:
             disk = int(text.strip().splitlines()[-1].split()[3]) / host.GB
         except (IndexError, ValueError) as exc:
             raise HostLost(f"{self.name}'s df didn't say its Docker disk's free space") from exc
-        return found["MemFree"], disk
+        return found["MemAvailable"], disk
 
     def others_mb(self, held: dict[str, int]) -> int:
         """The memory limits, in MiB, of the bench containers on the host that aren't this
@@ -628,18 +639,19 @@ class Remote:
         return sum(max(0, limit - using.get(name, 0)) for name, limit in held.items())
 
     def reserve(self, memory_mb: int) -> str:
-        """A name for a job of `memory_mb` to start under, as the host's free memory holds it:
-        read now, one reservation at a time, its MemFree over its floor plus the job's limit,
+        """A name for a job of `memory_mb` to start under, as the host's MemAvailable holds it:
+        read now, one reservation at a time, its MemAvailable over its floor plus the job's limit,
         plus what this process's other jobs there may take yet. `release` it as the job ends.
 
         Raises:
-            NoRoom: If its free memory doesn't hold it now, saying what it read.
+            NoRoom: If its MemAvailable or Docker disk doesn't hold it now, saying what it read.
             HostLost: If the host doesn't answer.
         """
         with self._lock:
-            free, disk = self.probe()
+            available, disk = self.probe()
             pending = self._still_to_take(self._held)
-            self._room(free, disk, memory_mb, pending, self.others(self._held), len(self._held) + 1)
+            self._room(available, disk, memory_mb, pending, self.others(self._held),
+                       len(self._held) + 1)
             name = self._new()
             # Held from now to its end by a container of its own, labelled with its memory and
             # disk: so another process counts it whole while its files go over, before its own
@@ -648,7 +660,8 @@ class Remote:
             self._held[name] = memory_mb
             try:
                 self._hold(name, memory_mb)
-                self._room(free, disk, memory_mb, pending, self.others(self._held), len(self._held))
+                self._room(available, disk, memory_mb, pending, self.others(self._held),
+                           len(self._held))
             except BaseException:
                 # NoRoom, or SSH failing as the hold was made or the count read again: the
                 # reservation is let go, and its hold removed by its own name where it can be,
@@ -660,17 +673,18 @@ class Remote:
                 raise
             return name
 
-    def _room(self, free: int, disk: float, memory_mb: int, pending: int,
+    def _room(self, available: int, disk: float, memory_mb: int, pending: int,
               others: tuple[int, float], jobs: int) -> None:
-        """Raises NoRoom where the host's MemFree or its Docker disk, as read, doesn't hold one
-        more job of `memory_mb` over their floors."""
+        """Raises NoRoom where the host's MemAvailable or its Docker disk, as read, doesn't hold
+        one more job of `memory_mb` over their floors."""
         need = self.host.floor_mb + memory_mb + pending + others[0]
-        if free < need:
-            raise NoRoom(f"{self.name}'s MemFree is {free / 1024:.1f} GiB, under its floor "
-                         f"of {self.host.floor_mb / 1024:.1f} GiB plus the job's "
+        if available < need:
+            raise NoRoom(f"{self.name}'s MemAvailable is {available / 1024:.1f} GiB, under its "
+                         f"floor of {self.host.floor_mb / 1024:.1f} GiB plus the job's "
                          f"{memory_mb / 1024:.1f} GiB, {pending / 1024:.1f} GiB this "
                          f"study's other jobs there may take yet and {others[0] / 1024:.1f} "
-                         "GiB other bench containers there hold", free_mb=free, need_mb=need,
+                         "GiB other bench containers there hold", available_mb=available,
+                         need_mb=need,
                          floor_mb=self.host.floor_mb, job_mb=memory_mb, pending_mb=pending,
                          others_mb=others[0])
         room = host.FLOOR_GB + WORK_GB * jobs + others[1]
@@ -972,7 +986,7 @@ def _settings() -> dict[str, str]:
 
 def main(argv: list[str], env: dict[str, str] | None = None) -> int:
     """`hosts`: each remote host the settings name, whether its Docker answers, its images'
-    IDs against this host's, and its MemFree against its floor. `send NAME [bench|cae]`: the
+    IDs against this host's, and its MemAvailable against its floor. `send NAME [bench|cae]`: the
     images, or one, sent there and checked. Neither starts a job."""
     try:
         found = {h.name: h for h in stated(_settings() if env is None else env)}
@@ -992,9 +1006,9 @@ def main(argv: list[str], env: dict[str, str] | None = None) -> int:
                 print(f"  refused: {why}")
                 worst = 1
                 continue
-            free = remote.memory_free_mb()
-            room = (free - stated_host.floor_mb) // megabytes(host.MEMORY)
-            print(f"  its images are this host's, by ID; MemFree {free / 1024:.1f} GiB, "
+            available = remote.memory_available_mb()
+            room = (available - stated_host.floor_mb) // megabytes(host.MEMORY)
+            print(f"  its images are this host's, by ID; MemAvailable {available / 1024:.1f} GiB, "
                   f"{max(0, room)} jobs of {host.MEMORY} over its floor now")
         return worst
     if argv[:1] == ["send"] and len(argv) in (2, 3):

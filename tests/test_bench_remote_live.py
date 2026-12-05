@@ -2,8 +2,8 @@
 
 Skipped unless opted in, as in CI: `PRINT_SHOP_TEST_REMOTE` is the host's SSH target,
 `PRINT_SHOP_TEST_REMOTE_CORES` the cores its jobs are pinned to, and
-`PRINT_SHOP_TEST_REMOTE_FLOOR` the MemFree never to go under. Its jobs hold at most `MEMORY`
-there. The Mac's settings aren't read: the host is the opt-in's alone.
+`PRINT_SHOP_TEST_REMOTE_FLOOR` the MemAvailable never to go under. Its jobs hold at most
+`MEMORY` there. The Mac's settings aren't read: the host is the opt-in's alone.
 
     PRINT_SHOP_TEST_REMOTE=HOST PRINT_SHOP_TEST_REMOTE_CORES=5-9,15-19 \\
     PRINT_SHOP_TEST_REMOTE_FLOOR=10g uv run pytest -m remote -rs tests/test_bench_remote_live.py
@@ -139,7 +139,7 @@ def test_a_load_on_the_remote_host_reads_every_figure_as_here(
     tmp_path: Path, fixtures: Path, there: Remote,
 ) -> None:
     stated = there.host
-    print(f"\n{stated.said()}: MemFree {there.memory_free_mb() / 1024:.1f} GiB before")
+    print(f"\n{stated.said()}: MemAvailable {there.memory_available_mb() / 1024:.1f} GiB before")
     work = fixtures
 
     alone = _job(work, tmp_path / "alone")
@@ -162,7 +162,7 @@ def test_a_load_on_the_remote_host_reads_every_figure_as_here(
     for t in threads:
         t.join()
     print(pool.said())
-    print(f"MemFree {there.memory_free_mb() / 1024:.1f} GiB after")
+    print(f"MemAvailable {there.memory_available_mb() / 1024:.1f} GiB after")
     assert len(results) == 3
     assert {r.host for _, r, _ in results.values()} == {"here", "remote"}
     for job, result, cores in results.values():
@@ -234,7 +234,8 @@ def _apart(mine: Any, theirs: Any, where: str = "") -> list[tuple[str, Any, Any]
 def test_a_load_that_meets_a_small_local_limit_reads_there_with_more_as_the_same_read(
     tmp_path: Path, fixtures: Path, there: Remote,
 ) -> None:
-    print(f"\n{there.host.said()}: MemFree {there.memory_free_mb() / 1024:.1f} GiB before")
+    print(f"\n{there.host.said()}: MemAvailable "
+          f"{there.memory_available_mb() / 1024:.1f} GiB before")
     alone = _job(fixtures, tmp_path / "here")
     here = _record(alone, run_here(alone))
     assert here["verdict"] == "OK", here.get("why")
@@ -250,7 +251,7 @@ def test_a_load_that_meets_a_small_local_limit_reads_there_with_more_as_the_same
         assert pool.where() == "here"
         done = pool.run(small)
     print(pool.said())
-    print(f"MemFree {there.memory_free_mb() / 1024:.1f} GiB after")
+    print(f"MemAvailable {there.memory_available_mb() / 1024:.1f} GiB after")
     assert done.host == there.name, pool.said()
     offered = _record(small, done)
     met = offered["ran"]["offered"]
@@ -284,7 +285,7 @@ def test_a_job_with_a_large_folder_of_files_goes_over_and_reads(
     """`load/one.json` with about `BULK_MB` MB of made-up files beside it, sent with it as a
     large assembly sends its parts, evenly or with one of `largest_mb`: they go over, it reads
     there, and its figures are a plain read's there."""
-    print(f"\nMemFree {there.memory_free_mb() / 1024:.1f} GiB before")
+    print(f"\nMemAvailable {there.memory_available_mb() / 1024:.1f} GiB before")
     job = _job(fixtures, tmp_path / "bulk")
     extra = []
     sizes = [BULK_MB * 10**6 // BULK_FILES] * BULK_FILES
@@ -309,7 +310,7 @@ def test_a_job_with_a_large_folder_of_files_goes_over_and_reads(
     except Exception as exc:
         print(f"failed: {type(exc).__name__}, kind {getattr(exc, 'kind', '')!r}: {exc}")
         raise
-    print(f"MemFree {there.memory_free_mb() / 1024:.1f} GiB after")
+    print(f"MemAvailable {there.memory_available_mb() / 1024:.1f} GiB after")
     record = _record(job, done)
     assert record["verdict"] == alone["verdict"] == "OK"
     assert _figures(record["numbers"]) == _figures(alone["numbers"])

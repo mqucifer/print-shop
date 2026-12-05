@@ -1,13 +1,13 @@
 """Specification for a read waiting for a host's room: said, and bounded (mqucifer/print-shop#429).
 
 A candidate's cases may be read only on a host that states a load's memory (`Pool.take`'s
-`group_stated`, mqucifer/print-shop#425). Where that host's MemFree stays under its floor plus
-the job, the read waits: it says so once, with the host, its MemFree, its floor and the job's
-memory, and again only on a material change or hourly; past a stated bound it ends as NO ROOM,
+`group_stated`, mqucifer/print-shop#425). Where that host's MemAvailable stays under its floor
+plus the job, the read waits: it says so once, with the host, its MemAvailable, its floor and the
+job's memory, and again only on a material change or hourly; past a stated bound it ends as NO ROOM,
 said with the figures, and is never read on a host that can't hold it in its place.
 
-The remote is made up: `tests/fake_docker.py` stands in for `docker -H ssh://HOST`, its MemFree
-`ROOT/meminfo`. Docker and SSH are never asked, and every part is made up.
+The remote is made up: `tests/fake_docker.py` stands in for `docker -H ssh://HOST`, its
+`/proc/meminfo` `ROOT/meminfo`. Docker and SSH are never asked, and every part is made up.
 
 A wait's time is the pool's clock, and a test that times one steps that clock itself (`_Stepped`):
 each read takes its slot on its own thread, and what the test reads or changes between steps
@@ -49,13 +49,13 @@ from tests.test_bench_remote import (
 from tests.test_settings_study import CASES, part  # noqa: F401 - `part` is a fixture
 from tests.test_study_orders import ENV, _furniture_run, _script
 
-#: spark states 8g for a load over its floor of 10g: a read there needs MemFree of 18 GiB.
+#: spark states 8g for a load over its floor of 10g: a read there needs MemAvailable of 18 GiB.
 LOAD_MB = 8 * 1024
 #: The bound, in s, as a test runs it: the settings' is hours.
 BOUND = 2.0
 #: How often, in s, a waiting read looks again here (`_quick`): the pool's is 10 s.
 LOOK_AGAIN = 0.1
-NEEDS = r"needs MemFree 18\.0 GiB, has 15\.0 \(its floor 10\.0 GiB plus the job's 8\.0\)"
+NEEDS = r"needs MemAvailable 18\.0 GiB, has 15\.0 \(its floor 10\.0 GiB plus the job's 8\.0\)"
 
 
 @pytest.fixture(autouse=True)
@@ -64,14 +64,14 @@ def _quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pool_mod, "LOOK_AGAIN", LOOK_AGAIN)
 
 
-def _pool(tmp_path: Path, free_gib: float, bound: float = BOUND,
+def _pool(tmp_path: Path, available_gib: float, bound: float = BOUND,
           here: Callable[[BenchJob], JobResult] | None = None,
           clock: Clock | None = None) -> tuple[Pool, Path, list[str]]:
-    """Here and spark, spark's MemFree `free_gib`, and each line the pool says of a wait. Its
-    clock `clock`, else the host's."""
+    """Here and spark, spark's MemAvailable `available_gib`, and each line the pool says of a
+    wait. Its clock `clock`, else the host's."""
     root = tmp_path / "spark"
     there = _remote(root)
-    _meminfo(root, free_gib)
+    _meminfo(root, available_gib)
     found = Pool(Slots(Budget(8 * 1024, 4)), [there], here_runner=here or _never,
                  room_wait=bound, clock=clock)
     said: list[str] = []
@@ -226,8 +226,8 @@ class _Stepped(Clock):
 
 
 def test_a_wait_for_a_hosts_room_is_said_once_with_its_figures(tmp_path: Path) -> None:
-    """MemFree jitters under a GiB as it waits: one line, the host, its MemFree as read, the
-    floor and the job's memory, and when it will end."""
+    """MemAvailable jitters under a GiB as it waits: one line, the host, its MemAvailable as
+    read, the floor and the job's memory, and when it will end."""
     clock = _Stepped()
     found, root, said = _pool(tmp_path, 15.0, clock=clock)
     read = _Read(found)
@@ -311,7 +311,7 @@ def test_a_host_that_ended_a_wait_isnt_waited_for_again_until_it_takes_a_job(
     tmp_path: Path,
 ) -> None:
     """The next case of the candidate, and the next candidate, look once and end at once; once
-    its MemFree holds one, it takes it, and is waited for again."""
+    its MemAvailable holds one, it takes it, and is waited for again."""
     clock = _Stepped()
     found, root, said = _pool(tmp_path, 15.0, clock=clock)
     first = _Read(found)
@@ -374,10 +374,10 @@ def test_each_waiting_read_keeps_its_own_bound_and_its_own_line(tmp_path: Path) 
 def test_a_read_is_ended_only_on_its_own_refusal_never_while_another_reserves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """spark ended a wait as NO ROOM; then its MemFree rose to hold one read. c2 reserves there,
-    which takes until the test lets it go on, and holds spark's budget as it does; c3 comes in
-    that gap and finds no slot. It isn't ended on spark's old refusal: it waits for c2, and then
-    reads there itself, by the MemFree it read (mqucifer/print-shop#431's review)."""
+    """spark ended a wait as NO ROOM; then its MemAvailable rose to hold one read. c2 reserves
+    there, which takes until the test lets it go on, and holds spark's budget as it does; c3
+    comes in that gap and finds no slot. It isn't ended on spark's old refusal: it waits for c2,
+    and then reads there itself, by the MemAvailable it read (mqucifer/print-shop#431's review)."""
     clock = _Stepped()
     found, root, said = _pool(tmp_path, 15.0, bound=30.0, clock=clock)
     spark = found.places[1]
@@ -421,7 +421,7 @@ def test_a_read_with_no_stated_memory_that_only_a_remote_holds_waits_bounded_too
     tmp_path: Path,
 ) -> None:
     """Not only a read projected past its own memory: a candidate whose largest case here's
-    budget can't hold may go only to spark, and used to wait for ever where spark's MemFree
+    budget can't hold may go only to spark, and used to wait for ever where spark's MemAvailable
     held none. It's said and bounded the same way."""
     root = tmp_path / "spark"
     there = _remote(root)
@@ -429,7 +429,7 @@ def test_a_read_with_no_stated_memory_that_only_a_remote_holds_waits_bounded_too
     found = Pool(Slots(Budget(4 * 1024, 4)), [there], here_runner=_never, room_wait=BOUND)
     said: list[str] = []
     found.on_said = lambda line: said.append(line) if line else None
-    with pytest.raises(NoRoomInTime, match=r"spark needs MemFree 16\.0 GiB, has 15\.0"), \
+    with pytest.raises(NoRoomInTime, match=r"spark needs MemAvailable 16\.0 GiB, has 15\.0"), \
             found.take(6 * 1024, 2, kind="load standing", group="c1", group_mb=6 * 1024):
         pass
     assert len(_waits(said)) == 1
@@ -451,7 +451,7 @@ def test_a_memfree_that_rises_in_time_lets_it_run_there(tmp_path: Path) -> None:
 def test_a_wait_for_this_processs_own_job_there_is_neither_said_nor_bounded(
     tmp_path: Path,
 ) -> None:
-    """MemFree holds one read of 8g and not two: the second waits for the first, which ends
+    """MemAvailable holds one read of 8g and not two: the second waits for the first, which ends
     past the bound, and then reads there. Room comes as a job of this process ends."""
     clock = _Stepped()
     found, _, said = _pool(tmp_path, 20.0, bound=0.3, clock=clock)
@@ -493,8 +493,10 @@ def test_a_studys_pool_takes_its_bound_from_the_settings(tmp_path: Path) -> None
 # --------------------------------------------------------------------------
 
 
-def _study(part: StudyPart, tmp_path: Path, free_gib: float) -> tuple[Pool, list[str]]:  # noqa: F811
-    found, _, said = _pool(tmp_path, free_gib)
+def _study(
+    part: StudyPart, tmp_path: Path, available_gib: float,  # noqa: F811
+) -> tuple[Pool, list[str]]:
+    found, _, said = _pool(tmp_path, available_gib)
     part.slots = found
     part.loading = BenchLoad(tmp_path / "assembly.json", "bar", found.run)
     part.workdir = tmp_path / "study"
@@ -507,12 +509,12 @@ def test_a_candidate_with_no_room_is_not_read_as_no_room_never_in_a_smaller_memo
     part: StudyPart, tmp_path: Path,  # noqa: F811
 ) -> None:
     """One case projected past its own memory: the candidate's cases are read on spark alone.
-    Its MemFree stays under: each case ends as NO ROOM, and none is read here or in its own
+    Its MemAvailable stays under: each case ends as NO ROOM, and none is read here or in its own
     memory in its place, as a host that's down would be (mqucifer/print-shop#425)."""
     found, said = _study(part, tmp_path, 15.0)
     reading = read_candidate(part, Candidate(DEFAULTS, Settings(), turn=part.turn))
     assert reading.error.startswith("not read: NO ROOM for its ")
-    assert "spark needs MemFree 18.0 GiB, has 15.0" in reading.error
+    assert "spark needs MemAvailable 18.0 GiB, has 15.0" in reading.error
     assert not reading.cases
     assert "was read in its own" not in found.said()
     assert len(_waits(said)) == 1
@@ -547,7 +549,7 @@ def test_a_study_whose_defaults_found_no_room_says_so_and_reports(
     assert result.ended.startswith("the profile's own settings weren't read, so nothing was "
                                    "studied: not read: NO ROOM for its ")
     text = table(result, "bar", [c.name for c in CASES])
-    assert "ended as NO ROOM" in text and "needs MemFree 18.0 GiB, has 15.0" in text
+    assert "ended as NO ROOM" in text and "needs MemAvailable 18.0 GiB, has 15.0" in text
 
 
 def test_the_studys_log_studymd_and_waiting_file_say_the_wait(
@@ -577,11 +579,11 @@ def test_the_studys_log_studymd_and_waiting_file_say_the_wait(
     clock.until_ended(read)
     read.outcome()
     printed = capsys.readouterr().out
-    assert printed.count(" waits for room on spark: it needs MemFree 18.0 GiB, has 15.0") == 1
+    assert printed.count(" waits for room on spark: it needs MemAvailable 18.0 GiB, has 15.0") == 1
     assert "waited 0 min for room, and was placed on spark" in printed
     assert len(files) == 1
     waiting, study_md = files[0]
-    assert waiting.startswith("c1's `load standing` waits for room on spark: it needs MemFree")
+    assert waiting.startswith("c1's `load standing` waits for room on spark: it needs MemAvailable")
     assert f"**Waiting:** {waiting.strip()}." in study_md
     assert not (out / orders.WAITING).exists(), "gone once nothing waits"
     assert "**Waiting:**" not in (out / "study.md").read_text()

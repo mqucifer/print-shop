@@ -5,8 +5,8 @@ Each host has its slots (`budget.Slots`): this one's read from Docker less what'
 before (mqucifer/print-shop#364); a remote's as its settings state them, its memory for jobs and
 its cores, each job given cores of its own from them to be pinned to (`remote.RemoteHost`). A
 slice runs only here, where Orca is. A bench job goes to whichever host has room for it now, its
-memory and cores free and, on a remote, its MemFree over its floor plus the job's limit
-(`Remote.reserve`), read before it starts.
+memory and cores free and, on a remote, its MemAvailable over its floor plus the job's limit
+(`Remote.reserve`, mqucifer/print-shop#516), read before it starts.
 
 **Where there's room on more than one, the fastest for its kind, as measured:** each host's
 seconds for each kind of job (its command's words, the same for every candidate under a case)
@@ -39,17 +39,17 @@ floor as any job is, and its record names the host, its limit and what it met wh
 and the budget line says why.
 
 **A read that waits for a host's room says so, and waits only so long** (mqucifer/print-shop#429).
-Where every host a job may go to has refused it for its free memory or disk (`remote.NoRoom`), and
-none of this process's jobs is there to end and make room, what holds it is the host's own: a job
-stated a load's memory, and as much one with none that only a remote may take, as a group set
+Where every host a job may go to has refused it for its MemAvailable or disk (`remote.NoRoom`),
+and none of this process's jobs is there to end and make room, what holds it is the host's own: a
+job stated a load's memory, and as much one with none that only a remote may take, as a group set
 there or one too large for here's budget. Each waiting job's wait is said once, in its own line
-(`on_said`, and `waiting` while it lasts), with the host, its MemFree as read, its floor and the
-job's memory, and again only where those change by a GiB or more, or every hour. After
+(`on_said`, and `waiting` while it lasts), with the host, its MemAvailable as read, its floor and
+the job's memory, and again only where those change by a GiB or more, or every hour. After
 `room_wait` (`ROOM_WAIT_KEY` in the settings, else `ROOM_WAIT`), it ends as NO ROOM
 (`NoRoomInTime`), said with the figures, and is never read on a host that can't hold it in its
 place: a host's floor is the person's. Each job keeps its own bound. A host that ended a wait
 so isn't waited for again until it takes a job: a job that comes later and that it alone may take
-looks again once, its MemFree read afresh, and ends so too.
+looks again once, its MemAvailable read afresh, and ends so too.
 
 Standard library only: this runs outside the image.
 """
@@ -148,12 +148,12 @@ class Clock:
 @dataclass(frozen=True)
 class _Wait:
     """A job's wait for a host's room, as its line last said it: said again only where the
-    host's MemFree moves by `MATERIAL_MB`, its need or its kind (memory or disk) changes, or
-    `SAY_AGAIN` passes."""
+    host's MemAvailable moves by `MATERIAL_MB`, its need or its kind (memory or disk) changes,
+    or `SAY_AGAIN` passes."""
 
     line: str
     at: float
-    free_mb: int
+    available_mb: int
     need_mb: int
     disk: bool
 
@@ -170,7 +170,8 @@ class Place:
     #: The jobs it ran, and each kind's seconds.
     placed: int = 0
     seconds: dict[str, list[float]] = field(default_factory=dict)
-    #: Where its free memory last held no more: not asked again until then, or a job there ends.
+    #: Where its MemAvailable or disk last held no more: not asked again until then, or a job
+    #: there ends.
     no_room_until: float = 0.0
     no_room: str = ""
     refused: NoRoom | None = None
@@ -460,7 +461,7 @@ class Pool:
     def _waiting(self, places: list[Place], take: tuple[int, float], what: str,
                  began: float | None, fresh: set[str]) -> float | None:
         """Since when the job has waited for a host's own room, where every place it may go to
-        refused it for its free memory or disk with none of this process's jobs there to end
+        refused it for its MemAvailable or disk with none of this process's jobs there to end
         and make room, or None: said once, again on a material change or hourly, and ended as
         NO ROOM past `room_wait` (mqucifer/print-shop#429). `take` is the job's token and when
         it came; `fresh` the places whose reservation this look itself refused.
@@ -476,7 +477,7 @@ class Pool:
         told: list[str] = []
         with self._lock:
             # Its last reservation's refusal stands until it takes a job: a look that found its
-            # budget held for a moment by another job reserving there read no MemFree.
+            # budget held for a moment by another job reserving there read no MemAvailable.
             refused = [p for p in places if p.remote is not None and p.refused is not None]
             # By the jobs placed there alone: another job's hold as it's only reserving isn't
             # one that will end and make room.
@@ -519,12 +520,12 @@ class Pool:
                     last = place.waits.get(token)
                     if last is not None and now - last.at < SAY_AGAIN \
                             and found.disk == last.disk and found.need_mb == last.need_mb \
-                            and abs(found.free_mb - last.free_mb) < MATERIAL_MB:
+                            and abs(found.available_mb - last.available_mb) < MATERIAL_MB:
                         continue
                     line = (f"{what} waits for room on {place.name}: it {found.needs()}. It's "
                             f"read there once there's room, or ends as NO ROOM at {ends:%H:%M} "
                             "UTC")
-                    place.waits[token] = _Wait(line, now, found.free_mb, found.need_mb,
+                    place.waits[token] = _Wait(line, now, found.available_mb, found.need_mb,
                                                found.disk)
                     told.append(line)
         if text:
@@ -844,7 +845,8 @@ class Pool:
             if place.down:
                 said += f". {place.name} took no more jobs: {place.down}"
             if place.refusals:
-                said += (f". {place.name}'s free memory held no more {place.refusals} times, "
+                said += (f". {place.name}'s MemAvailable or disk held no more {place.refusals} "
+                         "times, "
                          f"last: {place.no_room}")
             if place.ran_past:
                 said += (f". {place.ran_past} jobs ran past their limits on {place.name}, each "
