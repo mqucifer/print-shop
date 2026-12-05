@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from print_shop.rounds import needs, toolsets, transcript
+from print_shop.rounds import needs, skills, toolsets, transcript
 from print_shop.rounds.run import Refused, Run
 from tests.rounds_fakes import Scripted, tool
 from tests.test_intake import BROKEN_DOWN
@@ -337,9 +337,99 @@ def test_an_enclosure_run_loads_its_toolset_and_skill(tmp_path: Path) -> None:
     assert "`edges` is in the enclosure toolset" in refused["reply"]
 
 
-# A kind's toolset, said at the start (mqucifer/print-shop#445)
+# An enclosure that carries a load (mqucifer/print-shop#512)
 
 FURNITURE = toolsets.FURNITURE
+CLIP_REQUEST = """A clip-on holder that snaps onto a bar, with a fin a cushion pushes sideways.
+
+## Requirements
+
+- The fin holds a 2 kg push from the side.
+- Its edges rounded to at least 1 mm where skin touches.
+
+## Kind
+
+enclosure
+"""
+PUSH = "The fin holds a 2 kg push from the side"
+
+
+def test_an_enclosure_has_load_and_fit_bed_as_furniture_has_them() -> None:
+    """A clip has edges skin touches and a fin a cushion pushes on: the enclosure kind reads both,
+    `load` and `fit-bed` with furniture's own measures, limits and checks."""
+    assert ENCLOSURE.added == ("edges", "load", "fit-bed")
+    assert set(ENCLOSURE.added) <= set(needs.COMMANDS)
+    for name in ("load", "lift", "bed-fit"):
+        assert ENCLOSURE.measure(name) == FURNITURE.measure(name), name
+    load = ENCLOSURE.measure("load")
+    assert load is not None and load.limited and load.limits == ("--weight",)
+    assert ENCLOSURE.said("enclosure").startswith(
+        "This run's toolset is enclosure: the core's bench commands and `edges`, `load`, "
+        "`fit-bed`, and the `designing-enclosures` skill"
+    )
+    assert ENCLOSURE.line("enclosure").endswith("`fit-on`, `bend`, `edges`, `load`, `fit-bed`.")
+    assert toolsets.homes("load") == (ENCLOSURE, FURNITURE) == toolsets.homes("fit-bed")
+    assert toolsets.homes("edges") == (ENCLOSURE,) and toolsets.homes("info") == ()
+    # Its skill points to furniture's for how to use them, so a run can read that one.
+    assert "designing-furniture" in skills.registry(ENCLOSURE.skills)
+    body = skills.registry(ENCLOSURE.skills)["designing-enclosures"][1]
+    assert "**A part that carries a load.**" in body
+    assert "`load clip.json --weight W --at X,Y,Z --toward DIR`" in body
+    assert "The skill `designing-furniture` says what the assembly file holds" in body
+
+
+def test_a_load_need_under_the_enclosure_kind_takes_its_figure_from_the_request() -> None:
+    def read_clip(entry: dict[str, Any], toolset: toolsets.Toolset = ENCLOSURE) -> list[str]:
+        return needs.read([entry], CLIP_REQUEST, "", toolset)[1]
+
+    pushed = "load clip.json --weight 2 --at 10,0,30 --toward -x"
+    assert read_clip(need(pushed, "load", quote=PUSH)) == []
+    assert "its limit 3 isn't in its quote" in read_clip(
+        need("load clip.json --weight 3 --at 10,0,30 --toward -x", "load", quote=PUSH)
+    )[0]
+    assert "a `load` need gives its limit, `--weight`" in read_clip(
+        need("load clip.json --at 10,0,30", "load", quote=PUSH)
+    )[0]
+    assert read_clip(need("fit-bed clip.json", "bed-fit", quote=PUSH)) == []
+    assert read_clip(need("load clip.json --lift clip", "lift", quote=PUSH)) == []
+    edges = "Its edges rounded to at least 1 mm where skin touches"
+    assert read_clip(need("edges clip.step --min-radius 1", "edges", quote=edges)) == []
+    # A run without either kind is told both have it.
+    (said,) = read_clip(need(pushed, "load", quote=PUSH), CORE)
+    assert "`load` is in the enclosure and furniture toolsets, and this run's is the core" in said
+    (said,) = read(need("info frame.step", "load"))
+    assert "`load` isn't a measure of this run's toolset: it's in the enclosure and " in said
+
+
+def test_an_enclosure_run_names_load_and_fit_bed_in_its_start_and_its_bench_tool(
+    tmp_path: Path,
+) -> None:
+    run, model = started(
+        tmp_path, [tool("skill", name="designing-furniture")], request=CLIP_REQUEST
+    )
+    assert run.toolset is ENCLOSURE
+    for command in ("edges", "load", "fit-bed"):
+        assert run.tools._not_in_toolset(command) is None, command
+    assert run.state.toolset_line is not None
+    assert run.state.toolset_line.endswith("`edges`, `load`, `fit-bed`.")
+    assert run.drive().name == "blocked"
+    start = model.bodies[0]["messages"][1]["content"]
+    assert "the core's bench commands and `edges`, `load`, `fit-bed`, and the" in start
+    assert "**A part that carries a load.**" in start, "its skill is whole in the start"
+    bench = next(s for s in run.tools.specs if s["function"]["name"] == "bench")
+    for command in ("`edges`", "`load`", "`fit-bed`"):
+        assert command in bench["function"]["description"], command
+    (read_it,) = [e for e in replies(run) if e["name"] == "skill"]
+    assert read_it["outcome"] == "ok" and "# Designing furniture" in read_it["reply"]
+    core, _ = started(tmp_path / "core", [tool("bench", command="load clip.json --weight 2")])
+    assert core.drive().name == "blocked"
+    refused = replies(core)[0]
+    assert refused["why"] == "not_in_toolset"
+    assert "`load` is in the enclosure and furniture toolsets" in refused["reply"]
+
+
+# A kind's toolset, said at the start (mqucifer/print-shop#445)
+
 #: A request whose kind is a base kind with a qualifier, as docs/rounds.md offers one to mark an
 #: assembly run.
 ASSEMBLY_REQUEST = """Two given blocks, bolted face to face, under 5 kg on the top one.

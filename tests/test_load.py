@@ -1512,7 +1512,8 @@ def test_the_furniture_toolset_gives_load_and_fit_bed_and_its_skill() -> None:
     assert FURNITURE.required[0] == "designing-furniture"
     assert "designing-furniture" in skills.registry(FURNITURE.skills)
     assert "designing-furniture" not in skills.registry(toolsets.CORE.skills)
-    assert toolsets.where("load") is FURNITURE and toolsets.where("fit-bed") is FURNITURE
+    # An enclosure has them too (mqucifer/print-shop#512).
+    assert FURNITURE in toolsets.homes("load") and FURNITURE in toolsets.homes("fit-bed")
     assert "`load`, `fit-bed`" in FURNITURE.said() and "`designing-furniture`" in FURNITURE.said()
 
 
@@ -1530,7 +1531,9 @@ def test_a_load_need_takes_its_weight_from_the_request() -> None:
         "`fit-bed` doesn't measure that: `load` does" in read(need("fit-bed table.json", "load"))[0]
     )
     core = read(need("load table.json --weight 5 --at 200,200,520", "load"), toolsets.CORE)
-    assert "`load` is in the furniture toolset, and this run's is the core" in core[0]
+    assert "`load` is in the enclosure and furniture toolsets, and this run's is the core" in (
+        core[0]
+    )
 
 
 def test_a_lift_need_has_no_weight_to_quote() -> None:
