@@ -1228,9 +1228,9 @@ class Session:
 
 
 def plain_path(path: str) -> str:
-    """A path in the work folder as one name, however it was written: `./a.py` is `a.py`."""
-    named = posixpath.normpath(path.strip())
-    return named.removeprefix("./").removeprefix("work/")
+    """A path in the work folder as one name, as the tools resolve it: `./a.py` is `a.py`. A
+    `work/` prefix is a folder of that name to them, and stays."""
+    return posixpath.normpath(path.strip())
 
 
 def noted(said: str, *, anywhere: bool) -> str | None:

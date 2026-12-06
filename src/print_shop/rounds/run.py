@@ -423,7 +423,9 @@ class State:
     # approved again, until the stop for approval: one-off relays every compaction's note gives
     # again, since a compaction drops the turn they came in (mqucifer/print-shop#527).
     reopen_said: str | None = None
-    reapproved_said: str | None = None
+    # Each part approved again since the last stop for approval, by its file: its line as the
+    # model was told it.
+    reapproved_lines: dict[str, str] = field(default_factory=dict)
 
 
 def repository_version() -> tuple[str, bool]:
@@ -1408,8 +1410,10 @@ class Run:
             "reapproved", at_call=self.session.requests, base=kept_from,
             changes=[one.plain() for one in changes],
         )  # fmt: skip
-        self.state.reapproved_said = by_approval.told(changes, kept_from)
-        self._relay("reapproved", who, self.state.reapproved_said)
+        for one in changes:
+            # Each part's own line, so a later re-approval adds to them (mqucifer/print-shop#527).
+            self.state.reapproved_lines[one.file] = by_approval.told([one], None).split("\n")[1]
+        self._relay("reapproved", who, by_approval.told(changes, kept_from))
         said = "; ".join(
             f"`{one.file}` is {by_approval.said_approval(one.now)} now, where it was "
             f"{by_approval.said_approval(one.was)} ({one.what}): sha256 {one.was['sha'][:12]} "
@@ -1422,6 +1426,17 @@ class Run:
             else ""
         )
         return f"Approved again, and taken without a new request: {said}.{then}"
+
+    def _reapproved_said(self) -> str:
+        """The parts approved again since the last stop for approval, as the model was told, but
+        any whose approval has since been withdrawn, which `_withdrawn_said` gives instead."""
+        gone = by_approval.withdrawn(self.ledger, self.state.by_approval)
+        lines = [line for file, line in self.state.reapproved_lines.items() if file not in gone]
+        if not lines:
+            return ""
+        base = (self.state.reread or {}).get("base")
+        told = by_approval.told([], base).split("\n")
+        return "\n".join([told[0], *lines, *told[1:]])
 
     def _withdrawn_said(self) -> str:
         """Each given part whose approval stands withdrawn, as the model was told it."""
@@ -3413,7 +3428,7 @@ class Run:
             # open; parts approved again; and approvals withdrawn, while they are
             # (mqucifer/print-shop#527).
             (self.state.reopen_said or "") if self.state.needs_open else "",
-            self.state.reapproved_said or "",
+            self._reapproved_said(),
             self._withdrawn_said(),
             # Led by the facts listed beside a person's word, until they're marked
             # (mqucifer/print-shop#314).
@@ -4314,6 +4329,8 @@ class Run:
             return Judged("needs", "failed", reply, "swapped_failing")
         self.state.needs = needs.dump(found)
         self.state.needs_open = False
+        # The reopening is answered: a later opening, as a "none" pick's, says its own.
+        self.state.reopen_said = None
         self.state.needs_version += 1
         version = self.state.needs_version
         for swap in swaps:
@@ -5181,7 +5198,7 @@ class Run:
             self.state.end_sent = None
             # Read whole again from here on: the re-approval's readings went to the stop.
             self.state.reread = None
-            self.state.reapproved_said = None
+            self.state.reapproved_lines = {}
             return self._stop_for_approval(
                 rows, folder, judgement, wanted, closing, reply, detail, delivered
             )

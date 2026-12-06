@@ -204,6 +204,11 @@ def test_a_note_reopening_three_needs_lists_them_and_needs_waits_for_each_mark(
     assert run.state.reopened is None
     assert not after["reply"].startswith(stuck.REOPENED), "`needs` was taken"
     assert not run.compaction_note().startswith(stuck.REOPENED)
+    # The reopening's own words go once `needs` answers them, so a later opening, as a "none"
+    # pick's, isn't said with them (mqucifer/print-shop#527).
+    assert run.state.reopen_said is None
+    run.state.needs_open = True
+    assert "The needs may be settled again" not in run.compaction_note()
     refused = [r["why"] for r in run.ledger.rows("SELECT why FROM refusals ORDER BY seq")]
     assert refused.count("not_marked") == 3
 

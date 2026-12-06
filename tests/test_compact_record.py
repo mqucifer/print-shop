@@ -317,6 +317,8 @@ def test_the_main_script_is_dones_or_else_the_one_changed_most(tmp_path: Path) -
     )
     run.session._changed("edit", {"path": "./probe.py", "ok": True}, "ok")
     run.session._changed("edit", {"path": "probe.py", "ok": True}, "ok")
+    run.session._changed("edit", {"path": "work/probe.py", "ok": True}, "ok")
+    assert run.session.changes["work/probe.py"] == 1, "a folder named `work` is its own path"
     run.state.done_args = None
     assert run.session.changes["probe.py"] == 3, "`./probe.py` and `probe.py` are one file"
     assert run._main_script() == "probe.py"
@@ -375,13 +377,21 @@ def test_the_note_points_at_the_breakdown_and_says_the_fixed_needs_stay_locked(
     assert "stay as they are: a non-negotiable's need changes only by the Sponsor" in note
     run.state.needs_open = False
     assert "stay as they are" not in run.compaction_note(), "said while they're open"
-    run.state.reapproved_said = "`frame.step` is approved again."
-    assert "`frame.step` is approved again." in run.compaction_note()
+    run.state.reapproved_lines = {
+        "frame.step": "- `frame.step`, again",
+        "clip.step": "- `clip.step`",
+    }
+    note = run.compaction_note()
+    assert "- `frame.step`, again\n- `clip.step`" in note, "a later re-approval adds to them"
+    assert note.count("A part you were given was approved again") == 1
     monkeypatch.setattr(
         by_approval, "withdrawn", lambda _ledger, _held: {"frame.step": "gone"}
     )
     monkeypatch.setattr(by_approval, "withdrawn_said", lambda _gone: ["WITHDRAWN"])
-    assert "WITHDRAWN" in run.compaction_note()
+    note = run.compaction_note()
+    assert "WITHDRAWN" in note
+    assert "- `frame.step`, again" not in note, "withdrawn since, it's said as withdrawn only"
+    assert "- `clip.step`" in note
 
 
 # 5. The command line
