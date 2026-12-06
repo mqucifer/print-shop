@@ -3354,6 +3354,38 @@ def test_fit_bed_reads_an_assembly_s_parts_on_the_side_their_layers_name(bench: 
     assert bench("fit-bed", "bed/ball.step").verdict == "FAIL"
 
 
+def test_a_piece_of_an_arc_is_read_and_laid_on_its_ends_cut_2_degrees_off_x(bench: Any) -> None:
+    """mqucifer/print-shop#521: a part that follows a large arc has its ends cut on radial
+    planes a couple of degrees off an axis. `faces` took a normal within 1e-3 of an axis by its
+    cosine, 2.6°, as facing it, so each end read as -x or +x at its middle's x, and its mesh
+    check, in that axis plane, found nothing there. Held to its own 1e-3 rad, each end is read
+    in its own plane, and both checks agree. `fit-bed` stood it on neither, "no flat face to lie
+    on square to x"; laid on an end itself, it fits, 2° off x."""
+    faces = bench("faces", "bed/radial.step")
+    assert faces.verdict == "OK", faces.text
+    flats = {f["facing"]: f for f in faces.numbers["flat_faces"]}
+    assert "-x" not in flats and "+x" not in flats
+    end = flats["(-0.999, 0.035, 0.000)"]
+    slant = 20 * math.tan(math.radians(2))
+    assert end["area_mm2"] == pytest.approx(10 * math.hypot(20, slant), abs=1e-3)
+    assert end["at_mm"] == pytest.approx(0, abs=1e-9)
+    assert "6 of 6 within 0.01 mm²" in faces.text
+    laid = bench("fit-bed", "bed/radial.json")
+    assert laid.verdict == "OK", laid.text
+    segment = laid.numbers["parts"]["segment"]
+    assert segment["side"] in ("-x", "+x") and segment["fits"]
+    best = segment["sides"][0]
+    assert best["tilt_deg"] == pytest.approx(2.0, abs=1e-6)
+    assert best["flat_mm2"] == pytest.approx(10 * math.hypot(20, slant), abs=1e-3)
+    assert best["height_mm"] == pytest.approx(120 * math.cos(math.radians(2)), abs=0.01)
+    assert best["exact_mm"][2] == pytest.approx(best["height_mm"], abs=1e-3)
+    assert "2.00° off x" in laid.text
+    assert reports.unlike("fit-bed", laid.numbers) == []
+    # A square beam's sides are as they were: square, no tilt.
+    beam = bench("fit-bed", "bed/beam.step").numbers["parts"]["beam"]
+    assert {s["tilt_deg"] for s in beam["sides"]} == {0.0}
+
+
 def test_fit_bed_holds_a_nut_s_pocket_to_its_nut(bench: Any) -> None:
     """A through joint that states a pocket (mqucifer/print-shop#168): an M5 nut is 8 mm
     across its flats and at least 8.79 across its corners (ISO 4032). A hex pocket 8.4 mm

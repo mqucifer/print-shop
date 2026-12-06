@@ -73,6 +73,11 @@ from .shapes import Part, load
 BELOW = 1e-3
 #: A side has at least this much flat on the bed, in mm².
 LEAST_FLAT = 1.0
+#: How far a flat face's normal may be off an axis, in degrees, to be named by that axis's side
+#: and taken as square to an assembly part's `layers` (mqucifer/print-shop#521): a part that
+#: follows a large arc has its ends cut on radial planes a few degrees off it. It's laid on the
+#: face itself, and the reply says how far off it is.
+TILT_DEG = 10.0
 #: How many sides a reply names for a part; every one is in the record.
 SIDES_SAID = 3
 #: A pocket's nearest wall by its faces and by the mesh's section are one within this, in mm.
@@ -128,8 +133,13 @@ def _side(part: Part, plane: dict[str, Any], bed: list[float]) -> dict[str, Any]
         exact = exact.rotate(cq.Vector(0, 0, 0), cq.Vector(0, 0, 1), turn)
     sizes = _box(exact)
     spare = min(bed[0] - width, bed[1] - depth, bed[2] - height)
+    way, tilt = _nearest(normal)
     return {
-        "side": facing(normal),
+        "side": way if tilt <= TILT_DEG else facing(normal),
+        # How far its face is off that side's axis, laid on the face itself
+        # (mqucifer/print-shop#521), and the way it faces.
+        "tilt_deg": round(tilt, 4),
+        "normal": [round(float(v), 6) + 0.0 for v in normal],
         "at": float(plane["offset"]),
         "flat_mm2": float(plane["area"]),
         "flat_by_mesh_mm2": _flat_by_mesh(mesh, normal, plane["offset"]),
@@ -141,6 +151,16 @@ def _side(part: Part, plane: dict[str, Any], bed: list[float]) -> dict[str, Any]
         "fits": not any(over(v, most) for v, most in zip((width, depth, height), bed, strict=True)),
         "exact_fits": not any(over(v, most) for v, most in zip(sizes, bed, strict=True)),
     }
+
+
+def _nearest(normal: np.ndarray) -> tuple[str, float]:
+    """The axis's side nearest a normal, `-x`, and how far off it it is, in degrees: 0 within
+    `faces.AXIS_TOL`."""
+    k = int(np.abs(normal).argmax())
+    way = f"{'+' if normal[k] > 0 else '-'}{AXES[k]}"
+    if facing(normal) == way:
+        return way, 0.0
+    return way, math.degrees(math.acos(min(1.0, abs(float(normal[k])))))
 
 
 def _sides(
@@ -156,8 +176,8 @@ def _sides(
     for plane in _flats(part):
         if plane["area"] < LEAST_FLAT:
             continue
-        way = facing(np.asarray(plane["normal"]))
-        if layers is not None and way not in (f"+{layers}", f"-{layers}"):
+        way, tilt = _nearest(np.asarray(plane["normal"], dtype=float))
+        if layers is not None and (way[1] != layers or tilt > TILT_DEG):
             continue
         side = _side(part, plane, bed)
         if side is not None:
@@ -653,9 +673,16 @@ def run(args: Any, report: Report) -> None:
 def _where(side: dict[str, Any]) -> str:
     """Where a side's plane is: `z=0` for a face square to an axis."""
     way = side["side"]
+    if side.get("tilt_deg"):
+        return (f"{round(side['at'], 4) + 0.0:g} mm along its normal, {_xyz(side['normal'])}, "
+                f"{side['tilt_deg']:.2f}° off {way[1]}")
     if len(way) == 2 and way[1] in AXES:
         return f"{way[1]}={side['at'] * (1 if way[0] == '+' else -1) + 0.0:g}"
     return f"{side['at']:g} mm along its normal"
+
+
+def _xyz(values: Any) -> str:
+    return "(" + ", ".join(f"{float(v):.4f}" for v in values) + ")"
 
 
 def _best(side: dict[str, Any]) -> dict[str, Any]:

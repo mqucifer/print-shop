@@ -674,13 +674,95 @@ def _cores(assembly: Assembly, without_bands: bool = False) -> dict[str, Any]:
     return found
 
 
+def _kind_said(face: Any) -> str:
+    """A held face picked by a point, as the reply says it: its kind and where it faces."""
+    surface = face.Surface
+    kind = type(surface).__name__
+    if kind == "Cylinder":
+        return f"a cylinder {2 * surface.Radius:g} mm across, its axis {_xyz(surface.Axis)}"
+    if kind == "Toroid":
+        return (f"a torus, its ring {2 * surface.MajorRadius:g} mm across and "
+                f"{2 * surface.MinorRadius:g} thick, its axis {_xyz(surface.Axis)}")
+    u0, u1, v0, v1 = face.ParameterRange
+    normal = face.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
+    return f"flat, facing {_xyz((normal.x, normal.y, normal.z))}"
+
+
 def _span(box: Any, axis: int) -> tuple[float, float]:
     return ((box.XMin, box.XMax), (box.YMin, box.YMax), (box.ZMin, box.ZMax))[axis]
 
 
 def _flat(shape: Any, axis: int, at: float) -> bool:
+    """Whether a face lies in the plane at `at` along `axis`: by its box, and where that box
+    is a B-spline's, padded by its control points, by OCCT's tight one round its surface
+    (mqucifer/print-shop#521), as a CAD export writes some flat faces."""
     low, high = _span(shape.BoundBox, axis)
-    return abs(low - at) < ON and abs(high - at) < ON
+    if abs(low - at) < ON and abs(high - at) < ON:
+        return True
+    if low - FLAT_MM > at or high + FLAT_MM < at or "BSpline" not in type(shape.Surface).__name__:
+        return False
+    low, high = _span(shape.optimalBoundingBox(False, False), axis)
+    return abs(low - at) < FLAT_MM and abs(high - at) < FLAT_MM
+
+
+#: How far a face picked by a point to be held may be off flat, in mm, to be held as flat, and
+#: a B-spline face from a held plane (mqucifer/print-shop#521): within the mesh's chords.
+FLAT_MM = 1e-3
+#: The kinds of surface a face picked by a point may be held by besides a flat one
+#: (mqucifer/print-shop#521): a ring round a bar, as a clip's is.
+HELD_ROUND = ("Cylinder", "Toroid")
+
+
+def flat_face(face: Any) -> bool:
+    """Whether a face is flat within `FLAT_MM`: a plane, or the points of its own triangles,
+    within its trim, off the plane through them by no more (mqucifer/print-shop#521). A
+    B-spline trimmed flat from a surface that bends beyond it is flat; OCCT's own test reads
+    the whole surface."""
+    if type(face.Surface).__name__ == "Plane":
+        return True
+    points = np.array([[p.x, p.y, p.z] for p in face.tessellate(FLAT_MM)[0]])
+    if len(points) < 3:
+        return False
+    middle = points.mean(axis=0)
+    normal = np.linalg.svd(points - middle)[2][-1]
+    return float(np.abs((points - middle) @ normal).max()) <= FLAT_MM
+
+
+def held_faces(one: Held, names: list[str], solids: list[Any], between: Any
+               ) -> list[tuple[str, Any]]:
+    """The faces `one` holds, each with its part's name: every flat face in its plane, or the
+    one face under its point (mqucifer/print-shop#521), flat within `FLAT_MM` at any angle, a
+    cylinder or a torus, and on no joint. None where no face is; a point off every face, or on
+    a face of another kind, is refused."""
+    if one.point is None:
+        axis = AXES.index(one.axis)
+        return [(name, face) for name, solid in zip(names, solids, strict=True)
+                if one.part is None or name == one.part
+                for face in solid.Faces if _flat(face, axis, one.at) and not between.has(face)]
+    import FreeCAD as App
+    import Part
+
+    vertex = Part.Vertex(App.Vector(*one.point))
+    near = [(face.distToShape(vertex)[0], name, face)
+            for name, solid in zip(names, solids, strict=True)
+            if one.part is None or name == one.part
+            for face in solid.Faces if not between.has(face)]  # fmt: skip
+    if not near:
+        return []
+    gap, name, face = min(near, key=lambda n: n[0])
+    if gap > ON_SURFACE:
+        raise NoAnswer(
+            f"`held` at {_xyz(one.point)} is {gap:.3f} mm from the nearest face of "
+            f"{one.part or 'the assembly'} that's no joint's, {name}'s: a held point is on the "
+            f"face it holds, within {ON_SURFACE:g} mm"
+        )
+    kind = type(face.Surface).__name__
+    if kind not in HELD_ROUND and not flat_face(face):
+        raise NoAnswer(
+            f"`held` at {_xyz(one.point)} is on {name}'s face {kind}, which is neither flat "
+            f"within {FLAT_MM:g} mm, a cylinder nor a torus: a point holds one such face"
+        )
+    return [(name, face)]
 
 
 class _Model:
@@ -1405,28 +1487,26 @@ class _Model:
             low = self.shape.BoundBox.ZMin
             held = [Held("z", low, "standing")]
         #: The planes it's held by, as read: two passes hold each part by them alone.
-        self.planes = held
+        self.planes = list(held)
         self.fixed: list[Any] = []
         self.standing: dict[int, list[Any]] = {}
         self.held_parts: set[str] = set()
         self.held_said = []
         between = Faces(self.between)
-        for one in held:
-            axis = AXES.index(one.axis)
-            faces = []
-            for name, solid in zip(names, self.solids, strict=True):
-                if one.part is not None and name != one.part:
-                    continue
-                for face in solid.Faces:
-                    if _flat(face, axis, one.at) and not between.has(face):
-                        faces.append(face)
-                        self.held_parts.add(name)
+        for k, one in enumerate(held):
+            found = held_faces(one, names, self.solids, between)
+            faces = [face for _, face in found]
+            self.held_parts.update(name for name, _ in found)
+            if one.point is not None and found:
+                # Its part, found here, so the second of two passes holds that part alone by it.
+                self.planes[k] = dataclasses.replace(one, part=found[0][0])
             if not faces and self.args.lift is not None:
                 raise NoAnswer(
                     f"--lift {one.part}: {one.part} has no flat face at its highest level, "
                     f"{one.axis}={one.at:g}, to be lifted by"
                 )
             if not faces:
+                axis = AXES.index(one.axis)
                 box = self.shape.BoundBox
                 raise NoAnswer(
                     f"no flat face of {one.part or 'the assembly'} lies in the held plane "
@@ -1436,10 +1516,11 @@ class _Model:
             if one.how == "fixed":
                 self.fixed += faces
             else:
-                self.standing.setdefault(axis, []).extend(faces)
+                self.standing.setdefault(AXES.index(one.axis), []).extend(faces)
             self.held_said.append(
-                f"{one.how} {'to' if one.how == 'fixed' else 'on'} {one.axis}={one.at:g}, "
+                f"{one.how} {'to' if one.how == 'fixed' else 'on'} {one.said()}, "
                 f"{len(faces)} face(s), {sum(f.Area for f in faces):.1f} mm²"
+                + (f", {_kind_said(faces[0])}" if one.point is not None else "")
             )
         if not self.fixed:
             across = [a for a in range(3) if a not in self.standing and abs(self.toward[a]) > ON]

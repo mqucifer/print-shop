@@ -682,6 +682,54 @@ def test_a_one_piece_beam_reads_as_the_beam_formula_says(cae: Any) -> None:
     assert answer.record["seconds"] < 30
 
 
+def test_a_beam_cut_on_a_tilted_plane_is_held_by_a_point_on_that_face(cae: Any) -> None:
+    """mqucifer/print-shop#521: a part that follows a large arc has its ends cut on radial
+    planes a few degrees off an axis, and no axis plane holds the whole face. The beam with its
+    root end turned 2° about z, held by a point on that face, reads as the one-piece beam held
+    at x 0 does, within the beam formula's 10%: its one face, flat, facing 2° off -x. Held by
+    the plane x 0, which only its edge touches, there's no face to hold."""
+    answer = cae("load", "held/radial.json", "--weight", "1", *TIP)
+    assert answer.verdict == "OK", answer.text
+    beam = answer.numbers["parts"]["beam"]
+    assert beam["stretch_pct"] == pytest.approx(beam_strain(1), rel=0.1)
+    assert beam["stretch_at"][0] < 10, "at the root"
+    assert "fixed to the face at (0.349208, 10, 5), 1 face(s), 200.1 mm², flat, facing " in (
+        answer.text)
+    assert "facing (-1, 0.03, 0)" in answer.text
+    plane = cae("load", "held/radial-plane.json", "--weight", "1", *TIP)
+    assert plane.verdict == "NO ANSWER", plane.text
+    assert "no flat face of the assembly lies in the held plane x=0" in plane.record["why"]
+
+
+def test_a_beam_whose_end_is_a_b_spline_is_held_by_its_plane(cae: Any) -> None:
+    """mqucifer/print-shop#521: some CAD exports write a flat face as a B-spline trimmed from a
+    larger surface, and its box, from the whole surface's poles, never lay in the held plane, so
+    the part had no face to be held by. The beam's root end so, flat where it's trimmed and
+    bent 5 mm out beyond, is held at x 0 as the beam is, and reads as it does."""
+    one = cae("load", "load/one.json", "--weight", "1", *TIP)
+    nurbs = cae("load", "held/spline.json", "--weight", "1", *TIP)
+    assert nurbs.verdict == "OK", nurbs.text
+    assert "fixed to x=0, 1 face(s), 200.0 mm²" in nurbs.text
+    whole, spline = one.numbers["parts"]["beam"], nurbs.numbers["parts"]["beam"]
+    assert spline["stretch_pct"] == pytest.approx(whole["stretch_pct"], rel=SAME)
+    assert nurbs.numbers["moves_mm"] == pytest.approx(one.numbers["moves_mm"], rel=SAME)
+
+
+def test_a_beam_is_held_by_a_point_on_a_hole_s_wall_as_a_clip_by_its_ring(cae: Any) -> None:
+    """mqucifer/print-shop#521: a clip held on a bar by its ring can't be held by a flat face
+    somewhere else without moving where its strain goes. The beam with a 6 mm hole down through
+    it 10 mm from its root, held by a point on the hole's wall: that cylinder alone is fixed,
+    and the beam reads `OK`, the reply naming it. A point 1 mm into the hole's air is off every
+    face, and refused."""
+    answer = cae("load", "held/ring.json", "--weight", "1", *TIP)
+    assert answer.verdict == "OK", answer.text
+    assert "fixed to the face at (7, 10, 5), 1 face(s)" in answer.text
+    assert "a cylinder 6 mm across, its axis (0, 0, 1)" in answer.text
+    off = cae("load", "held/ring-off.json", "--weight", "1", *TIP)
+    assert off.verdict == "NO ANSWER", off.text
+    assert "`held` at (8, 10, 5) is 1.000 mm from the nearest face" in off.record["why"]
+
+
 def test_a_beam_bolted_at_its_middle_matches_the_one_piece_beam(cae: Any) -> None:
     """The same beam as two halves, bolted where they meet at x 60: its worst strain and how far
     it moves are the one-piece beam's within 2%, and so is it bonded. The joint carries the

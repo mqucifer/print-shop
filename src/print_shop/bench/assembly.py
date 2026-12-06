@@ -35,7 +35,9 @@ whoever designs the parts (`docs/bench.md` has it in full):
   can't pull.
 - **`held`** is where the assembly stands or is fixed: the flat faces in a plane, `standing` on
   it (held along the plane's axis only, free to slide) or `fixed` to it. With none, it stands on
-  its lowest level.
+  its lowest level. Or `{"at": [x, y, z], "how": "fixed"}` (mqucifer/print-shop#521): the one
+  face under that point, fixed, flat at any angle, a cylinder or a torus, as a radial end face
+  or a clip's ring on its bar.
 
 - **`print`**, on a part, is how it's printed (`printed.py`, mqucifer/print-shop#337): its walls,
   shells and infill, and regions of their own. `load` reads a part that has it as a skin round
@@ -463,6 +465,15 @@ class Held:
     at: float
     how: str
     part: str | None = None
+    #: A point on the one face it's held by, in the assembly's axes, in place of a plane: a
+    #: flat face at any angle, a cylinder or a torus (mqucifer/print-shop#521).
+    point: tuple[float, float, float] | None = None
+
+    def said(self) -> str:
+        """Where it's held, as the reply says it: `x=0`, or the face at a point."""
+        if self.point is not None:
+            return "the face at (" + ", ".join(f"{v:g}" for v in self.point) + ")"
+        return f"{self.axis}={self.at:g}"
 
 
 @dataclass(frozen=True)
@@ -828,6 +839,20 @@ def _carried(joint: Joint, parts: tuple[PartAt, ...]) -> Joint:
 
 
 def _held(entry: Any, names: list[str]) -> Held:
+    if isinstance(entry, dict) and "at" in entry:
+        # The one face under a point, whatever its angle or kind (mqucifer/print-shop#521).
+        extra = sorted(set(entry) - {"at", "how", "part"})
+        if extra or entry.get("how", "fixed") != "fixed":
+            raise NoAnswer(
+                '`held` by a point is {"at": [x, y, z], "how": "fixed"}, and `part` where it '
+                "names one: the face under the point, flat at any angle, a cylinder or a "
+                "torus, held fixed. Standing holds a face square to an axis plane only, so a "
+                f"standing face is a `plane`: {entry!r}"
+            )
+        part = None if entry.get("part") is None else str(entry["part"])
+        if part is not None and part not in names:
+            raise NoAnswer(f"`held` names the part {part}, and the parts are {', '.join(names)}")
+        return Held("", 0.0, "fixed", part, _point(entry["at"], "`held`'s `at`"))
     try:
         axis, _, at = str(entry["plane"]).partition("=")
         found = Held(
@@ -838,7 +863,8 @@ def _held(entry: Any, names: list[str]) -> Held:
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise NoAnswer(
-            f'each of `held` is a plane and how, {{"plane": "z=0", "how": "standing"}}: {entry!r}'
+            f'each of `held` is a plane and how, {{"plane": "z=0", "how": "standing"}}, or a '
+            f'point on one face, {{"at": [x, y, z], "how": "fixed"}}: {entry!r}'
         ) from exc
     if found.part is not None and found.part not in names:
         raise NoAnswer(f"`held` names the part {found.part}, and the parts are {', '.join(names)}")

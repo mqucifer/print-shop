@@ -1569,8 +1569,63 @@ def footed() -> None:
     assembly(out / "footed.json", [row], held=stand)
 
 
+#: The held parts (mqucifer/print-shop#521): the beam's 120 x 20 x 10, its root end cut on a
+#: plane turned this many degrees about z, as a part that follows a large arc is cut on a radial
+#: plane; and a hole this wide straight down through it, this far from its root.
+HELD_TILT, HELD_HOLE, HELD_HOLE_X = 2.0, 6.0, 10.0
+
+
+def bent_end(whole: Part.Shape) -> Part.Shape:
+    """The beam with its x 0 end a B-spline face, flat where it's trimmed, y 0 to 20, and bent 5
+    mm out along x beyond that, as a CAD export trims a flat face from a larger surface: OCCT's
+    box round it then reaches 5 mm along x, from the bent surface's poles."""
+    end = next(f for f in whole.Faces if f.BoundBox.XMax < 1e-9)
+    others = [f for f in whole.Faces if not f.isSame(end)]
+    out = (-BEAM_W / 2, BEAM_W + BEAM_W / 2)
+    poles = [[App.Vector(5.0 if y in out else 0.0, y, z) for z in (0.0, BEAM_T)]
+             for y in (out[0], 0.0, BEAM_W, out[1])]  # fmt: skip
+    surface = Part.BSplineSurface()
+    surface.buildFromPolesMultsKnots(poles, [2, 1, 1, 2], [2, 2], [0.0, 1.0, 2.0, 3.0],
+                                     [0.0, 1.0], False, False, 1, 1)  # fmt: skip
+    shell = Part.Shell([surface.toShape(1.0, 2.0, 0.0, 1.0), *others])
+    shell.sewShape()
+    made = Part.Solid(shell)
+    assert made.BoundBox.XMin == 0.0 and abs(made.Volume - whole.Volume) < 1e-6
+    return made
+
+
+def helds() -> None:
+    """A beam held by its tilted root end, picked by a point on it, and by the plane it isn't
+    in; the beam with its root end a B-spline, flat, held by the plane x 0; and held by the
+    wall of a hole through it, as a clip by its ring."""
+    out = Path("held")
+    wall = [{"plane": "x=0", "how": "fixed"}]
+    slant = math.tan(math.radians(HELD_TILT)) * BEAM_W
+    corners = [(0, 0), (BEAM_L, 0), (BEAM_L, BEAM_W), (slant, BEAM_W), (0, 0)]
+    wire = Part.makePolygon([App.Vector(x, y, 0) for x, y in corners])
+    save(Part.Face(wire).extrude(App.Vector(0, 0, BEAM_T)), out / "radial.step")
+    middle = [slant / 2, BEAM_W / 2, BEAM_T / 2]
+
+    def beam(file: str) -> Rows:
+        return [{"name": "beam", "file": file, "layers": "z"}]
+
+    assembly(out / "radial.json", beam("radial.step"), held=[{"at": middle, "how": "fixed"}])
+    assembly(out / "radial-plane.json", beam("radial.step"), held=wall)
+    whole = box((0, 0, 0), (BEAM_L, BEAM_W, BEAM_T))
+    save(bent_end(whole), out / "spline.step")
+    assembly(out / "spline.json", beam("spline.step"), held=wall)
+    hole = Part.makeCylinder(HELD_HOLE / 2, BEAM_T, App.Vector(HELD_HOLE_X, BEAM_W / 2, 0))
+    save(whole.cut(hole), out / "ring.step")
+    on_wall = [HELD_HOLE_X - HELD_HOLE / 2, BEAM_W / 2, BEAM_T / 2]
+    assembly(out / "ring.json", beam("ring.step"), held=[{"at": on_wall, "how": "fixed"}])
+    # A point 1 mm into the hole's air, off every face by more than a held point may be.
+    off = [HELD_HOLE_X - HELD_HOLE / 2 + 1, BEAM_W / 2, BEAM_T / 2]
+    assembly(out / "ring-off.json", beam("ring.step"), held=[{"at": off, "how": "fixed"}])
+
+
 def main() -> None:
     loads()
+    helds()
     capped()
     printed()
     footed()

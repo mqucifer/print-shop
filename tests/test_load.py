@@ -135,6 +135,10 @@ def test_a_material_names_where_its_limits_are_from() -> None:
         ({"held": [{"plane": "w=0"}]}, "a held plane's axis is one of"),
         ({"held": [{"plane": "z=0", "how": "glued"}]}, "`how` it's held is one of"),
         ({"held": [{"how": "fixed"}]}, "a plane and how"),
+        ({"held": [{"at": [0, 10, 5], "how": "standing"}]}, "Standing holds a face square"),
+        ({"held": [{"at": [0, 10, 5], "plane": "x=0"}]}, "`held` by a point is"),
+        ({"held": [{"at": [0, 10]}]}, "`held`'s `at` is three numbers"),
+        ({"held": [{"at": [0, 10, 5], "part": "c"}]}, "`held` names the part c"),
     ],
 )  # fmt: skip
 def test_an_assembly_file_that_cant_be_read_says_why(
@@ -142,6 +146,16 @@ def test_an_assembly_file_that_cant_be_read_says_why(
 ) -> None:
     with pytest.raises(NoAnswer, match=said):
         assembly.read(written(tmp_path, **changed))
+
+
+def test_held_takes_a_point_on_one_face_fixed(tmp_path: Path) -> None:
+    """mqucifer/print-shop#521: a face no axis plane holds, a radial end or a clip's ring, is
+    held by a point on it, fixed, and said as that."""
+    held = assembly.read(written(tmp_path, held=[{"at": [0.35, 10, 5], "part": "a"}])).held[0]
+    assert (held.point, held.how, held.part) == ((0.35, 10.0, 5.0), "fixed", "a")
+    assert held.said() == "the face at (0.35, 10, 5)"
+    plane = assembly.read(written(tmp_path)).held[0]
+    assert plane.point is None and plane.said() == "x=0"
 
 
 # A through-bolt, its nut and its washers (mqucifer/print-shop#168)

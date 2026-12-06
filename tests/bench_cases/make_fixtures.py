@@ -1180,8 +1180,8 @@ def sections() -> None:
 def beds() -> None:
     """Parts for `fit-bed` (mqucifer/print-shop#156), against a 256 mm bed: a beam that fits as
     it's drawn, one that fits only corner to corner, one too long any way round, a disc whose
-    curved edge the mesh's chords cut, one 0.2 mm too wide, and an assembly whose rail is said
-    to be printed standing on its end."""
+    curved edge the mesh's chords cut, one 0.2 mm too wide, an assembly whose rail is said
+    to be printed standing on its end, and a piece of an arc with its ends cut 2° off x."""
     import json
 
     Path("bed").mkdir(exist_ok=True)
@@ -1201,6 +1201,14 @@ def beds() -> None:
     Path("bed/lying.json").write_text(json.dumps({"parts": parts}))
     parts.append({"name": "disc", "file": "disc.step", "layers": "x"})
     Path("bed/no-side.json").write_text(json.dumps({"parts": parts}))
+    # A piece of a large arc (mqucifer/print-shop#521): a bar 120 x 20 x 10 whose ends are cut
+    # on radial planes, each turned 2° about z, closer together at y 20; printed standing on an
+    # end, its layers along x.
+    slant = 20 * float(np.tan(np.radians(2.0)))
+    outline = [(0, 0), (120, 0), (120 - slant, 20), (slant, 20)]
+    save(cq.Workplane("XY").polyline(outline).close().extrude(10), "bed/radial")
+    Path("bed/radial.json").write_text(json.dumps(
+        {"parts": [{"name": "segment", "file": "radial.step", "layers": "x"}]}))
     nut_pockets()
     nut_rows()
 
