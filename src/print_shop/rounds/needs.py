@@ -873,6 +873,13 @@ def unjudged(need: Need, judged: Any) -> str:
     (`numbers.judged`): a TPU part's strain is information only (the Sponsor's decision on
     mqucifer/print-shop#524). Empty where it can, or where nothing says."""
     path = need.number.split(".")
+    if path[0] == "joints" and "soft_at_faces" in path:
+        # A printed pair's soft part's stretch at the faces it's printed onto: TPU's, always.
+        return (
+            f"`{need.number}` is a TPU part's stretch where it's printed onto another, which "
+            "`load` never judges: a TPU part's strain is information only (the Sponsor, "
+            "2026-12-06), so no need holds it. Hold the PETG part's figures, or its verdict"
+        )
     if len(path) < 3 or path[0] != "parts" or not isinstance(judged, list | dict):
         return ""
     if path[1] in judged:
@@ -898,9 +905,8 @@ def unjudged_wrong(found: list[Need], judged_of: Callable[[str], dict[str, bool]
         if need.by != "bench" or len(words) < 2 or words[0] != "load":
             continue
         parts = judged_of(words[1])
-        if parts is None:
-            continue
-        why = unjudged(need, [name for name, judged in parts.items() if judged])
+        why = unjudged(need, None if parts is None
+                       else [name for name, judged in parts.items() if judged])  # fmt: skip
         if why:
             wrong.append(f"the need {need.id!r}: {why}")
     return wrong

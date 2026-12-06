@@ -2559,3 +2559,11 @@ def test_a_need_on_a_tpu_part_s_figure_is_refused_as_settled_and_as_judged(
     # An answer from before `numbers.judged` is judged as it was.
     del record["numbers"]["judged"]
     assert needs.judge(skin, 0, "verdict: OK: it holds", record).passed
+    # A printed pair's TPU stretch at its faces is TPU's figure too, settled or judged.
+    faces = need("joints.core+skin.soft_at_faces.skin.stretch_pct")
+    record["numbers"]["joints"] = {"core+skin": {"soft_at_faces": {"skin": {"stretch_pct": 0.5}}}}
+    assert "a TPU part's stretch where it's printed onto another" in needs.unjudged_wrong(
+        [faces], judged_of)[0]
+    assert needs.unjudged_wrong([faces], lambda file: None), "whatever the file says"
+    read = needs.judge(faces, 0, "verdict: OK: it holds", record)
+    assert not read.passed and "which `load` never judges" in read.why
