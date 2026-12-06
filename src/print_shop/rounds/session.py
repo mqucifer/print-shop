@@ -21,6 +21,7 @@ import base64
 import copy
 import hashlib
 import json
+import posixpath
 import re
 import time
 from collections import Counter
@@ -178,6 +179,10 @@ EARLIER_NOTE = "(compacted: an earlier compaction's note. The latest one, furthe
 OLD_NOTE = "Compacted. Still failing, from `record/CHECKS.md`:"
 #: Said in a compaction's note while the ask-only lock holds, before what it leaves open.
 LOCK_STILL = "The ask-only lock set at call {at} still holds."
+#: The latest run's reply, whole, after the record, where its turn is older than those a
+#: compaction keeps (mqucifer/print-shop#527): a traceback or a figure it printed stays, as
+#: compaction always kept it, so the model needn't run the script again to see it.
+LATEST_RUN = "Your latest run's reply, whole, from your `{tool}` of `{path}`:\n\n{reply}"
 #: Said in the note when the newest turn's reasoning didn't fit and isn't sent back.
 WITHHELD = (
     "Your last turn's reasoning, about {tokens:,} tokens, didn't fit in the conversation even "
@@ -367,6 +372,9 @@ class Session:
     # run's main script, which a compaction gives whole (mqucifer/print-shop#527).
     changes: Counter[str] = field(default_factory=Counter)
     changed_at: dict[str, int] = field(default_factory=dict)
+    # The latest reply that ran something: `run`'s, or a `write` or `edit` that ran: its tool,
+    # its path and its text. A compaction gives it whole where its turn isn't kept.
+    latest_run: dict[str, Any] | None = None
     # Asked before each call whether the run's own limits end it here: the run's, for an ask
     # drafted and never sent (mqucifer/print-shop#410), and for compactions with no progress
     # (mqucifer/print-shop#417). None goes on.
@@ -436,7 +444,7 @@ class Session:
                 self.outcomes[event["outcome"]] += 1
                 if isinstance(event.get("name"), str):
                     self.by_tool[event["name"]] += 1
-                self._changed(event.get("name"), event["info"])
+                self._changed(event.get("name"), event["info"], event.get("reply"))
                 self.replies[int(event["index"])] = event["info"]
                 if self.only and event["outcome"] == "ok" and event.get("name") in ALLOWANCE:
                     self.spent.add(ALLOWANCE[event["name"]])
@@ -834,21 +842,38 @@ class Session:
             opening = self.from_the_record()
         else:
             opening = copy.deepcopy(self.messages[: turns[0]])
+        ran = self.latest_run
+        if ran is not None and not any(
+            info.get("ran") for i, info in self.replies.items() if i >= at
+        ):
+            opening = [*opening, {"role": "user", "content": LATEST_RUN.format(**ran)}]
+        # A person's words the record gives again, as a resume's note, are said once.
+        given = "\n\n".join(str(m.get("content")) for m in opening if m["role"] == "user")
         notes = set(self.notes_at)
         tail: list[dict[str, Any]] = []
+        moved: dict[int, int] = {}
         for i in range(at, len(self.messages)):
             m = self.messages[i]
+            content = m.get("content")
             if m["role"] == "assistant" and i != newest and m.get("reasoning_content"):
                 m = {**m, "reasoning_content": ""}
             elif m["role"] == "user" and (
-                i in notes or str(m.get("content") or "").startswith(OLD_NOTE)
+                i in notes or str(content or "").startswith(OLD_NOTE)
             ):
                 # An earlier compaction's note, or one from a run before notes were kept by
                 # their place, found by how it opens.
                 m = {**m, "content": EARLIER_NOTE}
+            elif (
+                m["role"] == "user"
+                and isinstance(content, str)
+                and content.strip()
+                and content.strip() in given
+            ):
+                continue
+            moved[i] = len(opening) + len(tail)
             tail.append(m)
-        shift = len(opening) - at
         dropped = turns[: len(turns) - kept]
+        replies = {moved[i]: info for i, info in self.replies.items() if i in moved}
         self.rebuilt = {
             "from_the_record": self.from_the_record is not None,
             "opening": len(opening),
@@ -857,21 +882,25 @@ class Session:
             "reasoning_dropped": sum(
                 1 for i in turns if i != newest and self.messages[i].get("reasoning_content")
             ),
-            "replies": {str(i + shift): info for i, info in self.replies.items() if i >= at},
+            "replies": {str(i): info for i, info in replies.items()},
         }
         self.messages = [*opening, *tail]
-        self.replies = {i + shift: info for i, info in self.replies.items() if i >= at}
+        self.replies = replies
         self.notes_at = []
         self.logged = 0
         self.snapshot(why="compacted")
         self.compactions += 1
 
-    def _changed(self, name: Any, info: dict[str, Any]) -> None:
-        """A `write` or `edit` carried out, counted for its file."""
+    def _changed(self, name: Any, info: dict[str, Any], reply: Any) -> None:
+        """A `write` or `edit` carried out, counted for its file as one path however it's named;
+        and a reply that ran something, kept as the latest run's."""
         path = info.get("path")
         if name in ("write", "edit") and info.get("ok") and isinstance(path, str):
-            self.changes[path] += 1
-            self.changed_at[path] = self.requests
+            named = plain_path(path)
+            self.changes[named] += 1
+            self.changed_at[named] = self.requests
+        if info.get("ran"):
+            self.latest_run = {"tool": name, "path": path, "reply": str(reply or "")}
 
     def _lock_still(self) -> str:
         """What a compaction's note says while the ask-only lock holds: a conversation rebuilt
@@ -1088,7 +1117,7 @@ class Session:
             }
             index = len(self.messages)
             self.replies[index] = info
-            self._changed(name, info)
+            self._changed(name, info, judged.reply or "ok")
             self._record(
                 "tool",
                 index=index,
@@ -1196,6 +1225,12 @@ class Session:
         self.snapshot()
         self._record("ended", name=ending.name, said=ending.said)
         return ending
+
+
+def plain_path(path: str) -> str:
+    """A path in the work folder as one name, however it was written: `./a.py` is `a.py`."""
+    named = posixpath.normpath(path.strip())
+    return named.removeprefix("./").removeprefix("work/")
 
 
 def noted(said: str, *, anywhere: bool) -> str | None:

@@ -8,15 +8,19 @@ Every request, reply and figure here is made up in the test.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
-from print_shop.rounds import prompt, transcript
-from print_shop.rounds.run import CONTEXT_FULL, MAIN_COPY_CHARS, Run
+import pytest
+
+from print_shop.rounds import by_approval, prompt, transcript
+from print_shop.rounds.run import BREAKDOWN_KEPT, CONTEXT_FULL, MAIN_COPY_CHARS, Run
 from print_shop.rounds.session import EARLIER_NOTE, KEEP_TURNS, LOCK_STILL, OLD_NOTE, Session
 from tests.rounds_fakes import Scripted, Spoken, tool
 from tests.test_asking import session as asking_session
 from tests.test_drafted_stop import ASK, OFF, compacting, planted
+from tests.test_effort import BLOCKED, Told, cli
 from tests.test_rounds import Echo, session
 
 
@@ -113,6 +117,67 @@ def test_every_request_rebuilds_across_compactions_and_a_resume_has_the_kept_rep
     assert back.replies == s.replies, "the kept replies, at their new places"
     assert back.compactions == 2
     assert back.notes_at == s.notes_at
+
+
+class Runs(Echo):
+    """Each `run` answered with a traceback, which the run's next reading needs."""
+
+    def call(self, name: Any, raw: Any) -> Any:
+        judged = super().call(name, raw)
+        if name == "run":
+            judged.reply = "exit 1 after 0.4s\nTraceback:\nValueError: lip 0.35 under 0.4"
+        return judged
+
+
+def test_the_latest_run_reply_stays_whole_when_its_turn_is_older(tmp_path: Path) -> None:
+    # In place of what `test_rounds.py` and `test_memory.py` held of the latest `run` reply
+    # staying whole: its turn may now go, and its reply comes after the record.
+    model = Scripted(
+        [tool("run", path="make.py")],
+        *turns(4),
+        [tool("x")],
+        [tool("x")],
+        [tool("stop")],
+    )
+    s = session(tmp_path, model, Runs())
+    s.go()
+    s.compact()
+    said = [m["content"] for m in s.messages if m["role"] == "user"]
+    assert said[1] == (
+        "Your latest run's reply, whole, from your `run` of `make.py`:\n\n"
+        "exit 1 after 0.4s\nTraceback:\nValueError: lip 0.35 under 0.4"
+    )
+    s.compact()
+    assert "ValueError: lip 0.35" in json.dumps(s.messages), "and again at the next"
+    back = Session(
+        tools=Runs(), send=model, alias="crew-code-think", events=s.events, sleep=lambda _: None
+    )
+    back.restore()
+    assert back.latest_run == s.latest_run, "a resume has it"
+
+
+def test_a_run_reply_among_the_kept_turns_isnt_said_twice(tmp_path: Path) -> None:
+    model = Scripted(*turns(4), [tool("run", path="make.py")], [tool("stop")])
+    s = session(tmp_path, model, Runs())
+    s.go()
+    s.compact()
+    assert json.dumps(s.messages).count("ValueError") == 1
+
+
+def test_a_persons_words_the_record_gives_again_are_said_once(tmp_path: Path) -> None:
+    note = "A note from the Sponsor:\n\nKeep the pane clear of the clip."
+    model = Scripted(*turns(3), [tool("stop")])
+    s = session(tmp_path, model)
+    s.go()
+    s.say(note)
+    s.from_the_record = lambda: [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": f"The record.\n\n{note}\n\nThe needs."},
+    ]
+    s.compact()
+    assert json.dumps(s.messages).count("Keep the pane clear") == 1
+    assert s.messages[-1]["role"] == "tool", "the note in the kept turns went"
+    assert transcript.conversation(s.events) == s.messages
 
 
 def test_an_earlier_note_among_the_kept_turns_becomes_a_note(tmp_path: Path) -> None:
@@ -246,6 +311,15 @@ def test_the_main_script_is_dones_or_else_the_one_changed_most(tmp_path: Path) -
     assert run._main_script() == "make.py", "changed twice, against once"
     run.state.done_args = {"script": "probe.py"}
     assert run._main_script() == "probe.py", "the one `done` names"
+    run.state.done_args = {"script": "./make2.py"}
+    assert run._main_script() == "make.py", (
+        "a `done` refused for a file that isn't there keeps its name, but it isn't the script"
+    )
+    run.session._changed("edit", {"path": "./probe.py", "ok": True}, "ok")
+    run.session._changed("edit", {"path": "probe.py", "ok": True}, "ok")
+    run.state.done_args = None
+    assert run.session.changes["probe.py"] == 3, "`./probe.py` and `probe.py` are one file"
+    assert run._main_script() == "probe.py"
     (run.work / "probe.py").write_text("p = 1\n" * MAIN_COPY_CHARS)
     assert run._main_copy() == "", "one too large is left to `read`"
 
@@ -280,4 +354,69 @@ def test_the_trim_is_set_at_a_resume_kept_for_every_process_and_turned_off_by_0(
     again.set_trim_reasoning(0, "operator")
     assert again.state.trim_reasoning is None
     assert Run.load(run.folder, Scripted()).session.limits.trim_reasoning_at == 0
+
+
+
+
+# 4. One-off words a compaction would drop with their turn, said in the note
+
+
+def test_the_note_points_at_the_breakdown_and_says_the_fixed_needs_stay_locked(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    run, _ = stretched(tmp_path, 99)
+    run.drive()
+    assert BREAKDOWN_KEPT not in run.compaction_note()
+    (run.work / "record" / "breakdown.md").write_text("# Breakdown 1\n")
+    assert BREAKDOWN_KEPT in run.compaction_note()
+    run.state.needs[0]["fixed"] = True
+    run._reopen("a passer-by", False)
+    note = run.compaction_note()
+    assert "stay as they are: a non-negotiable's need changes only by the Sponsor" in note
+    run.state.needs_open = False
+    assert "stay as they are" not in run.compaction_note(), "said while they're open"
+    run.state.reapproved_said = "`frame.step` is approved again."
+    assert "`frame.step` is approved again." in run.compaction_note()
+    monkeypatch.setattr(
+        by_approval, "withdrawn", lambda _ledger, _held: {"frame.step": "gone"}
+    )
+    monkeypatch.setattr(by_approval, "withdrawn_said", lambda _gone: ["WITHDRAWN"])
+    assert "WITHDRAWN" in run.compaction_note()
+
+
+# 5. The command line
+
+
+def test_rounds_takes_a_trim_at_start_and_resume_and_refuses_a_negative_one_first(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rounds = cli()
+    models: list[Told] = []
+
+    def sender() -> Told:
+        models.append(Told(BLOCKED))
+        return models[-1]
+
+    monkeypatch.setattr(rounds, "Sender", sender)
+    monkeypatch.setattr(rounds, "_ready", lambda _send: None)
+    monkeypatch.setattr(rounds, "_offering", lambda _run, _opted=False: None)
+    request = tmp_path / "request.md"
+    request.write_text("A block.", encoding="utf-8")
+    root = tmp_path / "runs"
+
+    def main(*words: str) -> int:
+        monkeypatch.setattr(sys, "argv", ["rounds.py", "--root", str(root), *words])
+        return int(rounds.main())
+
+    def state() -> dict[str, Any]:
+        return dict(json.loads((root / "t-1" / "state.json").read_text()))
+
+    assert main("start", "t-1", "--request", str(request), "--trim-reasoning-at", "80000") == 20
+    assert state()["trim_reasoning"] == {"at": 80_000, "keep": 3}
+    assert main("resume", "t-1", "--trim-reasoning-at", "-5", "--effort", "xhigh") == 3
+    assert state()["effort"] is None, "refused before the effort was kept"
+    assert main("resume", "t-1", "--trim-reasoning-at", "0") == 20
+    assert state()["trim_reasoning"] is None
+    with pytest.raises(SystemExit):
+        main("start", "t-2", "--request", str(request), "--trim-reasoning", "--trim-reasoning-at=1")
 

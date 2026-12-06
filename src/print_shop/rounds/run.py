@@ -80,7 +80,7 @@ from print_shop.rounds.judge import SPONSOR, STAND_IN
 from print_shop.rounds.ledger import DesignLedger, now
 from print_shop.rounds.needs import GEOMETRY, UNSURE, Need, Reading
 from print_shop.rounds.send import ALIAS, EFFORT_GIVEN, EFFORTS, UNKNOWN
-from print_shop.rounds.session import Ending, Judged, Limits, Session
+from print_shop.rounds.session import Ending, Judged, Limits, Session, plain_path
 from print_shop.rounds.tools import WorkTools, numbered, recorded
 
 DEFAULT_ROOT = Path("~/print-shop/design-runs").expanduser()
@@ -104,6 +104,8 @@ COMPACTION = "compacted"
 #: The most of a main script a compaction gives whole, in characters: one larger is left to
 #: `read`. (mqucifer/print-shop#527)
 MAIN_COPY_CHARS = 60_000
+#: Said in a compaction's note once a breakdown is kept: its `breakdown` call goes with its turn.
+BREAKDOWN_KEPT = "Your latest breakdown is in `record/breakdown.md`: `read` it there."
 #: How a compaction gives the main script, headed as `read` heads a whole file.
 MAIN_COPY = (
     "Your main script, as it stands now, so there's no need to `read` it again:\n\n"
@@ -417,6 +419,11 @@ class State:
     by_approval: dict[str, dict[str, Any]] = field(default_factory=dict)
     reapprovals: list[dict[str, Any]] = field(default_factory=list)
     reread: dict[str, Any] | None = None
+    # What the model was told of a reopening of the needs, while they're open, and of parts
+    # approved again, until the stop for approval: one-off relays every compaction's note gives
+    # again, since a compaction drops the turn they came in (mqucifer/print-shop#527).
+    reopen_said: str | None = None
+    reapproved_said: str | None = None
 
 
 def repository_version() -> tuple[str, bool]:
@@ -781,6 +788,9 @@ class Run:
         # What the after-action review says to the model, while it runs: a compaction in it
         # gives it again.
         self._review_opening: list[str] | None = None
+        # The call the required skills were last given whole before, so a start given twice
+        # before one call is recorded once.
+        self._skills_given_at = 0
         self.tools.at_call = lambda: self.session.requests
         # A reply leads with what a stuck model needs said first (`stuck.py`), and the call whose
         # replies have had the line after a call that circled.
@@ -1151,6 +1161,7 @@ class Run:
                 "or a pick's `fix_first`. The model is told they stay."
             )
         self._relay("reopen_needs", who, said)
+        self.state.reopen_said = said
         if noted and self.state.needs_version:
             self.state.reopened = {
                 "by": who,
@@ -1397,7 +1408,8 @@ class Run:
             "reapproved", at_call=self.session.requests, base=kept_from,
             changes=[one.plain() for one in changes],
         )  # fmt: skip
-        self._relay("reapproved", who, by_approval.told(changes, kept_from))
+        self.state.reapproved_said = by_approval.told(changes, kept_from)
+        self._relay("reapproved", who, self.state.reapproved_said)
         said = "; ".join(
             f"`{one.file}` is {by_approval.said_approval(one.now)} now, where it was "
             f"{by_approval.said_approval(one.was)} ({one.what}): sha256 {one.was['sha'][:12]} "
@@ -1410,6 +1422,11 @@ class Run:
             else ""
         )
         return f"Approved again, and taken without a new request: {said}.{then}"
+
+    def _withdrawn_said(self) -> str:
+        """Each given part whose approval stands withdrawn, as the model was told it."""
+        gone = by_approval.withdrawn(self.ledger, self.state.by_approval)
+        return "\n".join(by_approval.withdrawn_said(gone)) if gone else ""
 
     def _withdrawn_told(self, who: str) -> str:
         """Each given part whose approval was withdrawn since it was taken, said to the model and
@@ -2383,11 +2400,18 @@ class Run:
         self._skills_given()
 
     def _main_script(self) -> str | None:
-        """The run's main script: the one its last `done` named, or else the `.py` file written
-        and edited most often, the latest of any tied. None while there's none."""
+        """The run's main script: the one its last `done` named, where it's a file, or else the
+        `.py` file written and edited most often, the latest of any tied. A `done` refused for a
+        file that isn't there kept its name, and it isn't the main script for that. Each is one
+        path however it was written (`session.plain_path`). None while there's none."""
         named = (self.state.done_args or {}).get("script")
         if isinstance(named, str) and named.strip():
-            return named.strip().removeprefix("./")
+            path = plain_path(named)
+            try:
+                if (self.work / path).is_file():
+                    return path
+            except OSError:
+                pass
         changes = self.session.changes
         scripts = [path for path in changes if path.endswith(".py")]
         if not scripts:
@@ -2433,10 +2457,16 @@ class Run:
         toolset = self.toolset
         if toolset.legacy or not toolset.required:
             return
+        at_call = self.session.requests + 1
+        if at_call == self._skills_given_at:
+            # A compaction's start, then a restart's before the same call, as when the first
+            # wouldn't fit (mqucifer/print-shop#527): given once.
+            return
+        self._skills_given_at = at_call
         given = skills.given(toolset.skills, toolset.required)
         self.session._record(
             "skills_given",
-            at_call=self.session.requests + 1,
+            at_call=at_call,
             skills=[{"name": name, "file": file} for name, file in given],
         )
 
@@ -3379,6 +3409,12 @@ class Run:
             self.done_refused_said(),
             # Led by the needs a note reopened, until `needs` is taken (mqucifer/print-shop#79).
             stuck.REOPENED if self.state.reopened else "",
+            # What the reopening said, as whether the fixed needs stay locked, while they're
+            # open; parts approved again; and approvals withdrawn, while they are
+            # (mqucifer/print-shop#527).
+            (self.state.reopen_said or "") if self.state.needs_open else "",
+            self.state.reapproved_said or "",
+            self._withdrawn_said(),
             # Led by the facts listed beside a person's word, until they're marked
             # (mqucifer/print-shop#314).
             facts.UNMARKED if self._facts_listed() else "",
@@ -3392,6 +3428,8 @@ class Run:
             facts.block(self._facts(), facts.NONE_YET),
             # Measurements kept in a file, not measured again (mqucifer/print-shop#444).
             KEEP_MEASURED,
+            # The latest breakdown, which compaction drops with its turn (mqucifer/print-shop#527).
+            BREAKDOWN_KEPT if (self.work / "record" / "breakdown.md").is_file() else "",
             self._open_needs_said(),
             self._stops_said(),
             self._last_said(),
@@ -5143,6 +5181,7 @@ class Run:
             self.state.end_sent = None
             # Read whole again from here on: the re-approval's readings went to the stop.
             self.state.reread = None
+            self.state.reapproved_said = None
             return self._stop_for_approval(
                 rows, folder, judgement, wanted, closing, reply, detail, delivered
             )

@@ -136,7 +136,9 @@ READS = (
 
 
 def test_the_required_skills_are_still_whole_after_a_compaction(tmp_path: Path) -> None:
-    """A compaction makes an earlier `skill` reply a note, and leaves the start as it was."""
+    """A compaction starts again from the record, the start with the skills whole first
+    (mqucifer/print-shop#527). It used to make an earlier `skill` reply a note in place and keep
+    the start as it was; now the start leads the record, and the turns kept are whole."""
     model = Scripted(
         [tool("skill", name=name) for name in READS],
         Spoken([tool("list", path=".")], usage={"prompt_tokens": 20_000}),
@@ -149,11 +151,9 @@ def test_the_required_skills_are_still_whole_after_a_compaction(tmp_path: Path) 
     start = model.bodies[0]["messages"][1]["content"]
     assert run.session.compactions == 1
     after = model.bodies[-1]["messages"]
-    assert after[1]["content"] == start
+    assert after[1]["content"].startswith(start + "\n\n"), "the start leads the record"
     for name in toolsets.CORE.required:
         assert f'<skill name="{name}">\n{body(name)}\n</skill>' in after[1]["content"], name
-    read_replies = [m for m in after if m["role"] == "tool" and "(compacted: skill" in m["content"]]
-    assert len(read_replies) == len(READS), "the reads were compacted, the start wasn't"
     # The request as the records rebuild it is the one sent.
     assert transcript.rebuild(run.session.events, len(model.bodies))["messages"] == after
 

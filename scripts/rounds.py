@@ -676,6 +676,9 @@ def main() -> int:
                     "--effort goes with a resume that goes on: an approval or a close sets none, "
                     "and its after-action review goes at the run's own"
                 )
+            if getattr(args, "trim_reasoning_at", None) is not None and args.trim_reasoning_at < 0:
+                # Before anything of the resume is kept, as `--effort` is.
+                raise Refused("--trim-reasoning-at is a count of tokens: 0 turns it off")
             if (
                 args.command == "resume"
                 and args.trim_reasoning_at is not None
@@ -728,8 +731,6 @@ def main() -> int:
                     except scores.NotRight as exc:
                         raise Refused(str(exc)) from exc
                 trim_at = TRIM_AT if args.trim_reasoning else (args.trim_reasoning_at or 0)
-                if trim_at < 0:
-                    raise Refused("--trim-reasoning-at is a count of tokens")
                 limits = Limits(
                     trim_reasoning_at=trim_at, start_lessons_chars=args.start_lessons_chars
                 )

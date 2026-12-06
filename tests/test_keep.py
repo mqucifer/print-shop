@@ -66,6 +66,8 @@ def test_after_three_needs_calls_and_a_compaction_only_the_latest_is_said(
     assert s.go().name == "blocked"
     s.compact()
     assert arguments(s, "needs") == [{"needs": NEEDS}], "the latest stays whole"
+    # A run's note points at `record/breakdown.md` and its record has the drafted ask
+    # (`test_compact_record.py`).
     assert arguments(s, "ask") == [] and arguments(s, "breakdown") == []
     assert transcript.conversation(s.events) == s.messages, "every change is in the records"
     s.compact()
