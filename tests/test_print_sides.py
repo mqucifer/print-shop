@@ -368,3 +368,25 @@ def test_a_request_that_leaves_the_side_to_the_refinement_pass_isnt_refused_for_
     run.drive()
     (done,) = [r for r in replies(run) if r["name"] == "done"]
     assert done["outcome"] == "ok", done["reply"]
+
+
+def test_a_side_fit_bed_names_by_its_normal_is_read_by_fit_bed_alone() -> None:
+    """mqucifer/print-shop#521: `fit-bed` lays a part on a face a few degrees off its layers'
+    axis, and names it by its normal. Nothing that reads a side takes it for the axis's: `load`
+    says its layers are read along the file's axis, square, and the bed reading lays it square
+    on that axis's -side, each saying the tilted side is read only by `fit-bed`."""
+    tilted = "(-0.999, 0.035, 0.000)"
+    part = print_sides.Layered("segment", "segment.step", "x", "assembly.json")
+    found = print_sides.against([part], {"segment.step": print_sides.Fitted("segment.step",
+                                                                            tilted, 3)})
+    assert [f["fit_bed_side"] for f in found] == [tilted]
+    said = print_sides.against_said(found)
+    assert said.startswith(
+        f"`fit-bed` laid `segment.step` on a tilted face, {tilted}, at call 3: a tilted side is "
+        "read only by `fit-bed`")
+    side, why = downward._by_layers("x", "assembly.json", (tilted, 3))
+    assert side == "-x" and "a tilted side is read only by `fit-bed`" in why
+    # A square side is as it was.
+    assert downward._by_layers("x", "assembly.json", ("+x", 3))[0] == "+x"
+    square = print_sides.Fitted("segment.step", "+x", 3)
+    assert print_sides.against([part], {"segment.step": square}) == []

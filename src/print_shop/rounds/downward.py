@@ -158,6 +158,12 @@ def _by_layers(axis: str, assembly: str, fitted: tuple[str, int] | None) -> tupl
     if fitted is None:
         return f"-{axis}", f"{stacked}, and no `fit-bed` has said which {axis} side, so -{axis}"
     side, call = fitted
+    if side not in ON_BED:
+        # Named by its normal, off an axis: read only by `fit-bed` (mqucifer/print-shop#521).
+        return f"-{axis}", (
+            f"{stacked}, so -{axis}, square; `fit-bed` laid it on a tilted face, {side}, at call "
+            f"{call}, and a tilted side is read only by `fit-bed`"
+        )
     if side[1] == axis:
         return side, f"{stacked}, and `fit-bed` laid it on {side} at call {call}"
     return f"-{axis}", (

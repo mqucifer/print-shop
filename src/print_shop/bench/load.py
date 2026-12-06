@@ -678,11 +678,17 @@ def _kind_said(face: Any) -> str:
     """A held face picked by a point, as the reply says it: its kind and where it faces."""
     surface = face.Surface
     kind = type(surface).__name__
+    # A ring round a bar, held fixed every way, is held as no bar holds it: one lets it turn and
+    # slide, and pushes it one way only (the operator's review of mqucifer/print-shop#521).
+    every = (", held fixed every way, as no bar holds a ring: a bar lets it turn and slide, and "
+             "pushes it one way only, so it reads stiffer than in use, and the ring's own strain "
+             "at the face isn't read as it is in use")
     if kind == "Cylinder":
-        return f"a cylinder {2 * surface.Radius:g} mm across, its axis {_xyz(surface.Axis)}"
+        return (f"a cylinder {2 * surface.Radius:g} mm across, its axis {_xyz(surface.Axis)}"
+                + every)
     if kind == "Toroid":
         return (f"a torus, its ring {2 * surface.MajorRadius:g} mm across and "
-                f"{2 * surface.MinorRadius:g} thick, its axis {_xyz(surface.Axis)}")
+                f"{2 * surface.MinorRadius:g} thick, its axis {_xyz(surface.Axis)}" + every)
     u0, u1, v0, v1 = face.ParameterRange
     normal = face.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
     return f"flat, facing {_xyz((normal.x, normal.y, normal.z))}"
@@ -708,6 +714,8 @@ def _flat(shape: Any, axis: int, at: float) -> bool:
 #: How far a face picked by a point to be held may be off flat, in mm, to be held as flat, and
 #: a B-spline face from a held plane (mqucifer/print-shop#521): within the mesh's chords.
 FLAT_MM = 1e-3
+#: A point this close to a second face as to the nearest, in mm, is on their edge, and refused.
+EDGE_MM = 1e-3
 #: The kinds of surface a face picked by a point may be held by besides a flat one
 #: (mqucifer/print-shop#521): a ring round a bar, as a clip's is.
 HELD_ROUND = ("Cylinder", "Toroid")
@@ -743,13 +751,23 @@ def held_faces(one: Held, names: list[str], solids: list[Any], between: Any
     import Part
 
     vertex = Part.Vertex(App.Vector(*one.point))
-    near = [(face.distToShape(vertex)[0], name, face)
-            for name, solid in zip(names, solids, strict=True)
-            if one.part is None or name == one.part
-            for face in solid.Faces if not between.has(face)]  # fmt: skip
+    near = sorted(((face.distToShape(vertex)[0], name, k, face)
+                   for name, solid in zip(names, solids, strict=True)
+                   if one.part is None or name == one.part
+                   for k, face in enumerate(solid.Faces, 1) if not between.has(face)),
+                  key=lambda n: n[0])  # fmt: skip
     if not near:
         return []
-    gap, name, face = min(near, key=lambda n: n[0])
+    gap, name, k, face = near[0]
+    if len(near) > 1 and near[1][0] - gap <= EDGE_MM:
+        # On an edge between two faces, which one is the point's is the arithmetic's noise:
+        # a bore written as two half faces would be held by half of it.
+        other = near[1]
+        raise NoAnswer(
+            f"`held` at {_xyz(one.point)} is on the edge between {name}'s face {k} and "
+            f"{other[1]}'s face {other[2]}, {other[0] - gap:.4f} mm nearer one than the other: "
+            "give a point inside the one face to hold, away from its edges"
+        )
     if gap > ON_SURFACE:
         raise NoAnswer(
             f"`held` at {_xyz(one.point)} is {gap:.3f} mm from the nearest face of "

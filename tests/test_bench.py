@@ -3373,17 +3373,29 @@ def test_a_piece_of_an_arc_is_read_and_laid_on_its_ends_cut_2_degrees_off_x(benc
     laid = bench("fit-bed", "bed/radial.json")
     assert laid.verdict == "OK", laid.text
     segment = laid.numbers["parts"]["segment"]
-    assert segment["side"] in ("-x", "+x") and segment["fits"]
+    # Named by its normal, never by the axis it's 2° off: a tilted side is read only here.
+    assert segment["side"] in ("(0.999, 0.035, 0.000)", "(-0.999, 0.035, 0.000)")
+    assert segment["fits"] and segment["nearest"] in ("-x", "+x")
+    assert segment["tilt_deg"] == pytest.approx(2.0, abs=1e-6)
     best = segment["sides"][0]
     assert best["tilt_deg"] == pytest.approx(2.0, abs=1e-6)
     assert best["flat_mm2"] == pytest.approx(10 * math.hypot(20, slant), abs=1e-3)
     assert best["height_mm"] == pytest.approx(120 * math.cos(math.radians(2)), abs=0.01)
     assert best["exact_mm"][2] == pytest.approx(best["height_mm"], abs=1e-3)
-    assert "2.00° off x" in laid.text
+    assert f"2.00° off {segment['nearest']}" in laid.text
+    assert "a tilted side is read only by `fit-bed`" in laid.text
+    assert "read off by up to 0.07 of the shear" in laid.text
     assert reports.unlike("fit-bed", laid.numbers) == []
     # A square beam's sides are as they were: square, no tilt.
     beam = bench("fit-bed", "bed/beam.step").numbers["parts"]["beam"]
     assert {s["tilt_deg"] for s in beam["sides"]} == {0.0}
+    assert [s["side"] for s in beam["sides"]] == ["-z", "+z", "-y", "+y", "-x", "+x"]
+    # A wedge's 45° slope is a side named by its normal, said 45° off the axis nearest it.
+    wedge = bench("fit-bed", "bed/wedge.step")
+    slope = next(s for s in wedge.numbers["parts"]["wedge"]["sides"] if s["tilt_deg"])
+    assert slope["side"] == "(0.707, 0.000, 0.707)" and slope["tilt_deg"] == pytest.approx(45)
+    assert f"45.00° off {slope['nearest']}" in wedge.text and "off (" not in wedge.text
+    assert slope["nearest"] in ("+x", "+z")
 
 
 def test_fit_bed_holds_a_nut_s_pocket_to_its_nut(bench: Any) -> None:

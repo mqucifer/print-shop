@@ -73,11 +73,13 @@ from .shapes import Part, load
 BELOW = 1e-3
 #: A side has at least this much flat on the bed, in mm².
 LEAST_FLAT = 1.0
-#: How far a flat face's normal may be off an axis, in degrees, to be named by that axis's side
-#: and taken as square to an assembly part's `layers` (mqucifer/print-shop#521): a part that
-#: follows a large arc has its ends cut on radial planes a few degrees off it. It's laid on the
-#: face itself, and the reply says how far off it is.
-TILT_DEG = 10.0
+#: How far a flat face's normal may be off an assembly part's `layers` axis, in degrees, to be a
+#: side it lies on (mqucifer/print-shop#521): a part that follows a large arc has its ends cut
+#: on radial planes a few degrees off it. Laid so, its layers stack along the face's normal, and
+#: `load` reads them along the axis: the strain across them is then read off by up to sin 2θ of
+#: the shear in that plane, 0.17 of it at 5°, and the reply says so. It's laid on the face
+#: itself, named by its normal, never by the axis: a tilted side is read only by `fit-bed`.
+TILT_DEG = 5.0
 #: How many sides a reply names for a part; every one is in the record.
 SIDES_SAID = 3
 #: A pocket's nearest wall by its faces and by the mesh's section are one within this, in mm.
@@ -135,9 +137,12 @@ def _side(part: Part, plane: dict[str, Any], bed: list[float]) -> dict[str, Any]
     spare = min(bed[0] - width, bed[1] - depth, bed[2] - height)
     way, tilt = _nearest(normal)
     return {
-        "side": way if tilt <= TILT_DEG else facing(normal),
-        # How far its face is off that side's axis, laid on the face itself
-        # (mqucifer/print-shop#521), and the way it faces.
+        # An axis's side only where it's square to it, within `faces.AXIS_TOL`: a tilted side
+        # is named by its normal, so nothing that reads a side takes it for the axis's
+        # (mqucifer/print-shop#521).
+        "side": way if not tilt else facing(normal),
+        # The axis's side it's nearest, how far off that it is, and the way it faces.
+        "nearest": way,
         "tilt_deg": round(tilt, 4),
         "normal": [round(float(v), 6) + 0.0 for v in normal],
         "at": float(plane["offset"]),
@@ -608,6 +613,17 @@ def run(args: Any, report: Report) -> None:
             + ("fits" if best["fits"] else "doesn't fit")
             + f" the bed, {size}, as parts.{name}.fits"
         )
+        if best["tilt_deg"]:
+            # Read only here (mqucifer/print-shop#521): what reads a side takes an axis's.
+            report.note(
+                f"{name} is laid on a face {best['tilt_deg']:.2f}° off {best['nearest']}, named "
+                "by its normal: a tilted side is read only by `fit-bed`. A run's bed reading and "
+                "its bed needs lay a part on an axis's side, square"
+                + (f", and `load` reads its layers along {layers}, so its strain across them "
+                   "there is read off by up to "
+                   f"{math.sin(math.radians(2 * best['tilt_deg'])):.2f} of the shear in that "
+                   "plane" if layers else "")
+            )
         for other in sides[1:SIDES_SAID]:
             report.line(
                 f"  or on its {other['side']} face at {_where(other)}, {other['flat_mm2']:.1f} "
@@ -674,8 +690,8 @@ def _where(side: dict[str, Any]) -> str:
     """Where a side's plane is: `z=0` for a face square to an axis."""
     way = side["side"]
     if side.get("tilt_deg"):
-        return (f"{round(side['at'], 4) + 0.0:g} mm along its normal, {_xyz(side['normal'])}, "
-                f"{side['tilt_deg']:.2f}° off {way[1]}")
+        return (f"{round(side['at'], 4) + 0.0:g} mm along its normal, "
+                f"{side['tilt_deg']:.2f}° off {side['nearest']}")
     if len(way) == 2 and way[1] in AXES:
         return f"{way[1]}={side['at'] * (1 if way[0] == '+' else -1) + 0.0:g}"
     return f"{side['at']:g} mm along its normal"
@@ -686,7 +702,8 @@ def _xyz(values: Any) -> str:
 
 
 def _best(side: dict[str, Any]) -> dict[str, Any]:
-    keys = ("turned_deg", "footprint_mm", "height_mm", "flat_mm2", "spare_mm", "exact_mm")
+    keys = ("turned_deg", "footprint_mm", "height_mm", "flat_mm2", "spare_mm", "exact_mm",
+            "tilt_deg", "nearest")
     return {k: side[k] for k in keys}
 
 

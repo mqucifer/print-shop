@@ -1209,6 +1209,9 @@ def beds() -> None:
     save(cq.Workplane("XY").polyline(outline).close().extrude(10), "bed/radial")
     Path("bed/radial.json").write_text(json.dumps(
         {"parts": [{"name": "segment", "file": "radial.step", "layers": "x"}]}))
+    # A wedge 20 x 20 x 10, its slope a 45° chamfer it can lie on.
+    save(cq.Workplane("XZ").polyline([(0, 0), (20, 0), (0, 20)]).close().extrude(-10),
+         "bed/wedge")
     nut_pockets()
     nut_rows()
 

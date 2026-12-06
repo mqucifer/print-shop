@@ -1573,6 +1573,8 @@ def footed() -> None:
 #: plane turned this many degrees about z, as a part that follows a large arc is cut on a radial
 #: plane; and a hole this wide straight down through it, this far from its root.
 HELD_TILT, HELD_HOLE, HELD_HOLE_X = 2.0, 6.0, 10.0
+#: The C-ring: its tube's middle this far from its axis, its tube this round, turned this far.
+CRING_R, CRING_TUBE, CRING_DEG = 12.0, 3.0, 300.0
 
 
 def bent_end(whole: Part.Shape) -> Part.Shape:
@@ -1621,6 +1623,25 @@ def helds() -> None:
     # A point 1 mm into the hole's air, off every face by more than a held point may be.
     off = [HELD_HOLE_X - HELD_HOLE / 2 + 1, BEAM_W / 2, BEAM_T / 2]
     assembly(out / "ring-off.json", beam("ring.step"), held=[{"at": off, "how": "fixed"}])
+    # A point on the hole's rim, the edge between its wall and the beam's top.
+    rim = [HELD_HOLE_X - HELD_HOLE / 2, BEAM_W / 2, BEAM_T]
+    assembly(out / "ring-edge.json", beam("ring.step"), held=[{"at": rim, "how": "fixed"}])
+    # A clip's C-ring: a round tube's half facing its axis, CRING_R out, CRING_TUBE round,
+    # closed by a cylinder CRING_R out and turned CRING_DEG about z, so its inside is a torus
+    # that hugs a curved bar. Held by a point on that torus, and pushed at its far side.
+    arc = Part.Arc(App.Vector(CRING_R, 0, -CRING_TUBE), App.Vector(CRING_R - CRING_TUBE, 0, 0),
+                   App.Vector(CRING_R, 0, CRING_TUBE)).toShape()  # fmt: skip
+    line = Part.makeLine(App.Vector(CRING_R, 0, CRING_TUBE), App.Vector(CRING_R, 0, -CRING_TUBE))
+    ring = Part.Face(Part.Wire([arc, line])).revolve(
+        App.Vector(0, 0, 0), App.Vector(0, 0, 1), CRING_DEG)
+    kinds = sorted(type(f.Surface).__name__ for f in ring.Faces)
+    assert kinds == ["Cylinder", "Plane", "Plane", "Toroid"], kinds
+    save(ring, out / "c-ring.step")
+    # Half way round, clear of its ends.
+    half = math.radians(CRING_DEG / 2)
+    inside = [(CRING_R - CRING_TUBE) * math.cos(half), (CRING_R - CRING_TUBE) * math.sin(half), 0.0]
+    assembly(out / "c-ring.json", [{"name": "ring", "file": "c-ring.step", "layers": "z"}],
+             held=[{"at": [round(v, 6) for v in inside], "how": "fixed"}])  # fmt: skip
 
 
 def main() -> None:

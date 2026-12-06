@@ -719,15 +719,39 @@ def test_a_beam_is_held_by_a_point_on_a_hole_s_wall_as_a_clip_by_its_ring(cae: A
     """mqucifer/print-shop#521: a clip held on a bar by its ring can't be held by a flat face
     somewhere else without moving where its strain goes. The beam with a 6 mm hole down through
     it 10 mm from its root, held by a point on the hole's wall: that cylinder alone is fixed,
-    and the beam reads `OK`, the reply naming it. A point 1 mm into the hole's air is off every
-    face, and refused."""
+    every way, and the beam reads `OK`, the reply naming it and saying a bar holds a ring less.
+    Held so, the beam is a cantilever from the hole's axis: the loaded place moves F·a³/(3EI),
+    a measured from the axis, within the one-piece beam's 6%. A point 1 mm into the hole's air
+    is off every face, and one on its rim is on the edge between two faces: each refused."""
     answer = cae("load", "held/ring.json", "--weight", "1", *TIP)
     assert answer.verdict == "OK", answer.text
     assert "fixed to the face at (7, 10, 5), 1 face(s)" in answer.text
-    assert "a cylinder 6 mm across, its axis (0, 0, 1)" in answer.text
+    assert "a cylinder 6 mm across, its axis (0, 0, 1), held fixed every way, as no bar " in (
+        answer.text)
+    reach = answer.numbers["loads"][0]["middle"][0] - 10
+    inertia = BEAM_W * BEAM_T**3 / 12
+    assert answer.numbers["moves_mm"] == pytest.approx(
+        G * reach**3 / (3 * MODULUS * inertia), rel=0.06)
     off = cae("load", "held/ring-off.json", "--weight", "1", *TIP)
     assert off.verdict == "NO ANSWER", off.text
     assert "`held` at (8, 10, 5) is 1.000 mm from the nearest face" in off.record["why"]
+    rim = cae("load", "held/ring-edge.json", "--weight", "1", *TIP)
+    assert rim.verdict == "NO ANSWER", rim.text
+    assert "`held` at (7, 10, 10) is on the edge between beam's face" in rim.record["why"]
+    assert "give a point inside the one face to hold" in rim.record["why"]
+
+
+def test_a_c_ring_is_held_by_a_point_on_its_torus(cae: Any) -> None:
+    """mqucifer/print-shop#521: a clip's C-ring, its inside a torus that hugs a curved bar,
+    held by a point half way round that torus and pushed at its far end: the torus alone is
+    held, fixed every way, and the reply names it, 24 mm across and 6 thick, and says a bar
+    holds a ring less. The held face's reaction is the push."""
+    answer = cae("load", "held/c-ring.json", "--weight", "0.2", "--at",
+                 "2.083778,-11.817693,0", "--toward", "+y", "--over", "2")  # fmt: skip
+    assert answer.verdict == "OK", answer.text
+    assert "1 face(s), 497.9 mm², a torus, its ring 24 mm across and 6 thick" in answer.text
+    assert "held fixed every way, as no bar holds a ring" in answer.text
+    assert answer.numbers["reaction_n"] == pytest.approx([0, -0.2 * G, 0], abs=1e-3)
 
 
 def test_a_beam_bolted_at_its_middle_matches_the_one_piece_beam(cae: Any) -> None:
