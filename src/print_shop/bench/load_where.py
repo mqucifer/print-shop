@@ -21,10 +21,10 @@ its solve meets, and there a curved mesh it fails goes to the straight try, as o
 an element of turned inside out does, and a straight one is refused. Elsewhere, curved or
 straight, it's left to the solve, so the one pass can still go on to two passes, and two passes
 to a glass band's bound; a part on its own in two passes' second pass, whose read takes nothing
-from its wiring, isn't checked. The reply names where the elements are (`faces_near`, `wrong_said`): the faces nearest
-them, each one's part, its surface's kind and a point on it. A B-spline face where a round was
-meant is the parts' to change, as rounding a joined solid's edges all at once leaves them where
-its rounds meet.
+from its wiring, isn't checked. The reply names where the elements are (`faces_near`,
+`wrong_said`): the faces nearest them, each one's part, its surface's kind and a point on it. A
+B-spline face where a round was meant is the parts' to change, as rounding a joined solid's
+edges all at once leaves them where its rounds meet.
 
 **A mesh past the memory, and what drove it** (mqucifer/print-shop#518). gmsh sizes an element
 on a curved face by its curvature, 12 to a turn (`close_faces.PER_TURN`), whatever `--mesh`
