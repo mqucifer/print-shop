@@ -647,6 +647,9 @@ def _optimise(args: Any, report: Report) -> None:
         with _quiet():
             model.join(doc)
             model.hold()
+            # Each place held to the part's outside before it's meshed, as `load` holds it
+            # (mqucifer/print-shop#515).
+            model.on_surface()
             try:
                 model.solve(doc)
             except _Curved as curved:
