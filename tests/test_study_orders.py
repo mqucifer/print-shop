@@ -320,6 +320,23 @@ def test_a_run_that_isnt_approved_queues_nothing(tmp_path: Path) -> None:
         orders.on_approval(folder, ledger, "on approval by sponsor")
 
 
+def test_a_run_that_declared_files_printed_as_one_object_queues_no_study(tmp_path: Path) -> None:
+    """The slicer can't yet take a declared group as one object with several materials, so a
+    study can't slice it either (mqucifer/print-shop#531, mqucifer/print-shop#533)."""
+    folder, ledger = _furniture_run(tmp_path)
+    (row,) = ledger.rows("SELECT review FROM approvals WHERE run=?", "table-1")
+    review = json.loads(row["review"])
+    names = list(review["groups"][0]["files"])[:2]
+    review["groups"][0]["together"] = dict(zip(names, ["PETG", "TPU"], strict=True))
+    ledger.change("UPDATE approvals SET review=? WHERE run=?", json.dumps(review), "table-1")
+    said = "neither the refinement pass nor a settings study runs on it"
+    with pytest.raises(Refused, match=said):
+        orders.on_approval(folder, ledger, "on approval by sponsor")
+    with pytest.raises(Refused, match=said):
+        orders.flag(folder, ledger, "Sponsor: M")
+    assert [o for o in orders.orders(ledger) if o.run == "table-1"] == []
+
+
 def test_a_flagged_design_is_studied_with_no_cases_or_those_named(tmp_path: Path) -> None:
     folder, ledger = _furniture_run(tmp_path, load=False)
     ((made, said),) = orders.flag(folder, ledger, "Sponsor: M", files=["leg_lower"])

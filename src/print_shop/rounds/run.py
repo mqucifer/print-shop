@@ -40,7 +40,7 @@ from print_shop.bench import colours as colours_module
 from print_shop.bench import host
 from print_shop.bench import overlap as overlap_module
 from print_shop.bench import usage as usage_module
-from print_shop.materials import material_name
+from print_shop.materials import FILAMENTS, material_name
 from print_shop.rounds import (
     after_action,
     assembled,
@@ -7933,8 +7933,8 @@ def _together(
     what's wrong with it (mqucifer/print-shop#531). Parts of one material printed as one are
     drawn as one file, as `load` holds a bonded pair to two materials
     (mqucifer/print-shop#524): a declaration of one material, or of one file, can't be true.
-    Each material is one the request names, by `material_name`'s spelling of it, so it's the
-    person's, not the model's word."""
+    Each material is a filament the shop knows (`materials.FILAMENTS`), and one the request
+    names, by `material_name`'s spelling of it, so it's the person's, not the model's word."""
     if given is None:
         return {}
     if not isinstance(given, dict) or not all(
@@ -7945,6 +7945,12 @@ def _together(
     if outside:
         return f"The group `{group}`'s `together` names `{outside[0]}`, which isn't in its `files`."
     found = {f: material_name(m) for f, m in given.items()}
+    unknown = [m for m in dict.fromkeys(found.values()) if m not in FILAMENTS]
+    if unknown:
+        return (
+            f"The group `{group}`'s `together` gives {', '.join(unknown)}, which isn't a filament "
+            f"the shop knows: one of {', '.join(FILAMENTS)}."
+        )
     if len(found) < 2:
         return f"The group `{group}`'s `together` names one file: one object is two files or more."
     if len(set(found.values())) < 2:

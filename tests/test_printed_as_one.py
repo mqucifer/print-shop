@@ -400,7 +400,7 @@ def test_done_reads_declared_files_together_and_is_met(tmp_path: Path) -> None:
     assert stop.index("## What the model said") < stop.index("## Printed as one object")
     assert said in (run.folder / "review" / "README.md").read_text()
     run.approve("sponsor")
-    with pytest.raises(Refused, match="sliced as one object with several materials"):
+    with pytest.raises(Refused, match="neither the refinement pass nor a settings study runs"):
         approved.read(run.folder, run.ledger)
 
 
@@ -472,3 +472,36 @@ def test_an_ask_reads_the_latest_declaration_where_one_row_draws_its_files(
     else:
         assert "- top.step, NEEDS SUPPORT: lying on its -z side" in stop
         assert "printed as one object" not in stop
+
+
+# Each material is a filament the shop knows, and one the request names
+
+
+def test_a_word_of_the_request_that_isnt_a_filament_is_refused() -> None:
+    request = REQUEST + "\nThe LID is soft.\n"
+    found = run_module._together({"core.step": "PETG", "low.step": "LID"}, "two", FILES, request)
+    assert isinstance(found, str) and "gives LID, which isn't a filament the shop knows" in found
+    soft = run_module._together({"core.step": "PETG", "low.step": "soft"}, "two", FILES, request)
+    assert isinstance(soft, str) and "gives SOFT, which isn't a filament" in soft
+
+
+def test_a_filament_the_request_names_only_to_rule_out_is_still_taken() -> None:
+    # The word check reads names, not what the request says of them: a material named only to
+    # rule it out passes it. The stop for approval shows each file's declared material to a
+    # person, who sees the PLA there.
+    request = "A core and caps, not in PLA.\n\n## Requirements\n- PETG and TPU.\n"
+    found = run_module._together({"core.step": "PLA", "low.step": "TPU"}, "two", FILES, request)
+    assert found == {"core.step": "PLA", "low.step": "TPU"}
+
+
+def test_a_filament_named_with_its_grade_is_named() -> None:
+    request = "A PETG core with caps in TPU (95A).\n"
+    found = run_module._together({"core.step": "petg", "low.step": "tpu"}, "two", FILES, request)
+    assert found == {"core.step": "PETG", "low.step": "TPU"}
+
+
+def test_the_benchs_materials_are_filaments_the_shop_knows() -> None:
+    from print_shop.bench import assembly
+    from print_shop.materials import FILAMENTS, material_name
+
+    assert {material_name(name) for name in assembly.MATERIALS} <= set(FILAMENTS)

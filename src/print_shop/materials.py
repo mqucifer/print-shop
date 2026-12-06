@@ -11,6 +11,10 @@ from __future__ import annotations
 
 #: Another spelling of a material, as a preset or a slice gives it, to print-shop's name.
 SAME_AS: dict[str, str] = {"PET": "PETG"}
+#: The filament types the shop knows, by its own names: what a run may declare a file printed in
+#: (mqucifer/print-shop#531). The bench's `load` materials are among them
+#: (`tests/test_printed_as_one.py` holds it).
+FILAMENTS = ("PLA", "PETG", "ABS", "ASA", "TPU", "PA", "PC", "PVA", "HIPS")
 
 
 def material_name(raw: str) -> str:

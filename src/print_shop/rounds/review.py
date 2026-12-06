@@ -65,10 +65,10 @@ def _bounds(overlap: dict[str, Any], files: list[str]) -> str:
 #: Why a group printed as one object has no print settings from the refinement pass
 #: (mqucifer/print-shop#531): it would slice the files apart, by colour.
 AS_ONE_UNSLICED = (
-    "The refinement pass can't slice several materials as one object yet (a multi-material job "
-    "is a backlog item, mqucifer/print-shop#533 and `slicer/orca.py`), so it refuses this run: "
-    "the design is approved on the "
-    "bench, and the print settings are a person's."
+    "The slicer can't yet take a declared group as one object with several materials, so "
+    "neither the refinement pass nor a settings study runs on this run (mqucifer/print-shop#533, "
+    "`slicer/orca.py`): the design is approved on the bench, and the print settings are a "
+    "person's."
 )
 
 
