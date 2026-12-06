@@ -19,6 +19,14 @@ from the next, held to the material's limit across them; and its largest stretch
 where it is and how far out of the layers' plane it points, held to the limit in their plane.
 A part pushed together across its layers isn't pulled apart, so only a pull counts there.
 
+**Parts of more than one material** (mqucifer/print-shop#524), as a PETG core with a TPU skin
+printed onto it, `"bonded": true`, are one body still, each part's elements its own material's
+stiffness in CalculiX's input and in the nodes' balance. TPU is never judged: its strain is
+said as information, and the verdict is the PETG parts' (the Sponsor, 2026-12-06).
+Where two materials meet, a part is read from its own elements' strain at the nodes there, not
+CalculiX's mean of both sides. A TPU part has no figure for a pressure and no infill test, so
+it isn't read under a bolt, in a dovetail or as printed (`materials_read`).
+
 **Each joint:** the force and the moment through the faces that meet, from the solve's own balance
 at each node there: what the first part's elements carry, less what's put on it from outside
 (`element_forces`), each element's nodes taken in FreeCAD's own order and checked
@@ -166,7 +174,7 @@ from . import (
     way_in,
     wedges,
 )
-from .assembly import AXES, DIAMETER, Assembly, Held, Joint, PartAt, read
+from .assembly import AXES, DIAMETER, PRINTED_TOGETHER, Assembly, Held, Joint, PartAt, read
 from .cae import ccx_one_thread, freecad, give_back, gmsh, tidy_mesh, tidy_solve
 from .corners import CORNER_REACH_MM, ROUND_MM, Corner, JointRegion, inner_lines, inside_corners
 from .corners import nearest as nearest_corner
@@ -750,6 +758,10 @@ class _Model:
         #: Each material's stiffness, C_ijkl, and which each element is, by its row there.
         self.element_tensor: np.ndarray | None = None
         self.element_kind: np.ndarray | None = None
+        #: Which part each element is in, in FreeCAD's order, once read (`_element_owned`);
+        #: and as the solved elements are read (`_balance`).
+        self._owned_elements: np.ndarray | None = None
+        self.balance_owned: np.ndarray | None = None
         #: Whether its second-order elements are straight-sided (mqucifer/print-shop#295).
         self.straight = straight
         self._surface_nodes: list[tuple[int, ...]] | None = None
@@ -828,7 +840,8 @@ class _Model:
                 raise NoAnswer(
                     f"{a} and {b} meet over {sum(f.Area for f in faces):.1f} mm², round "
                     f"{_xyz((centre.x, centre.y, centre.z))}, and the assembly names no joint "
-                    "between them: say whether it's bonded, bolted or touching"
+                    "between them: say whether it's bonded, bolted or touching, or printed "
+                    'with it in one job, `"bonded": true`'
                 )
         for pair, joint in named.items():
             if pair not in self.met:
@@ -982,6 +995,7 @@ class _Model:
         numbers = np.array([fem.getElementNodes(e)[:4] for e in elements])
         corner_rows = np.vectorize(row.__getitem__)(numbers)
         owned = self._owned(corner_rows, row, points)
+        self._owned_elements = owned
         steps = np.full(len(elements), -1, dtype=int)
         kinds = np.full(len(elements), -1, dtype=int)
         groups: list[tuple[int, str, Any, Any]] = []
@@ -990,13 +1004,13 @@ class _Model:
         recovered: list[np.ndarray] = []
         core_points = np.zeros((len(elements), classify.POINTS), dtype=bool)
         core_mm3 = np.zeros(len(elements))
-        material = self.assembly.parts[0].material
-        skin = isotropic(material.modulus_mpa, material.poisson)
         self.printed_cells = {}
         for k, part in enumerate(self.assembly.parts):
             layered = self.cores.get(part.name)
             if layered is None:
                 continue
+            # Its own material's, where the parts aren't all one (mqucifer/print-shop#524).
+            skin = isotropic(part.material.modulus_mpa, part.material.poisson)
             mine = np.flatnonzero(owned[k])
             turn, at = part.matrix(), np.array(part.at, dtype=float)
 
@@ -1188,12 +1202,14 @@ class _Model:
         self.group_kinds = blends
         self.core_points = core_points
         self.element_core_mm3 = core_mm3
-        self._number_wedges(order, points, skin)
+        self._number_wedges(order, points)
 
-    def _number_wedges(self, order: list[int], points: np.ndarray, skin: np.ndarray) -> None:
+    def _number_wedges(self, order: list[int], points: np.ndarray) -> None:
         """Each printed part's wedges (`skin_layers`) numbered as CalculiX takes them: their new
         nodes after the mesh's, added to `nodes`, and each wedge's stiffness the skin's less its
         cell's core, which the solid under it already is (mqucifer/print-shop#363)."""
+        from .infill import isotropic
+
         base = max(self.nodes) + 1
         numbers, parts, tensors, cells = [], [], [], []
         frame_of = {p.name: _frame(p) for p in self.assembly.parts}
@@ -1211,7 +1227,9 @@ class _Model:
             base += len(layer.new)
             numbers.append(mapped)
             parts.append(np.full(len(rows), k))
-            # Each cell's core once, not once for each of its wedges.
+            # Each cell's core once, not once for each of its wedges, under its own material's
+            # skin (mqucifer/print-shop#524).
+            skin = isotropic(part.material.modulus_mpa, part.material.poisson)
             cores: dict[int, np.ndarray] = {}
             for c in np.unique(layer.cells):
                 cell = layered.cells[int(c)]
@@ -1462,8 +1480,9 @@ class _Model:
         solver.AnalysisType = "static"
         solver.GeometricalNonlinearity = "linear"
         analysis.addObject(solver)
-        # One material for the body: every part's so far. The assembly file is refused before
-        # this if two parts' differ in stiffness.
+        # One material for the body, the first part's. Where the parts aren't all one, each
+        # material's elements are written a set of their own (`_stiffnesses`,
+        # mqucifer/print-shop#524).
         material = self.assembly.parts[0].material
         self.modulus = material.modulus_mpa
         solid = ObjectsFem.makeMaterialSolid(doc, "Material")
@@ -1599,7 +1618,7 @@ class _Model:
             f"writing CalculiX's input: {fem.VolumeCount} elements, {fem.NodeCount} nodes"
         ):
             fea.write_inp_file()
-            if self.core_solids:
+            if self.core_solids or _mixed(self.assembly):
                 self._stiffnesses(fea.inp_file_name)
             self._add_to(fea.inp_file_name)
         kills = oom_kills()
@@ -2099,24 +2118,27 @@ class _Model:
         }
 
     def _stiffnesses(self, path: str) -> None:
-        """Each core's elements, and its own stiffness, written into FreeCAD's CalculiX input
-        (mqucifer/print-shop#337): FreeCAD writes the one material for every element, as for
-        any assembly, and each core's elements are then a set of their own, with CalculiX's
-        anisotropic constants in the assembly's axes, and every other element the material's.
-        FreeCAD's own sets, one material to several solids, left elements out of every one."""
+        """Each material's elements, and each core's, with their own stiffness, written into
+        FreeCAD's CalculiX input (mqucifer/print-shop#337): FreeCAD writes the one material for
+        every element, as for any assembly, and each core's elements are then a set of their
+        own, with CalculiX's anisotropic constants in the assembly's axes, and every other
+        element its part's material. FreeCAD's own sets, one material to several solids, left
+        elements out of every one. Where the parts aren't all one material, as a PETG core with
+        a TPU skin printed onto it (mqucifer/print-shop#524), each material's elements are a set
+        of their own, with its modulus and Poisson's ratio."""
         from .infill import isotropic
 
-        assert self.element_core is not None
-        kinds = self.element_core
+        order = list(self.fem.Volumes)
+        kinds = (self.element_core if self.element_core is not None
+                 else np.full(len(order), -1, dtype=int))  # fmt: skip
         text = Path(path).read_text()
         sections = list(re.finditer(r"^\*SOLID SECTION,\s*ELSET=(\S+),\s*MATERIAL=(\S+)\s*$",
                                     text, re.M))
         if len(sections) != 1:
             raise NoAnswer(
                 f"FreeCAD's CalculiX input has {len(sections)} solid sections, not the one for "
-                "its one material, to write each core's own into"
+                "its one material, to write each material's and each core's own into"
             )
-        order = list(self.fem.Volumes)
 
         def elements(name: str, which: list[int]) -> str:
             rows = [which[i : i + 8] for i in range(0, len(which), 8)]
@@ -2124,9 +2146,25 @@ class _Model:
                 ", ".join(map(str, r)) + "\n" for r in rows
             )
 
-        material = sections[0].group(2)
-        written = elements("SKINS", [e for e, k in zip(order, kinds, strict=True) if k < 0])
-        lines = f"*SOLID SECTION, ELSET=SKINS, MATERIAL={material}\n"
+        materials = self._materials()
+        # Each element's material, by its part's: the first's alone where they're all one.
+        of = np.zeros(len(order), dtype=int)
+        if len(materials) > 1:
+            owned = self._element_owned()
+            for k, part in enumerate(self.assembly.parts):
+                of[owned[k]] = materials.index(part.material)
+        written, lines = "", ""
+        for index, material in enumerate(materials):
+            mine = [e for e, k, m in zip(order, kinds, of, strict=True) if k < 0 and m == index]
+            if index == 0:
+                # FreeCAD's own material, written as it was for the first.
+                name, set_name = sections[0].group(2), "SKINS"
+            else:
+                name = set_name = f"SOLID{index}"
+                written += (f"*MATERIAL, NAME={name}\n*ELASTIC\n"
+                            f"{material.modulus_mpa:.9g}, {material.poisson:.9g}\n")
+            written += elements(set_name, mine)
+            lines += f"*SOLID SECTION, ELSET={set_name}, MATERIAL={name}\n"
         for number, tensor in enumerate(self.core_tensors):
             mine = [e for e, k in zip(order, kinds, strict=True) if k == number]
             written += elements(f"CORE{number}", mine)
@@ -2138,11 +2176,26 @@ class _Model:
         start, end = sections[0].span()
         text = text[:start] + written + lines.rstrip("\n") + text[end:]
         Path(path).write_text(text)
-        material_of = self.assembly.parts[0].material
         self.element_tensor = np.array(
-            [isotropic(material_of.modulus_mpa, material_of.poisson), *self.core_tensors]
+            [*(isotropic(m.modulus_mpa, m.poisson) for m in materials), *self.core_tensors]
         )
-        self.element_kind = kinds + 1
+        self.element_kind = np.where(kinds < 0, of, kinds + len(materials))
+
+    def _materials(self) -> list[Any]:
+        """Each of its parts' materials, once, in the order the parts give them."""
+        return list(dict.fromkeys(p.material for p in self.assembly.parts))
+
+    def _element_owned(self) -> np.ndarray:
+        """Which part each element of the mesh is in, in FreeCAD's order (`_owned`), read once
+        from its corners."""
+        if self._owned_elements is None:
+            order = sorted(self.nodes)
+            row = {n: i for i, n in enumerate(order)}
+            points = np.array([self.nodes[n] for n in order])
+            corners = np.array([[row[n] for n in self.fem.getElementNodes(e)[:4]]
+                                for e in self.fem.Volumes])  # fmt: skip
+            self._owned_elements = self._owned(corners, row, points)
+        return self._owned_elements
 
     def _wedges_written(self) -> str:
         """The printed parts' wedges as CalculiX's input: their new nodes, in `Nall` so their
@@ -2872,6 +2925,7 @@ class _Model:
         if not self.two_pass and self.iterated is None:
             self._balanced(wired, owned)
         self.part_rows = {name: np.unique(wired[owned[k]]) for k, name in enumerate(names)}
+        self.balance_owned = owned
         if self.element_core is not None and self.element_step is not None:
             # A mixed element is read as skin and as core, each against its own limits: the
             # weaker side of it holds (mqucifer/print-shop#363).
@@ -3767,9 +3821,46 @@ class _Model:
 
     def _read_rows(self, part: PartAt, rows: np.ndarray) -> dict[str, Any]:
         """The worst pull across its layers and largest stretch any way, of a part's `rows`."""
-        found = self._read_tensors(part, self.strain[rows], self.points[rows])
+        found = self._read_tensors(part, self._strain_of(part, rows), self.points[rows])
         found["nodes"] = len(rows)
         return found
+
+    def _strain_of(self, part: PartAt, rows: np.ndarray) -> np.ndarray:
+        """The strain at `rows` of `part`: CalculiX's, the mean at each node of every element
+        there; but at a node it shares with a part of another material, the mean of its own
+        elements' alone, each at its own node (`element_strains` at `NODES`,
+        mqucifer/print-shop#524). Where a PETG core meets a TPU skin the strain across the
+        faces jumps, and the mean of both sides is neither's."""
+        strain = np.asarray(self.strain[rows])
+        owned = self.balance_owned
+        if owned is None or not _mixed(self.assembly):
+            return strain
+        k = [p.name for p in self.assembly.parts].index(part.name)
+        others = np.zeros(owned.shape[1], dtype=bool)
+        for j, other in enumerate(self.assembly.parts):
+            if other.material != part.material:
+                others |= owned[j]
+        wired = self._wired()
+        theirs = np.zeros(len(self.points), dtype=bool)
+        theirs[wired[others]] = True
+        mine = np.zeros(len(self.points), dtype=bool)
+        mine[wired[owned[k]]] = True
+        shared = theirs & mine
+        at = shared[rows]
+        if not at.any():
+            return strain
+        moved = self.printed if self.printed is not None else self.moved
+        elements = np.flatnonzero(owned[k] & shared[wired].any(axis=1))
+        total = np.zeros((len(self.points), 3, 3))
+        count = np.zeros(len(self.points))
+        for start in range(0, len(elements), GROUP):
+            some = wired[elements[start : start + GROUP]]
+            own, _ = element_strains(self.points[some], moved[some], NODES)
+            np.add.at(total, some, own)
+            np.add.at(count, some, 1)
+        strain = strain.copy()
+        strain[at] = total[rows[at]] / count[rows[at], None, None]
+        return strain
 
     def _skin_read(self, part: PartAt) -> dict[str, Any]:
         """A printed part's skin (mqucifer/print-shop#363): its wedges' own strain, at each
@@ -3782,7 +3873,7 @@ class _Model:
         rows = self.skin_rows.get(part.name, np.zeros(0, dtype=int))
         read = []
         if len(rows):
-            found_rows = self._cornered(part, self.strain[rows], self.points[rows])
+            found_rows = self._cornered(part, self._strain_of(part, rows), self.points[rows])
             found_rows["nodes"] = len(rows)
             read.append(found_rows)
         mine = np.flatnonzero(self.wedge_part == k)
@@ -3895,6 +3986,7 @@ class _Model:
         rows = sorted(
             {self.row[n] for f in self.joint_faces[joint.name] for n in self._face_nodes(f)}
         )
+        soft = self._soft_at(joint, rows) if joint.kind == PRINTED_TOGETHER else {}
         name = joint.between[0]
         carried = self.within[name][rows] - self.outside[name][rows]
         force = carried.sum(axis=0)
@@ -3918,6 +4010,7 @@ class _Model:
             "pushed_n": push,
             "outline": outline,
             "faces": list(self.joint_faces[joint.name]),
+            "soft_at_faces": soft,
             # Each triangle of the faces: its centre, its way out of the first part, its area
             # and which face it's on.
             "pieces": (
@@ -3927,6 +4020,22 @@ class _Model:
                 np.array(of_face),
             ),
         }
+
+    def _soft_at(self, joint: Joint, rows: list[int]) -> dict[str, dict[str, Any]]:
+        """A pair printed together's part of a material never judged, as TPU
+        (mqucifer/print-shop#524): its largest stretch any way at the faces it's printed onto,
+        and where, from its own elements' strain there (`_strain_of`), as information."""
+        found = {}
+        for name in joint.between:
+            part = self.assembly.part(name)
+            if part.material.judged or not rows:
+                continue
+            strain = self._strain_of(part, np.asarray(rows))
+            stretch = np.abs(np.linalg.eigvalsh(strain)).max(axis=1)
+            most = int(stretch.argmax())
+            found[name] = {"stretch_pct": 100 * float(stretch[most]),
+                           "at": _list(self.points[rows[most]], 3)}
+        return found
 
     def loads_read(self) -> list[dict[str, Any]]:
         found = []
@@ -5864,6 +5973,37 @@ def worst_moved(read: dict[str, Any], again: list[Refine]) -> None:
                      "mesh_mm": why["first_cell_mesh_mm"]})
 
 
+def materials_read(assembly: Assembly) -> None:
+    """Each part's material where it can be read (mqucifer/print-shop#524): a material with no
+    figure for a pressure, as TPU has none, isn't read under a bolt or in a dovetail, and one
+    whose infill no published test reads isn't read as printed."""
+    pressing = ("bolted", "through", "dovetail")
+    for part in assembly.parts:
+        material = part.material
+        if part.printed is not None and not material.as_printed:
+            raise NoAnswer(
+                f"the part {part.name} is {material.name} and has a `print`: its core is read by "
+                "published tests of rigid plastics' infill, which say nothing of a "
+                f"{material.name} one. Read it solid, with no `print`"
+            )
+        if material.pressed:
+            continue
+        held = [j.name for j in assembly.joints
+                if j.kind in pressing and part.name in j.between]  # fmt: skip
+        if held:
+            raise NoAnswer(
+                f"the part {part.name} is {material.name}, and the joint {', '.join(held)} "
+                f"presses on it: its datasheet has no figure for {material.name} pressed, nor "
+                "a yield to stand in, so what it takes under a washer, a nut, a shank or a "
+                "dovetail's faces isn't read"
+            )
+
+
+def _mixed(assembly: Assembly) -> bool:
+    """Whether its parts aren't all one material (mqucifer/print-shop#524)."""
+    return len({p.material for p in assembly.parts}) > 1
+
+
 def _run(
     args: Any,
     report: Report,
@@ -5902,9 +6042,10 @@ def _run(
     # The parts the verdict is, every other a stand-in (mqucifer/print-shop#497).
     judge = getattr(args, "judge", None)
     judged = judged_parts(assembly, judge)
-    stiff = {(p.material.modulus_mpa, p.material.poisson) for p in assembly.parts}
-    if len(stiff) > 1:
-        raise NoAnswer("parts of different stiffness aren't solved together yet: one material")
+    # Which parts the verdict is, always: a need on another's figure isn't judged
+    # (`needs._judge_number`, mqucifer/print-shop#524).
+    report.numbers["judged"] = sorted(judged)
+    materials_read(assembly)
     # The one pass, timed where two passes could go on from it (mqucifer/print-shop#331).
     _one_pass(assembly, report.started, two_pass, without_bands)
     placed = _placed(assembly, without_bands)
@@ -6157,7 +6298,13 @@ def _run(
         + (
             "Both are in proportion to one over the material's stiffness, "
             f"{assembly.parts[0].material.modulus_mpa:g} MPa, a solid part's"
-            if not cores
+            if not cores and not _mixed(assembly)
+            else "Each part is its own material's stiffness, "
+            + ", ".join(f"{p.name} {p.material.name} at {p.material.modulus_mpa:g} MPa"
+                        for p in assembly.parts)
+            + ("" if not cores else ", a printed part's its skin's, and each core its "
+               "infill's, below")
+            if _mixed(assembly)
             else f"The skins are the material's own stiffness, "
             f"{assembly.parts[0].material.modulus_mpa:g} MPa, and each core its infill's, below"
         )
@@ -6510,10 +6657,26 @@ def judged_parts(assembly: Assembly, judge: list[str] | None) -> set[str]:
         NoAnswer: Naming one that isn't a part of it.
     """
     names = [p.name for p in assembly.parts]
+    # A part of a material that's never judged, as TPU, is read and said, never judged (the
+    # Sponsor's decision on mqucifer/print-shop#524).
+    held = [p.name for p in assembly.parts if p.material.judged]
+    if not held:
+        raise NoAnswer(
+            "no part here is judged: "
+            + ", ".join(f"{p.name} is {p.material.name}" for p in assembly.parts)
+            + ", and a TPU part's strain is information only, so a load needs a part of a "
+            "judged material"
+        )
     if not judge:
-        return set(names)
+        return set(held)
     if unknown := [n for n in judge if n not in names]:
         raise NoAnswer(f"--judge {', '.join(unknown)}: the parts are {', '.join(names)}")
+    if soft := [n for n in judge if n not in held]:
+        raise NoAnswer(
+            f"--judge {', '.join(soft)}: "
+            + ", ".join(f"{n} is {assembly.part(n).material.name}" for n in soft)
+            + ", which is never judged: its strain is said as information only"
+        )
     return set(judge)
 
 
@@ -6611,6 +6774,11 @@ def _parts(
         way = "(" + ", ".join(f"{v:g}" for v in np.round(one["layers"], 3)) + ")"
         lies = one["stretch_from_layers_deg"]
         skin = "'s skin, its walls and shells," if one.get("printed") else ""
+        if one["across_limit_pct"] is None:
+            # Never judged, as TPU (the Sponsor's decision on mqucifer/print-shop#524): its
+            # strain, and where, as information.
+            _soft_said(report, name, one, other, way)
+            continue
         report.line(
             f"the part {name}{skin} ({one['material']}, its layers stacked along {way}): pulled "
             f"across its layers by {one['across_layers_pct']:.3f}% at most, at "
@@ -6669,6 +6837,25 @@ def _parts(
         if len(fails) > failed and name in cornered:
             cornered.remove(name)
         whose.since((name,), disagreed, failed, apart, fails)
+
+
+def _soft_said(report: Report, name: str, one: dict[str, Any], other: dict[str, Any],
+               way: str) -> None:
+    """A part of a material that's never judged, as TPU (mqucifer/print-shop#524): its strain
+    and where it peaks, as information only, never against a limit."""
+    lies = one["stretch_from_layers_deg"]
+    report.line(
+        f"the part {name} ({one['material']}, its layers stacked along {way}), never judged: "
+        f"its strain is information only. Pulled across its layers by "
+        f"{one['across_layers_pct']:.3f}% at most, at {_xyz(one['across_at'])}; its largest "
+        f"stretch any way a {one['stretch_is']} of {one['stretch_pct']:.3f}%, at "
+        f"{_xyz(one['stretch_at'])}, {lies:.0f}° out of its layers' plane, as "
+        f"parts.{name}.stretch_pct"
+    )
+    report.second(
+        f"the part {name} on the coarser mesh, never judged: {other['across_layers_pct']:.3f}% "
+        f"across its layers and {other['stretch_pct']:.3f}% any way"
+    )
 
 
 def _core(
@@ -6940,6 +7127,20 @@ def _joint(
         )  # fmt: skip
     elif joint.kind == "touching":
         _touching(joint, args, report, one, read, force, fails)
+    elif joint.kind == PRINTED_TOGETHER:
+        one["printed"] = True
+        # One body, and its bond never judged (the Sponsor's decision on
+        # mqucifer/print-shop#524): no source says what a print bond between two materials
+        # holds. The soft part's stretch at the faces is said, as information.
+        one["soft_at_faces"] = read["soft_at_faces"]
+        report.line(
+            "  it's printed together, `bonded`: one body, each part its own material. The bond "
+            "itself isn't judged, as no datasheet says what it holds"
+            + "".join(f"; {name}, never judged, is stretched by {s['stretch_pct']:.3f}% at "
+                      f"most at the faces it's printed onto, at {_xyz(s['at'])}"
+                      for name, s in read["soft_at_faces"].items())
+            + f", as joints.{joint.name}.soft_at_faces"
+        )
     elif joint.kind == "bonded":
         # Glue is a second hold only, and no glue line in printed plastic has a sourced
         # figure: a glued joint that carries anything isn't read (the operator's ruling on
@@ -7301,10 +7502,10 @@ def _through(
                     f"from the bolt's axis and held there, under the bolt's pull and shear "
                     f"({fine['elements']} elements of at most {fine['mesh_mm']:g} mm): pulled "
                     f"across its layers by {fine['across_layers_pct']:.3f}% at most, at "
-                    f"{_xyz(fine['across_at'])}, against {part.material.across_pct:g}%; its "
+                    f"{_xyz(fine['across_at'])}, against {part.material.across:g}%; its "
                     f"largest stretch any way is a {fine['stretch_is']} of "
                     f"{fine['stretch_pct']:.3f}%, at {_xyz(fine['stretch_at'])}, against "
-                    f"{part.material.along_pct:g}%"
+                    f"{part.material.along:g}%"
                 )
                 report.second(
                     f"the plastic round {where} on a mesh of at most {rough['mesh_mm']:g} mm: "
@@ -7314,9 +7515,9 @@ def _through(
                     f"({_share(rough['stretch_pct'], fine['stretch_pct'])} apart)"
                 )
                 for key, most_pct, what, at in (
-                    ("across_layers_pct", part.material.across_pct, "pulled across its layers",
+                    ("across_layers_pct", part.material.across, "pulled across its layers",
                      "across_at"),
-                    ("stretch_pct", part.material.along_pct, "stretched", "stretch_at"),
+                    ("stretch_pct", part.material.along, "stretched", "stretch_at"),
                 ):  # fmt: skip
                     value = fine[key]
                     shares.append(
@@ -7669,9 +7870,9 @@ def _dovetail(
             f"({', '.join(fine['cut_on'])}), under the faces' pushes ({fine['elements']} "
             f"elements of at most {fine['mesh_mm']:g} mm): pulled across its layers by "
             f"{fine['across_layers_pct']:.3f}% at most, at {_xyz(fine['across_at'])}, against "
-            f"{part.material.across_pct:g}%; its largest stretch any way is a "
+            f"{part.material.across:g}%; its largest stretch any way is a "
             f"{fine['stretch_is']} of {fine['stretch_pct']:.3f}%, at "
-            f"{_xyz(fine['stretch_at'])}, against {part.material.along_pct:g}%, as "
+            f"{_xyz(fine['stretch_at'])}, against {part.material.along:g}%, as "
             f"joints.{name}.{key}"
         )
         report.second(
@@ -7716,8 +7917,8 @@ def _strained(
 ) -> None:
     """A piece of a part solved by itself on two meshes, against its material's limits."""
     for key, most, what, at in (
-        ("across_layers_pct", part.material.across_pct, "pulled across its layers", "across_at"),
-        ("stretch_pct", part.material.along_pct, "stretched", "stretch_at"),
+        ("across_layers_pct", part.material.across, "pulled across its layers", "across_at"),
+        ("stretch_pct", part.material.along, "stretched", "stretch_at"),
     ):
         value = fine[key]
         shares.append((value / most, f"{short}, {what} by {value:.3f}% of {most:g}%"))
@@ -7803,9 +8004,9 @@ def _latch(
         f"  its tab, {fine['thickness_mm']:.2f} mm thick at its root, held there with that "
         f"pull on its hook ({fine['elements']} elements of at most {fine['mesh_mm']:g} mm): "
         f"pulled across its layers by {fine['across_layers_pct']:.3f}% at most, at "
-        f"{_xyz(fine['across_at'])}, against {on.material.across_pct:g}%; its largest stretch "
+        f"{_xyz(fine['across_at'])}, against {on.material.across:g}%; its largest stretch "
         f"any way is a {fine['stretch_is']} of {fine['stretch_pct']:.3f}%, at "
-        f"{_xyz(fine['stretch_at'])}, against {on.material.along_pct:g}%, as "
+        f"{_xyz(fine['stretch_at'])}, against {on.material.along:g}%, as "
         f"joints.{name}.latch.tab"
     )
     report.second(
