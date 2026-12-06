@@ -117,19 +117,31 @@ def test_wrong_elements_are_refused_before_the_solve_naming_the_faces_nearest_th
     assert kept[0]["wrong_midsides"][0]["radius_mm"] == pytest.approx(2.0)
 
 
-def test_a_curved_mesh_wired_wrong_reads_straight_sided_as_one_turned_inside_out_did(
+def test_a_curved_mesh_wired_wrong_reads_straight_sided_where_it_s_checked_early(
     work: Path,
 ) -> None:
     """mqucifer/print-shop#518's review: a curved mesh wired wrong, as gmsh's high-order
     optimisation can fold it, went to the straight try once CalculiX found its folded element
-    turned inside out, and the straight mesh read the part. Found as soon as the mesh is made,
-    it goes there still: the read is `OK`, straight-sided, and says why, naming the round."""
-    code, record, _ = forced(work, "wrong-curved-at:20,0.7,9.3", "rounded/rounded.json", *TOP)
+    turned inside out. Where it's checked as soon as it's made, in two passes with no band named,
+    it goes there still: the read is `OK`, straight-sided, and says why, naming the round. In the
+    one pass, where two passes follow a solve that meets the memory, it's left to its solve, and
+    the check after it refuses it, as before."""
+    code, record, _ = forced(work, "wrong-curved-at:20,0.7,9.3", "rounded/rounded.json", *TOP,
+                             "--parts")  # fmt: skip
     assert record["verdict"] == "OK" and code == 0, record["why"]
     assert "its elements second-order with straight sides" in record["text"], record["text"]
     assert re.search(r"gmsh's curved mesh, at most 4 mm, has \d+ element\(s\) without six "
                      r"mid-side nodes of their own, each on its own side; the faces nearest them"
                      r"[^:]*: \d+ nearest bar's cylindrical face", record["text"]), record["text"]
+    code, record, steps = forced(work, "wrong-curved-at:20,0.7,9.3", "rounded/rounded.json", *TOP)
+    assert record["verdict"] == "NO ANSWER" and code == 2, record["why"]
+    why = record["why"]
+    assert "haven't six mid-side nodes of their own" in why, why
+    assert "nearest bar's cylindrical face" in why, why
+    assert "before anything was solved" not in why, why
+    assert any("CalculiX's solve" in line for line in steps), steps
+    assert not any("checking each element's mid-side nodes, before anything is solved" in line
+                   for line in steps), steps  # fmt: skip
 
 
 def test_a_mesh_past_the_memory_says_what_sizes_it_and_the_ways_out(work: Path) -> None:

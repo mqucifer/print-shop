@@ -2577,14 +2577,16 @@ class _Model:
         anything is solved (mqucifer/print-shop#518), only where it says sooner what the read
         would have said once solved (mqucifer/print-shop#518's review). It's the mesh's alone,
         so no solve changes it, but what follows a refusal does:
-        - a curved mesh it fails is turned away for the straight try (`_Curved`), as where
-          CalculiX finds an element of it turned inside out, which a folded element was: the
-          reply says where they were, and a straight mesh is checked again;
-        - a straight one is refused only where nothing follows the read whatever its solve
-          meets (`_refused_whatever_solved`); elsewhere it's left to the solve, and to `_wired`
-          after it, as before;
+        - it's checked only where nothing follows the read whatever its solve meets
+          (`_refused_whatever_solved`); elsewhere, curved or straight, it's left to the solve,
+          and to `_wired` after it, as before, so the one pass still goes on to two passes, and
+          two passes to a band's bound, on the time it took;
+        - where it's checked, a curved mesh it fails is turned away for the straight try
+          (`_Curved`), as where CalculiX finds an element of it turned inside out, which a
+          folded element was: the reply says what it found and where, and the straight mesh is
+          checked again; a straight one is refused;
         - a model whose read never checks its wiring (`READS_WIRING`) isn't checked here."""
-        if not self.READS_WIRING or (self.straight and not self._refused_whatever_solved()):
+        if not self.READS_WIRING or not self._refused_whatever_solved():
             return
         try:
             with step(f"checking each element's mid-side nodes, before anything is solved, "
@@ -2599,10 +2601,14 @@ class _Model:
         except NoAnswer as wrong:
             if self.straight:
                 raise
+            found = (
+                "without ten nodes" if getattr(self, "wrong_kind", None) == "short"
+                else "without six mid-side nodes of their own, each on its own side"
+            )
             raise _Curved(
                 f"gmsh's curved mesh, at most {self.size:g} mm, has "
-                f"{getattr(self, 'wrong_count', 'some')} element(s) without six mid-side nodes "
-                "of their own, each on its own side" + getattr(self, "wrong_where_said", ""),
+                f"{getattr(self, 'wrong_count', 'some')} element(s) {found}"
+                + getattr(self, "wrong_where_said", ""),
                 self.closes,
                 self.tight,
             ) from wrong
@@ -2616,6 +2622,8 @@ class _Model:
         given = [self.fem.getElementNodes(e) for e in self.fem.Volumes]
         corners = np.array([[row[n] for n in nodes[:4]] for nodes in given])
         short = [k for k, nodes in enumerate(given) if len(nodes) != 4 + len(MIDS)]
+        #: What the check found wrong, for a curved try's words (`_early_wiring`).
+        self.wrong_kind = "short" if short else "misordered"
         if short:
             raise NoAnswer(
                 f"the mesh's elements can't be read in their order: {len(short)} element(s) "
@@ -4644,6 +4652,8 @@ def curved_said(why: str) -> str:
         return "CalculiX found an element turned inside out"
     if "mid-side nodes of their own" in why:
         return "some of its elements had no six mid-side nodes of their own"
+    if "without ten nodes" in why:
+        return "some of its elements hadn't ten nodes"
     if "made no curved mesh" in why:
         return "gmsh made no curved mesh" + (
             ", with faces meshed finer where they're close" if "meshed again" in why else ""

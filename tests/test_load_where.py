@@ -369,8 +369,8 @@ def test_a_curved_mesh_wired_wrong_goes_to_the_straight_try_and_reads(
 ) -> None:
     """The review's first point: a curved mesh whose folded element CalculiX found turned
     inside out went to the straight try, which read the part (mqucifer/print-shop#168). Found
-    as soon as it's made, it goes there still (`_Curved`), saying where they were; the straight
-    mesh is read."""
+    as soon as it's made, where it's checked then (two passes with no band named, here), it goes
+    there still (`_Curved`), saying what it found and where; the straight mesh is read."""
     _fake_freecad(monkeypatch)
     monkeypatch.setitem(load._by_load, "now", True)
     tried: list[bool] = []
@@ -378,7 +378,7 @@ def test_a_curved_mesh_wired_wrong_goes_to_the_straight_try_and_reads(
     def read_solved(assembly: Any, model: Any, doc: Any, size: float) -> dict[str, Any]:
         tried.append(model.straight)
         if not model.straight:
-            _rigged(model, wrong=True)
+            _rigged(model, wrong=True, two_pass=True)
             model._early_wiring("a mesh")
         return {"read": "straight" if model.straight else "curved"}
 
@@ -406,8 +406,9 @@ def test_a_part_on_its_own_in_the_second_pass_is_never_checked_early() -> None:
         alone._early_wiring("a mesh")
 
 
+@pytest.mark.parametrize("straight", [True, False])
 @pytest.mark.parametrize(
-    ("by_load", "bands", "banded", "two_pass", "refused"),
+    ("by_load", "bands", "banded", "two_pass", "checked"),
     [
         # The one pass: two passes follow where its solve meets the memory or the time.
         (True, False, False, False, False),
@@ -420,36 +421,72 @@ def test_a_part_on_its_own_in_the_second_pass_is_never_checked_early() -> None:
         (False, False, False, False, True),
     ],
 )  # fmt: skip
-def test_a_straight_mesh_wired_wrong_is_refused_early_only_where_nothing_follows(
+def test_a_mesh_wired_wrong_is_checked_early_only_where_nothing_follows(
     monkeypatch: pytest.MonkeyPatch, by_load: bool, bands: bool, banded: bool, two_pass: bool,
-    refused: bool,
+    checked: bool, straight: bool,
 ) -> None:
-    """The review's third point: in the one pass, a straight mesh wired wrong whose solve met the
-    memory or the time went on to two passes, another mesh, which may read; and in two passes,
-    where a part names its band, to the band's bound. So it's refused as soon as it's made only
-    where nothing follows its read whatever its solve meets; elsewhere it's left to the solve,
-    and to `_wired` after it. A mesh wired right is never refused."""
+    """The review's third point, and its delta review's: in the one pass, a mesh wired wrong
+    whose solve met the memory or the time went on to two passes, another mesh, which may read,
+    on the time it took; and in two passes, where a part names its band, to the band's bound.
+    So it's checked as soon as it's made only where nothing follows its read whatever its solve
+    meets, curved or straight; elsewhere it's left to the solve, and to `_wired` after it.
+    Where it's checked, a straight mesh is refused, and a curved one goes to the straight try. A
+    mesh wired right is never refused."""
     monkeypatch.setitem(load._by_load, "now", by_load)
     if bands:
         monkeypatch.setitem(load._bands, "tip", object())
-    model = _rigged(_model(), wrong=True, banded=banded, two_pass=two_pass, straight=True)
-    if refused:
+    model = _rigged(_model(), wrong=True, banded=banded, two_pass=two_pass, straight=straight)
+    if checked:
         with pytest.raises(NoAnswer) as said:
             model._early_wiring("a mesh")
-        assert not isinstance(said.value, load._Curved)
-        assert "haven't six mid-side nodes of their own" in str(said.value)
+        assert isinstance(said.value, load._Curved) is not straight
+        assert "mid-side nodes of their own" in str(said.value)
     else:
         model._early_wiring("a mesh")
-    right = _rigged(_model(), wrong=False, banded=banded, two_pass=two_pass, straight=True)
+    right = _rigged(_model(), wrong=False, banded=banded, two_pass=two_pass, straight=straight)
     right._early_wiring("a mesh")
 
 
-def test_the_one_pass_s_straight_mesh_wired_wrong_still_goes_on_to_two_passes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_a_curved_one_pass_mesh_wired_wrong_isn_t_checked_early(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The review's third point, the read whole: the one pass's straight mesh, wired wrong, is
-    left to its solve, which meets the memory here, and the read goes on to two passes, which
-    read it, as before."""
+    """The delta review: a curved mesh in the one pass, wired wrong and none of it inside out,
+    went to its solve, and, where that met the memory, on to two passes. Checked early, it would
+    be meshed and solved again straight first, which takes about as much, and its time is what
+    two passes and a band's bound are given theirs by. So it isn't: it's left to its solve."""
+    monkeypatch.setitem(load._by_load, "now", True)
+    model = _rigged(_model(), wrong=True, straight=False)
+    model._wrong_where = lambda *given: pytest.fail("the one pass's curved mesh was checked")
+    model._early_wiring("a mesh")
+
+
+def test_a_curved_mesh_whose_elements_haven_t_ten_nodes_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The delta review's nit: a curved try turned away for elements without ten nodes says
+    that, not that they've no six mid-side nodes of their own."""
+    model = _rigged(_model(), wrong=False, two_pass=True, straight=False)
+    model.fem = types.SimpleNamespace(
+        Volumes=[1, 2],
+        getElementNodes=lambda e: (100, 101, 102, 103) if e == 2 else tuple(range(100, 110)),
+    )
+    monkeypatch.setitem(load._by_load, "now", True)
+    with pytest.raises(load._Curved) as said:
+        model._early_wiring("a mesh")
+    assert str(said.value) == (
+        "gmsh's curved mesh, at most 3 mm, has 1 element(s) without ten nodes; nearest a round, "
+        "forced"
+    )
+    assert load.curved_said(str(said.value)) == "some of its elements hadn't ten nodes"
+
+
+@pytest.mark.parametrize("straight", [True, False])
+def test_the_one_pass_s_mesh_wired_wrong_still_goes_on_to_two_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, straight: bool,
+) -> None:
+    """The review's third point, the read whole: the one pass's mesh, curved or straight, wired
+    wrong, is left to its solve, which meets the memory here, and the read goes on to two
+    passes, which read it, as before."""
     monkeypatch.setitem(load._by_load, "now", True)
     passes: list[str | None] = []
 
@@ -457,7 +494,7 @@ def test_the_one_pass_s_straight_mesh_wired_wrong_still_goes_on_to_two_passes(
             reserve: float = 0.0, tried: float = 0.0) -> None:  # fmt: skip
         passes.append(two_pass)
         if two_pass is None:
-            _rigged(_model(), wrong=True, straight=True)._early_wiring("a mesh")
+            _rigged(_model(), wrong=True, straight=straight)._early_wiring("a mesh")
             raise load._Unread("the solve met the memory, forced", memory=True)
         report.numbers["two_passes"] = {}
 

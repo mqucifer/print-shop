@@ -16,12 +16,12 @@ each element's nodes in FreeCAD's order (`load.misordered`, mqucifer/print-shop#
 as the solve was read, after CalculiX, which on a real part is most of the read, and it named
 only the part. It's the mesh's alone, so it's asked again as soon as the mesh is made,
 before anything is solved, the same check on the same mesh, where that only says sooner what the
-read would have said (`load._Model._early_wiring`): a curved mesh it fails goes to the straight
-try, as one CalculiX finds an element of turned inside out does; a straight one is refused
-there only where nothing follows its read whatever its solve meets, and is left to the solve
-elsewhere, so the one pass can still go on to two passes, and two passes to a glass band's bound;
-a part on its own in two passes' second pass, whose read takes nothing from its wiring, isn't
-checked. The reply names where the elements are (`faces_near`, `wrong_said`): the faces nearest
+read would have said (`load._Model._early_wiring`): only where nothing follows its read whatever
+its solve meets, and there a curved mesh it fails goes to the straight try, as one CalculiX finds
+an element of turned inside out does, and a straight one is refused. Elsewhere, curved or
+straight, it's left to the solve, so the one pass can still go on to two passes, and two passes
+to a glass band's bound; a part on its own in two passes' second pass, whose read takes nothing
+from its wiring, isn't checked. The reply names where the elements are (`faces_near`, `wrong_said`): the faces nearest
 them, each one's part, its surface's kind and a point on it. A B-spline face where a round was
 meant is the parts' to change, as rounding a joined solid's edges all at once leaves them where
 its rounds meet.
