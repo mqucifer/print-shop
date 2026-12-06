@@ -7,6 +7,7 @@ geometry itself, FreeCAD's, is read in `test_load_where_cae.py`.
 
 from __future__ import annotations
 
+import sys
 import types
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from print_shop.bench import load, load_through, load_where
+from print_shop.bench import load, load_parts, load_where
 from print_shop.bench.report import NoAnswer
 
 from .test_load import wired_mesh, written
@@ -44,39 +45,53 @@ def _args(path: str, **given: Any) -> Any:
     })  # fmt: skip
 
 
-@pytest.mark.parametrize("lift", [None, "a"])
-def test_a_place_off_the_surface_is_refused_before_anything_is_joined_or_meshed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lift: str | None
+def _fake_freecad(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FreeCAD as far as a read's documents ask, outside the image."""
+    params = types.SimpleNamespace(SetInt=lambda name, value: None)
+    monkeypatch.setitem(sys.modules, "FreeCAD", types.SimpleNamespace(
+        ParamGet=lambda path: params, newDocument=lambda name: types.SimpleNamespace(Name=name),
+        closeDocument=lambda name: None,
+    ))  # fmt: skip
+
+
+def test_a_place_off_the_surface_is_refused_after_the_join_and_before_any_mesh(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """mqucifer/print-shop#515: `--at` was held to the surface only once gmsh had meshed the
-    parts, on every path, so a place a little off came back minutes later. It's held to the parts'
-    faces as soon as they're placed: before the bolts' ways, a dovetail's way in, the join or any
-    mesh. Lifted, nothing sits on a place, and nothing's asked."""
-    path = written(tmp_path)
-    asked: list[Any] = []
-    monkeypatch.setattr(load, "freecad", lambda command: None)
-    monkeypatch.setattr(load, "_placed", lambda assembly, without_bands=False: ["a", "b"])
+    parts, on every path, so a place a little off came back minutes later. It's held to the
+    joined parts' outside as soon as they're joined and held, before any mesh; so every refusal
+    that came before it, the join's and a held plane's among them, still does
+    (mqucifer/print-shop#515's review)."""
+    _fake_freecad(monkeypatch)
+    done: list[str] = []
 
-    def off(placed: Any, places: Any, within: float) -> None:
-        asked.append((list(placed), [tuple(p) for p in places], within))
-        raise NoAnswer("off, forced by the test")
+    def did(name: str, refuse: bool = False) -> Any:
+        def one(*given: Any) -> None:
+            done.append(name)
+            if refuse:
+                raise NoAnswer(f"{name}, forced by the test")
+        return one
 
-    def after(*given: Any) -> Any:
-        raise AssertionError("nothing past the parts' places is read before the check")
+    model: Any = types.SimpleNamespace(
+        straight=False, join=did("join"), hold=did("hold"), on_surface=did("on_surface", True),
+        solve=did("solve"),
+    )  # fmt: skip
+    assembly: Any = types.SimpleNamespace(joints=())
+    doc = types.SimpleNamespace(Name="d")
+    with pytest.raises(NoAnswer, match="on_surface, forced by the test"):
+        load._read_solved(assembly, model, doc, 3.0)
+    assert done == ["join", "hold", "on_surface"]
+    model.hold = did("hold", True)
+    done.clear()
+    with pytest.raises(NoAnswer, match="hold, forced by the test"):
+        load._read_solved(assembly, model, doc, 3.0)
+    assert done == ["join", "hold"], "a held plane's refusal still comes first"
 
-    monkeypatch.setattr(load_where, "off_surface", off)
-    monkeypatch.setattr(load_through, "ways", after)
-    args = _args(path, **({"lift": lift, "weight": None, "at": []} if lift else {}))
-    with pytest.raises(NoAnswer) as stopped:
-        report: Any = types.SimpleNamespace(started=0.0)
-        load._run(args, report)
-    if lift:
-        assert asked == [] and "AssertionError: nothing past the parts' places" in str(
-            stopped.value
-        ), stopped.value
-        return
-    assert str(stopped.value) == "off, forced by the test"
-    assert asked == [(["a", "b"], [(1.0, 2.0, 3.0)], load.ON_SURFACE)]
+
+def test_a_lifted_read_holds_no_place_to_the_surface() -> None:
+    """Lifted, nothing sits on a place: nothing's asked of the joined parts."""
+    model: Any = types.SimpleNamespace(args=types.SimpleNamespace(lift="a"))
+    load._Model.on_surface(model)
 
 
 def test_a_place_off_the_surface_says_how_far_and_the_nearest_point_on_it() -> None:
@@ -313,3 +328,141 @@ def test_a_mesh_past_the_memory_says_what_sizes_it_and_the_ways_out() -> None:
         in edged
     plain = load_where.driven_said(_driven(finer=[]), True)
     assert "so the mesh is its own size's: give a coarser --mesh" in plain
+
+
+# What follows an early refusal of a mesh's wiring (mqucifer/print-shop#518's review)
+
+SLIVER = np.array([[0.0, 0, 0], [1, 1, 0], [1, 0, 0.1], [0, 1, 0.1], [1, 1, 1]])
+
+
+def _rigged(model: Any, wrong: bool, banded: bool = False, two_pass: bool = False,
+            straight: bool = False) -> Any:
+    """A model as far as `_early_wiring` asks: its mesh, one of its two elements' mid-side
+    nodes swapped where `wrong`, its parts, banded or not, and where it's placed and said."""
+    points, wired = wired_mesh(SLIVER, [[0, 1, 2, 3], [1, 2, 3, 4]], {})
+    if wrong:
+        wired = wired.copy()
+        wired[1, [5, 6]] = wired[1, [6, 5]]
+    model.straight, model.two_pass, model.size = straight, two_pass, 3.0
+    model.closes, model.tight = [], 0
+    model.assembly = types.SimpleNamespace(parts=[
+        types.SimpleNamespace(name="tip", band="band.step" if banded else None)])
+    model.nodes = {k + 100: point for k, point in enumerate(points)}
+    model.fem = _Fem(wired)
+    model._parts_of = lambda corners, elements, row=None, points=None: "the part tip"
+
+    def where(corners: Any, wrong: Any, points: Any, before: bool) -> str:
+        said = "; nearest a round, forced"
+        model.wrong_count, model.wrong_where_said = len(wrong), said
+        return said
+
+    model._wrong_where = where
+    return model
+
+
+def _model(kind: Any = load._Model) -> Any:
+    return object.__new__(kind)
+
+
+def test_a_curved_mesh_wired_wrong_goes_to_the_straight_try_and_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's first point: a curved mesh whose folded element CalculiX found turned
+    inside out went to the straight try, which read the part (mqucifer/print-shop#168). Found
+    as soon as it's made, it goes there still (`_Curved`), saying where they were; the straight
+    mesh is read."""
+    _fake_freecad(monkeypatch)
+    monkeypatch.setitem(load._by_load, "now", True)
+    tried: list[bool] = []
+
+    def read_solved(assembly: Any, model: Any, doc: Any, size: float) -> dict[str, Any]:
+        tried.append(model.straight)
+        if not model.straight:
+            _rigged(model, wrong=True)
+            model._early_wiring("a mesh")
+        return {"read": "straight" if model.straight else "curved"}
+
+    monkeypatch.setattr(load, "_read_solved", read_solved)
+    args = _args("x.json")
+    assembly: Any = types.SimpleNamespace(parts=[])
+    found = load._solved(assembly, [], args, 3.0)
+    assert tried == [False, True] and found["read"] == "straight"
+    assert found["straight"] == (
+        "gmsh's curved mesh, at most 3 mm, has 2 element(s) without six mid-side nodes of their "
+        "own, each on its own side; nearest a round, forced"
+    )
+    assert load.curved_said(found["straight"]) == (
+        "some of its elements had no six mid-side nodes of their own"
+    )
+
+
+def test_a_part_on_its_own_in_the_second_pass_is_never_checked_early() -> None:
+    """The review's second point: a part on its own in two passes' second pass takes no force
+    from its elements' wiring, so its read never checked it but where it was solved iteratively,
+    and read a mesh wired wrong. It isn't checked as soon as it's made either, curved or
+    straight."""
+    for straight in (False, True):
+        alone = _rigged(_model(load_parts._Alone), wrong=True, two_pass=True, straight=straight)
+        alone._early_wiring("a mesh")
+
+
+@pytest.mark.parametrize(
+    ("by_load", "bands", "banded", "two_pass", "refused"),
+    [
+        # The one pass: two passes follow where its solve meets the memory or the time.
+        (True, False, False, False, False),
+        (True, False, True, False, False),
+        # Two passes, a part banded: the band's bound follows.
+        (True, False, True, True, False),
+        # Two passes with no band, the band's own read, and `optimise`: nothing follows.
+        (True, False, False, True, True),
+        (True, True, True, False, True),
+        (False, False, False, False, True),
+    ],
+)  # fmt: skip
+def test_a_straight_mesh_wired_wrong_is_refused_early_only_where_nothing_follows(
+    monkeypatch: pytest.MonkeyPatch, by_load: bool, bands: bool, banded: bool, two_pass: bool,
+    refused: bool,
+) -> None:
+    """The review's third point: in the one pass, a straight mesh wired wrong whose solve met the
+    memory or the time went on to two passes, another mesh, which may read; and in two passes,
+    where a part names its band, to the band's bound. So it's refused as soon as it's made only
+    where nothing follows its read whatever its solve meets; elsewhere it's left to the solve,
+    and to `_wired` after it. A mesh wired right is never refused."""
+    monkeypatch.setitem(load._by_load, "now", by_load)
+    if bands:
+        monkeypatch.setitem(load._bands, "tip", object())
+    model = _rigged(_model(), wrong=True, banded=banded, two_pass=two_pass, straight=True)
+    if refused:
+        with pytest.raises(NoAnswer) as said:
+            model._early_wiring("a mesh")
+        assert not isinstance(said.value, load._Curved)
+        assert "haven't six mid-side nodes of their own" in str(said.value)
+    else:
+        model._early_wiring("a mesh")
+    right = _rigged(_model(), wrong=False, banded=banded, two_pass=two_pass, straight=True)
+    right._early_wiring("a mesh")
+
+
+def test_the_one_pass_s_straight_mesh_wired_wrong_still_goes_on_to_two_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's third point, the read whole: the one pass's straight mesh, wired wrong, is
+    left to its solve, which meets the memory here, and the read goes on to two passes, which
+    read it, as before."""
+    monkeypatch.setitem(load._by_load, "now", True)
+    passes: list[str | None] = []
+
+    def run(args: Any, report: Any, without_bands: bool = False, two_pass: str | None = None,
+            reserve: float = 0.0, tried: float = 0.0) -> None:  # fmt: skip
+        passes.append(two_pass)
+        if two_pass is None:
+            _rigged(_model(), wrong=True, straight=True)._early_wiring("a mesh")
+            raise load._Unread("the solve met the memory, forced", memory=True)
+        report.numbers["two_passes"] = {}
+
+    monkeypatch.setattr(load, "_run", run)
+    report: Any = types.SimpleNamespace(numbers={}, again=lambda: None)
+    load._read(_args(written(tmp_path)), report)
+    assert passes == [None, "the whole, read at once, met the container's memory"]
+    assert report.numbers["two_passes"] == {"whole_met": "the solve met the memory, forced"}

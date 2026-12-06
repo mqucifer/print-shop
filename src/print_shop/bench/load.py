@@ -1575,15 +1575,10 @@ class _Model:
                     raise self._unparted_read(unparted) from unparted
         # The mesh's size, said as a step, so a container stopped past here says it.
         made = f"a mesh of {fem.VolumeCount} elements and {fem.NodeCount} nodes"
-        # Each element's ten nodes, in FreeCAD's order, checked as soon as the mesh is made
-        # (mqucifer/print-shop#518): the same check `_wired` makes once it's solved, on the same
-        # mesh, which no solve can change, so a mesh it refuses is refused before CalculiX.
-        with step(f"checking each element's mid-side nodes, before anything is solved, {made}"):
-            order = sorted(self.nodes)
-            self._wiring_checked(
-                {n: i for i, n in enumerate(order)}, np.array([self.nodes[n] for n in order]),
-                before=True,
-            )  # fmt: skip
+        # Each element's ten nodes, in FreeCAD's order, checked as soon as the mesh is made,
+        # where that can only say sooner what the solve would have (`_early_wiring`,
+        # mqucifer/print-shop#518).
+        self._early_wiring(made)
         if self.cores:
             with step(f"reading each element of the printed parts by their layers, {made}"):
                 classifying = time.time()
@@ -2562,6 +2557,56 @@ class _Model:
         self._wiring = self._wiring_checked(self.row, self.points)
         return self._wiring
 
+    #: Whether this model's read checks its mesh's wiring once it's solved (`_balance`, through
+    #: `_wired`): a part on its own in two passes' second pass doesn't (`load_parts._Alone`),
+    #: so its mesh is never checked early either (mqucifer/print-shop#518's review).
+    READS_WIRING = True
+
+    def _refused_whatever_solved(self) -> bool:
+        """Whether a straight-sided mesh whose wiring is wrong is refused whatever its solve
+        meets: where nothing follows a read that meets the container's memory or its time. The
+        one pass goes on to two passes there (`_read`), and two passes, where a part names its
+        glass band, to the band's lower bound (`_falls_back`): on another mesh, which may read.
+        `optimise`, and a band's own read, have nothing to go on to."""
+        if not _by_load["now"] or _bands:
+            return True
+        return self.two_pass and not self._falls_back()
+
+    def _early_wiring(self, made: str) -> None:
+        """The wiring's check (`_wiring_checked`) made as soon as the mesh is made, before
+        anything is solved (mqucifer/print-shop#518), only where it says sooner what the read
+        would have said once solved (mqucifer/print-shop#518's review). It's the mesh's alone,
+        so no solve changes it, but what follows a refusal does:
+        - a curved mesh it fails is turned away for the straight try (`_Curved`), as where
+          CalculiX finds an element of it turned inside out, which a folded element was: the
+          reply says where they were, and a straight mesh is checked again;
+        - a straight one is refused only where nothing follows the read whatever its solve
+          meets (`_refused_whatever_solved`); elsewhere it's left to the solve, and to `_wired`
+          after it, as before;
+        - a model whose read never checks its wiring (`READS_WIRING`) isn't checked here."""
+        if not self.READS_WIRING or (self.straight and not self._refused_whatever_solved()):
+            return
+        try:
+            with step(f"checking each element's mid-side nodes, before anything is solved, "
+                      f"{made}"):  # fmt: skip
+                order = sorted(self.nodes)
+                self._wiring_checked(
+                    {n: i for i, n in enumerate(order)},
+                    np.array([self.nodes[n] for n in order]), before=True,
+                )  # fmt: skip
+        except _Unread:
+            raise  # the container's memory, met checking it: as any step's
+        except NoAnswer as wrong:
+            if self.straight:
+                raise
+            raise _Curved(
+                f"gmsh's curved mesh, at most {self.size:g} mm, has "
+                f"{getattr(self, 'wrong_count', 'some')} element(s) without six mid-side nodes "
+                "of their own, each on its own side" + getattr(self, "wrong_where_said", ""),
+                self.closes,
+                self.tight,
+            ) from wrong
+
     def _wiring_checked(self, row: dict[int, int], points: np.ndarray, before: bool = False
                         ) -> np.ndarray:  # fmt: skip
         """Each element's nodes as rows of `points`, by `row`, checked (`misordered`): `_wired`'s
@@ -2600,6 +2645,7 @@ class _Model:
         it; kept for the read's steps (`wrong_where`). Placing them is only words: where it
         fails, nothing more is said, and the refusal stands as it is."""
         numbers = load_where.spread_over([int(k) for k in wrong])
+        self.wrong_count, self.wrong_where_said = len(wrong), ""
         try:
             with progress.step(f"finding the faces nearest {len(numbers)} of the mesh's "
                                f"{len(wrong)} wrong element(s)"):  # fmt: skip
@@ -2622,7 +2668,9 @@ class _Model:
         finally:
             forget()
         self.wrong_where = sorted(found.values(), key=lambda f: -int(f["elements"]))
-        return load_where.wrong_said(list(found.values()), len(wrong), len(numbers), before)
+        self.wrong_where_said = load_where.wrong_said(list(found.values()), len(wrong),
+                                                      len(numbers), before)  # fmt: skip
+        return self.wrong_where_said
 
     def _parts_of(self, corners: np.ndarray, elements: Any, row: dict[int, int] | None = None,
                   points: np.ndarray | None = None) -> str:  # fmt: skip
@@ -3032,30 +3080,50 @@ class _Model:
         each = self.args.weight * G / len(self.args.at)
         self._put([(tuple(float(c) for c in place), each) for place in self.args.at])
 
-    def _put(self, places: list[tuple[tuple[float, ...], float]]) -> None:
-        """Each place's weight, `each` N, spread over the surface within `--over` of it."""
+    def _outer(self) -> list[Any]:
+        """The joined parts' faces but those where two parts meet: their outside."""
+        between = Faces(self.between)
+        return [f for f in self.shape.Faces if not between.has(f)]
+
+    def _surface_near(self, point: np.ndarray, outer: list[Any]) -> list[tuple[float, Any]]:
+        """How far a place is from each face of the outside, `outer`; where it's further than
+        `ON_SURFACE` from all of them, refused, saying how far and the nearest point on it
+        (`load_where.off_said`, mqucifer/print-shop#515)."""
         import FreeCAD as App
         import Part
 
+        vertex = Part.Vertex(App.Vector(*point))
+        measured = [(f.distToShape(vertex), f) for f in outer]
+        near = [(found[0], f) for found, f in measured]
+        least = min(d for d, _ in near)
+        if least > ON_SURFACE:
+            box = self.shape.BoundBox
+            on = min(measured, key=lambda m: m[0][0])[0][1][0][0]
+            raise NoAnswer(load_where.off_said(
+                point, least, (on.x, on.y, on.z), (box.XMin, box.YMin, box.ZMin),
+                (box.XMax, box.YMax, box.ZMax)))  # fmt: skip
+        return near
+
+    def on_surface(self) -> None:
+        """Each place `--at` names held to the joined parts' outside as soon as they're joined
+        and held, before anything is meshed (mqucifer/print-shop#515): it needs no mesh, so it
+        waits for none, and every refusal that came before it still does. Lifted, nothing sits
+        on a place."""
+        if self.args.lift is not None:
+            return
+        outer = self._outer()
+        for place in self.args.at:
+            self._surface_near(np.asarray(place, dtype=float), outer)
+
+    def _put(self, places: list[tuple[tuple[float, ...], float]]) -> None:
+        """Each place's weight, `each` N, spread over the surface within `--over` of it."""
         names = [p.name for p in self.assembly.parts]
-        between = Faces(self.between)
-        outer = [f for f in self.shape.Faces if not between.has(f)]
+        outer = self._outer()
         self.loads: list[dict[str, Any]] = []
         self.pushed: dict[int, np.ndarray] = {}
         for place, each in places:
             point = np.asarray(place, dtype=float)
-            vertex = Part.Vertex(App.Vector(*place))
-            measured = [(f.distToShape(vertex), f) for f in outer]
-            near = [(found[0], f) for found, f in measured]
-            least = min(d for d, _ in near)
-            if least > ON_SURFACE:
-                # Said as the check before any mesh says it (`load_where.off_surface`,
-                # mqucifer/print-shop#515): here for a place on a face where two parts meet.
-                box = self.shape.BoundBox
-                on = min(measured, key=lambda m: m[0][0])[0][1][0][0]
-                raise NoAnswer(load_where.off_said(
-                    point, least, (on.x, on.y, on.z), (box.XMin, box.YMin, box.ZMin),
-                    (box.XMax, box.YMax, box.ZMax)))  # fmt: skip
+            near = self._surface_near(point, outer)
             faces = [f for d, f in near if d <= ON_SURFACE]
             triangles = [t for f in faces for t in self._triangles(f)]
             if not triangles:
@@ -4574,6 +4642,8 @@ def curved_said(why: str) -> str:
     it, never a figure or a name."""
     if why.startswith("CalculiX"):
         return "CalculiX found an element turned inside out"
+    if "mid-side nodes of their own" in why:
+        return "some of its elements had no six mid-side nodes of their own"
     if "made no curved mesh" in why:
         return "gmsh made no curved mesh" + (
             ", with faces meshed finer where they're close" if "meshed again" in why else ""
@@ -5248,6 +5318,8 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
             model.join(doc)
         with step("finding the faces the assembly is held by"):
             model.hold()
+        with step("finding each --at on the joined parts' outside, before any mesh"):
+            model.on_surface()
         with step(f"meshing and solving the joined parts, at {mesh}"):
             model.solve(doc)
         reading = time.time()
@@ -5828,11 +5900,6 @@ def _run(
     placed = _placed(assembly, without_bands)
     keep(placed)
     _placed_now[:] = placed
-    # Each place a weight sits on, held to the parts' faces as they're placed, before anything
-    # is joined or meshed (mqucifer/print-shop#515): it needs no mesh, so it waits for none.
-    if args.lift is None:
-        with step("finding each --at on the parts' faces, before any mesh"):
-            load_where.off_surface(placed, args.at, ON_SURFACE)
     # Each through-bolt's way through both parts, before anything is solved.
     with step("finding each through joint's bolts' way through its parts"):
         ways = load_through.ways(assembly, placed)

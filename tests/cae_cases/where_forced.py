@@ -14,6 +14,8 @@ every edge rounded 2 mm at once (`rounded.step`), and the same bar with its edge
 - `wrong-at:X,Y,Z`: the elements whose middles lie within 1.5 mm of the place taken as having
   no six mid-side nodes of their own (`load.misordered`), and CalculiX refusing to run, so a
   read that solves anything fails on that and not on them;
+- `wrong-curved-at:X,Y,Z`: the same in a curved mesh only, as where gmsh's high-order
+  optimisation folds them, CalculiX running as ever;
 - `room-short`: the container's room, as `load` asks it (`bench.cae.room`), a MB, so the first
   mesh made is past it, wherever it's asked.
 """
@@ -68,23 +70,36 @@ elif mode == "unspread":
         self.spread = False
 
     load._Model.__init__ = unspread
-elif mode.startswith("wrong-at:"):
+elif mode.startswith(("wrong-at:", "wrong-curved-at:")):
     import numpy as np
 
     place = np.array([float(v) for v in mode.split(":", 1)[1].split(",")])
-    checked = load.misordered
+    checked, solve = load.misordered, load._Model.solve
+    solving: list[Any] = []
+
+    def tracked(self: Any, doc: Any) -> None:
+        solving.append(self)
+        try:
+            solve(self, doc)
+        finally:
+            solving.pop()
 
     def wrong_near(wired: Any, points: Any) -> Any:
         found = checked(wired, points)
+        if mode.startswith("wrong-curved-at:") and solving and solving[-1].straight:
+            return found
         middles = points[wired[:, :4]].mean(axis=1)
         return found | (np.linalg.norm(middles - place, axis=1) < 1.5)
 
-    def no_solve(*given: Any, **more: Any) -> None:
-        raise RuntimeError("CalculiX was asked to solve, forced by the test")
-
+    load._Model.solve = tracked
     load.misordered = wrong_near
-    load._ccx = no_solve
-    load.ccx_one_thread = no_solve
+    if mode.startswith("wrong-at:"):
+
+        def no_solve(*given: Any, **more: Any) -> None:
+            raise RuntimeError("CalculiX was asked to solve, forced by the test")
+
+        load._ccx = no_solve
+        load.ccx_one_thread = no_solve
 elif mode == "room-short":
     cae.room = lambda cgroup=None, files=True: 2**20
 else:

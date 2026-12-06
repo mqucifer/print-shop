@@ -42,13 +42,15 @@ def forced(work: Path, mode: str, *args: str) -> tuple[int, dict[str, Any], list
     found = re.search(r"saved: (\S+)\.txt and \.json", done.stdout)
     assert found, done.stdout + done.stderr
     record = json.loads((work / f"{found.group(1)}.json").read_text())
+    record["text"] = done.stdout
     return done.returncode, record, [line for line in said if line.startswith(host.STEP_LINE)]
 
 
 def test_a_place_off_the_surface_is_refused_before_any_mesh(work: Path) -> None:
-    """mqucifer/print-shop#515: a place 1.5 mm above the bar's top is refused before gmsh is
-    asked for anything, saying how far off it is and the nearest point on the surface. One on
-    the surface reads."""
+    """mqucifer/print-shop#515: a place 1.5 mm above the bar's top is refused once the parts are
+    joined and held, before gmsh is asked for anything, saying how far off it is and the nearest
+    point on the surface. One 0.4 mm above it, inside the 0.5 mm a place may be off, reads, as
+    does one on it."""
     code, record, steps = forced(
         work, "plain", "rounded/sharp.json", "--weight", "1", "--at", "30,6,11.5"
     )
@@ -57,9 +59,12 @@ def test_a_place_off_the_surface_is_refused_before_any_mesh(work: Path) -> None:
         "--at (30, 6, 11.5) is 1.500 mm from the assembly's surface, whose nearest point is "
         "(30, 6, 10)"
     ), record["why"]
-    assert not any("gmsh" in line or "joining the parts" in line for line in steps), steps
-    code, record, _ = forced(work, "plain", "rounded/sharp.json", *TOP)
-    assert record["verdict"] == "OK" and code == 0, record["why"]
+    assert any("finding each --at on the joined parts' outside" in line for line in steps), steps
+    assert not any("gmsh" in line for line in steps), steps
+    for at in ("30,6,10.4", "30,6,10"):
+        code, record, _ = forced(work, "plain", "rounded/sharp.json", "--weight", "1", "--at", at,
+                                 "--mesh", "4")  # fmt: skip
+        assert record["verdict"] == "OK" and code == 0, (at, record["why"])
 
 
 def test_spreading_a_round_s_size_is_what_meshes_a_rounded_part_so_much_finer(
@@ -88,22 +93,43 @@ def test_wrong_elements_are_refused_before_the_solve_naming_the_faces_nearest_th
 ) -> None:
     """mqucifer/print-shop#518: elements without six mid-side nodes of their own were refused
     only after CalculiX had solved, naming only the part. Planted along one of the bar's
-    rounded edges, with CalculiX refusing to run: the read is `NO ANSWER` for them, as soon as
-    the mesh is made, naming the round nearest them, a cylindrical face of radius 2 mm, and a
-    point on it."""
-    code, record, steps = forced(work, "wrong-at:20,0.7,9.3", "rounded/rounded.json", *TOP)
+    rounded edges in every mesh, with CalculiX refusing to run, and read in two passes, where no
+    band's bound follows: the curved mesh goes to the straight try, and the straight one is `NO
+    ANSWER` as soon as it's made, each naming the round nearest them, a cylindrical face of
+    radius 2 mm, and a point on it."""
+    code, record, steps = forced(work, "wrong-at:20,0.7,9.3", "rounded/rounded.json", *TOP,
+                                 "--parts")  # fmt: skip
     assert record["verdict"] == "NO ANSWER" and code == 2, record["why"]
     why = record["why"]
     assert why.startswith("the mesh's elements can't be read in FreeCAD's order: "), why
     assert "haven't six mid-side nodes of their own" in why, why
-    assert re.search(r"; the faces nearest them[^:]*: \d+ nearest bar's cylindrical face \d+ of "
-                     r"radius 2 mm, at \(", why), why  # fmt: skip
-    assert why.endswith("Found as soon as the mesh was made, before anything was solved"), why
+    nearest = (r"; the faces nearest them[^:]*: \d+ nearest bar's cylindrical face \d+ of "
+               r"radius 2 mm, at \(")
+    assert len(re.findall(nearest, why)) == 2, why
+    assert "Found as soon as the mesh was made, before anything was solved" in why, why
+    assert "; before it, the curved mesh: gmsh's curved mesh, at most 4 mm, has " in why, why
     assert "CalculiX was asked to solve" not in why
-    assert any("checking each element's mid-side nodes, before anything is solved" in line
+    assert any("meshing again straight-sided, as the curved mesh didn't stand: some of its "
+               "elements had no six mid-side nodes of their own" in line
                for line in steps), steps  # fmt: skip
-    kept = record["numbers"]["steps"][0]["wrong_midsides"]
-    assert kept[0]["kind"] == "cylindrical" and kept[0]["radius_mm"] == pytest.approx(2.0)
+    kept = [s for s in record["numbers"]["steps"] if "wrong_midsides" in s]
+    assert kept and kept[0]["wrong_midsides"][0]["kind"] == "cylindrical", kept
+    assert kept[0]["wrong_midsides"][0]["radius_mm"] == pytest.approx(2.0)
+
+
+def test_a_curved_mesh_wired_wrong_reads_straight_sided_as_one_turned_inside_out_did(
+    work: Path,
+) -> None:
+    """mqucifer/print-shop#518's review: a curved mesh wired wrong, as gmsh's high-order
+    optimisation can fold it, went to the straight try once CalculiX found its folded element
+    turned inside out, and the straight mesh read the part. Found as soon as the mesh is made,
+    it goes there still: the read is `OK`, straight-sided, and says why, naming the round."""
+    code, record, _ = forced(work, "wrong-curved-at:20,0.7,9.3", "rounded/rounded.json", *TOP)
+    assert record["verdict"] == "OK" and code == 0, record["why"]
+    assert "its elements second-order with straight sides" in record["text"], record["text"]
+    assert re.search(r"gmsh's curved mesh, at most 4 mm, has \d+ element\(s\) without six "
+                     r"mid-side nodes of their own, each on its own side; the faces nearest them"
+                     r"[^:]*: \d+ nearest bar's cylindrical face", record["text"]), record["text"]
 
 
 def test_a_mesh_past_the_memory_says_what_sizes_it_and_the_ways_out(work: Path) -> None:

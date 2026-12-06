@@ -494,6 +494,11 @@ class _Alone(load._Model):
             "given_n": given,
         }
 
+    #: Its read takes no force from its elements' wiring, so its mesh's wiring is checked only
+    #: where it's solved iteratively (`_iterated`), never as soon as it's made
+    #: (`load._Model._early_wiring`, mqucifer/print-shop#518's review).
+    READS_WIRING = False
+
     def _balance(self) -> None:
         self.part_rows = {self.part.name: np.arange(len(self.points))}
 

@@ -5,21 +5,26 @@
 assembly's surface only once gmsh had meshed it, as the weight was put on the mesh's triangles
 (`load._Model._put`), on every path: the one pass, two passes, a glass band's read and
 `optimise`, so a place a little off came back only after the mesh, minutes in on a real part,
-where it needs no mesh at all. Now each place is held to the parts'
-faces where they're placed (`off_surface`) as soon as they're placed, before anything is joined
-or meshed. That needs no join: a place further than `load.ON_SURFACE` from every face of every
-part is further from the joined parts' outside too, as the outside is some of those faces. The
-check on the mesh stays, for a place on a face where two parts meet, which is inside the joined
-parts. Either says how far off the place is and the nearest point on the surface.
+where it needs no mesh at all. Now each place is held to the joined parts' outside as soon as
+they're joined and their held faces found, before anything is meshed (`load._Model.on_surface`),
+by the same test `_put` makes, which stays: so every refusal that came before it, a bolt's way, a
+dovetail's way in, the join's, a held plane's, still comes first. Either says how far off the
+place is and the nearest point on the surface (`off_said`).
 
 **Elements without six mid-side nodes of their own** (mqucifer/print-shop#518). The check of
 each element's nodes in FreeCAD's order (`load.misordered`, mqucifer/print-shop#320) ran only
 as the solve was read, after CalculiX, which on a real part is most of the read, and it named
 only the part. It's the mesh's alone, so it's asked again as soon as the mesh is made,
-before anything is solved, the same check on the same mesh; and the reply names where the
-elements are (`faces_near`, `wrong_said`): the faces nearest them, each one's part, its
-surface's kind and a point on it. A B-spline face where a round was meant is the parts' to
-change, as rounding a joined solid's edges all at once leaves them where its rounds meet.
+before anything is solved, the same check on the same mesh, where that only says sooner what the
+read would have said (`load._Model._early_wiring`): a curved mesh it fails goes to the straight
+try, as one CalculiX finds an element of turned inside out does; a straight one is refused
+there only where nothing follows its read whatever its solve meets, and is left to the solve
+elsewhere, so the one pass can still go on to two passes, and two passes to a glass band's bound;
+a part on its own in two passes' second pass, whose read takes nothing from its wiring, isn't
+checked. The reply names where the elements are (`faces_near`, `wrong_said`): the faces nearest
+them, each one's part, its surface's kind and a point on it. A B-spline face where a round was
+meant is the parts' to change, as rounding a joined solid's edges all at once leaves them where
+its rounds meet.
 
 **A mesh past the memory, and what drove it** (mqucifer/print-shop#518). gmsh sizes an element
 on a curved face by its curvature, 12 to a turn (`close_faces.PER_TURN`), whatever `--mesh`
@@ -46,7 +51,6 @@ from typing import Any
 import numpy as np
 
 from . import close_faces
-from .report import NoAnswer
 
 #: How many of a mesh's wrong elements are placed, at the most: spread over them evenly.
 LOOKED = 32
@@ -76,29 +80,6 @@ def off_said(point: Any, least: float, nearest: Any, low: Any, high: Any) -> str
         f"is {xyz(nearest)}, and which runs from {xyz(low)} to {xyz(high)}: a weight sits on a "
         "surface"
     )
-
-
-def off_surface(placed: Sequence[Any], places: Sequence[Any], within: float) -> None:
-    """Each place held to the faces of the parts as placed, before anything is joined or
-    meshed: one further than `within` from every one of them is refused (`off_said`)."""
-    if not places or not placed:
-        return
-    import FreeCAD as App
-    import Part
-
-    faces = Part.Compound([face for solid in placed for face in solid.Faces])
-    box = faces.BoundBox
-    try:
-        for place in places:
-            point = np.asarray(place, dtype=float)
-            least, pairs, _ = faces.distToShape(Part.Vertex(App.Vector(*point)))
-            if least > within:
-                raise NoAnswer(
-                    off_said(point, float(least), _point(pairs[0][0]),
-                             (box.XMin, box.YMin, box.ZMin), (box.XMax, box.YMax, box.ZMax))
-                )  # fmt: skip
-    finally:
-        close_faces._let_go(faces, *placed)
 
 
 # Elements without six mid-side nodes of their own (mqucifer/print-shop#518)
