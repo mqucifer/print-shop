@@ -16,7 +16,7 @@ from typing import Any, cast
 import pytest
 
 from print_shop.bench import cli, load
-from print_shop.bench.assembly import Assembly
+from print_shop.bench.assembly import MATERIALS, Assembly
 from print_shop.bench.printed import Settings
 from print_shop.bench.report import NoAnswer, Report
 from print_shop.rounds import needs, toolsets
@@ -47,7 +47,7 @@ def _part(across: float) -> dict[str, Any]:
 
 def _assembly(names: list[str], joints: tuple[tuple[str, list[str]], ...] = ()) -> Assembly:
     return cast(Assembly, SimpleNamespace(
-        parts=[SimpleNamespace(name=n) for n in names],
+        parts=[SimpleNamespace(name=n, material=MATERIALS["petg"]) for n in names],
         joints=[SimpleNamespace(name=n, between=b) for n, b in joints]))
 
 

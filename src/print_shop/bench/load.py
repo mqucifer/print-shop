@@ -6042,6 +6042,9 @@ def _run(
     # The parts the verdict is, every other a stand-in (mqucifer/print-shop#497).
     judge = getattr(args, "judge", None)
     judged = judged_parts(assembly, judge)
+    # Which parts the verdict is, always: a need on another's figure isn't judged
+    # (`needs._judge_number`, mqucifer/print-shop#524).
+    report.numbers["judged"] = sorted(judged)
     materials_read(assembly)
     # The one pass, timed where two passes could go on from it (mqucifer/print-shop#331).
     _one_pass(assembly, report.started, two_pass, without_bands)
@@ -6657,6 +6660,13 @@ def judged_parts(assembly: Assembly, judge: list[str] | None) -> set[str]:
     # A part of a material that's never judged, as TPU, is read and said, never judged (the
     # Sponsor's decision on mqucifer/print-shop#524).
     held = [p.name for p in assembly.parts if p.material.judged]
+    if not held:
+        raise NoAnswer(
+            "no part here is judged: "
+            + ", ".join(f"{p.name} is {p.material.name}" for p in assembly.parts)
+            + ", and a TPU part's strain is information only, so a load needs a part of a "
+            "judged material"
+        )
     if not judge:
         return set(held)
     if unknown := [n for n in judge if n not in names]:

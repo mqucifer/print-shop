@@ -2505,3 +2505,57 @@ def test_where_two_materials_meet_each_part_is_read_by_its_own_elements() -> Non
     one = model("petg")
     mine = np.unique(wiring[1])
     assert one._strain_of(one.assembly.parts[1], mine) == pytest.approx(calculix[mine])
+
+
+def test_a_load_with_no_part_of_a_judged_material_is_refused(tmp_path: Path) -> None:
+    """Every part TPU, nothing is judged, and the verdict would be no one's: refused before
+    anything is solved (mqucifer/print-shop#524)."""
+    parts = [{"name": "a", "file": "a.step", "layers": "z", "material": "tpu"},
+             {"name": "b", "file": "b.step", "at": [60, 0, 0], "layers": "z",
+              "material": "tpu"}]  # fmt: skip
+    read = assembly.read(written(tmp_path, parts=parts,
+                                 joints=[{"between": ["a", "b"], "kind": "touching"}]))
+    with pytest.raises(NoAnswer, match="no part here is judged: a is tpu, b is tpu, and a TPU "
+                       "part's strain is information only, so a load needs a part of a judged "
+                       "material"):
+        load.judged_parts(read, None)
+
+
+def test_a_need_on_a_tpu_part_s_figure_is_refused_as_settled_and_as_judged(
+    tmp_path: Path,
+) -> None:
+    """TPU is never judged (the Sponsor, 2026-12-06), so a need can't hold a TPU part's figure
+    either (mqucifer/print-shop#524): settled, by the assembly file its `load` names; judged, by
+    `load`'s own `numbers.judged`, which it always writes. A need on the PETG part's figure is
+    taken and judged as ever."""
+    parts = [{"name": "core", "file": "a.step", "layers": "z"},
+             {"name": "skin", "file": "b.step", "at": [0, 0, 10], "layers": "z",
+              "material": "tpu"}]  # fmt: skip
+    path = written(tmp_path, parts=parts, joints=[{"between": ["core", "skin"], "bonded": True}])
+    command = "load assembly.json --weight 1 --at 115,10,10"
+
+    def need(number: str) -> needs.Need:
+        return needs.Need(number, "it holds 1 kg", "request", "bench", "holds 1 kg", command,
+                          ["OK"], number, at_most=5.0)  # fmt: skip
+
+    skin, core = need("parts.skin.stretch_pct"), need("parts.core.stretch_pct")
+
+    def judged_of(file: str) -> dict[str, bool] | None:
+        read = assembly.read(str(Path(path).parent / file))
+        return {p.name: p.material.judged for p in read.parts}
+
+    wrong = needs.unjudged_wrong([skin, core], judged_of)
+    assert wrong == [
+        "the need 'parts.skin.stretch_pct': `parts.skin.stretch_pct` is the part skin's, which "
+        "`load` never judges: a TPU part's strain is information only (the Sponsor, "
+        "2026-12-06), so no need holds it. Hold the PETG part's figures, or its verdict"
+    ]
+    assert needs.unjudged_wrong([skin], lambda file: None) == [], "unread yet: judged later"
+    record = {"numbers": {"judged": ["core"], "parts": {"skin": {"stretch_pct": 0.7},
+                                                       "core": {"stretch_pct": 0.6}}}}
+    read = needs.judge(skin, 0, "verdict: OK: it holds", record)
+    assert not read.passed and "which `load` never judges" in read.why
+    assert needs.judge(core, 0, "verdict: OK: it holds", record).passed
+    # An answer from before `numbers.judged` is judged as it was.
+    del record["numbers"]["judged"]
+    assert needs.judge(skin, 0, "verdict: OK: it holds", record).passed

@@ -790,6 +790,10 @@ def test_a_core_and_its_skins_printed_together_bend_as_the_transformed_section_s
     assert answer.numbers["moves_mm"] == pytest.approx(sandwich_moves(G, at), rel=0.06)
     # Read as all PETG it would move under a quarter as far, and as all TPU, 37 times as far.
     alone = G * at**3 / (3 * MODULUS * BEAM_W * CORE_T**3 / 12)
+    # The band rests on the two reads' mesh errors cancelling: each is about 2% under its formula,
+    # the plate's stiffness across the bar's width, and the meshes differ, the bar's sized by
+    # its skins. Where it flakes, look at the two meshes' sizes first (proofs: 0.9916 at their
+    # own sizes, 0.9899 both at --mesh 1.5, against the section's 0.9900).
     share = answer.numbers["moves_mm"] / bare.numbers["moves_mm"]
     assert share == pytest.approx(sandwich_moves(G, at) / alone, abs=0.004)
     assert share < 0.995, "loose, the skins would take nothing off"
