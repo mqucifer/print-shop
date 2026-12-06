@@ -116,6 +116,31 @@ ONLY_ASKING = (
     "and one `bench` command."
 )
 STILL_ONLY = " Only `ask`, `send_ask` and `blocked` work until you've asked or ended."
+#: The tools that only read: a call of one alone isn't acting, after a cut-off
+#: (mqucifer/print-shop#525). On a design run a call cut off at the answer's limit was followed by
+#: a `read` of its kept note, then by a second call that reasoned to the limit again with no tool.
+READING = ("read", "lookup", "docs", "skill", "lessons")
+#: Said in the reply to a call cut off at the answer's limit with no tool call: what the next
+#: turn has to do (mqucifer/print-shop#525).
+ACT_NEXT = (
+    " Your next turn has to act: until a call of yours builds, runs, checks, asks or ends (a "
+    "`read` alone doesn't), a turn that ends without calling a tool is refused."
+)
+#: What a turn that ends without a tool call is told, after a cut-off not yet followed by an
+#: action (mqucifer/print-shop#525). It leads the reply that turn would have had.
+REFUSED_AFTER_CUT = (
+    "Refused: this turn ended without calling a tool, and call {cut} was cut off at the answer's "
+    "limit with none either, with nothing built, run, checked or asked since. After a cut-off "
+    "the next turn has to act. Call one tool now: {how}. Don't work it all out again in your "
+    "reasoning first: what you settled is kept, and a check's reply will tell you more than "
+    "reasoning can."
+)
+#: What a refused turn after a cut-off is pointed at, by what the cut call kept.
+ACT_SCRIPT = "`write` the script kept in `{path}` as it stands, unfinished or not, and `run` it"
+ACT_ANY = (
+    "`write` and `run` what you have, one `bench` check of it, or `ask` what's missing and "
+    "`send_ask`; or end with `blocked`, saying what's missing"
+)
 NOT_NOW = (
     "Not carried out: only `ask`, `send_ask` and `blocked` work until you've asked what's "
     "missing or ended."
@@ -395,6 +420,11 @@ class Session:
     # `ask`'s reply, which says what it lacked. An ending under the lock names them.
     lock_at: int = 0
     lock_hit: list[dict[str, Any]] = field(default_factory=list)
+    # The last call cut off at the answer's limit with no tool call, until a call acts: anything
+    # but `READING` (mqucifer/print-shop#525). While it's set, a turn that ends without a tool
+    # call is refused. `cut_kept` is that call's kept note, and whether it held a script.
+    cut_at: int = 0
+    cut_kept: tuple[str, bool] | None = None
 
     def begin(self, *start: dict[str, Any]) -> None:
         """A new conversation. An earlier one in the same run stays in the records."""
@@ -450,6 +480,8 @@ class Session:
                     self.spent.add(ALLOWANCE[event["name"]])
                 if self.only and event["outcome"] != "ok":
                     self._hit(event.get("name"), str(event.get("why") or ""), event.get("reply"))
+                if event.get("name") not in READING:
+                    self._acted()
             elif kind == "compacted":
                 self.compactions += 1
                 if "replies" in event:
@@ -473,9 +505,14 @@ class Session:
                     self.lock_at = self.quiet_at
                     self.lock_hit = []
                 self.only = only
+                if event.get("finish") == "length":
+                    self.cut_at = self.quiet_at
+                    kept = event.get("kept")
+                    self.cut_kept = (str(kept), bool(event.get("script"))) if kept else None
             elif kind == "ended":
                 # Each stop ends what a quiet call asked for: the model asked, or ended.
                 self._unlock()
+                self._acted()
 
     def go(self) -> Ending:
         """Calls until something stops it."""
@@ -513,6 +550,8 @@ class Session:
                 self.say(self._quiet_reply(answer, message, finish))
                 continue
             quiet = 0
+            if any(_name_of(call) not in READING for call in tool_calls):
+                self._acted()
             try:
                 ending = self._tools(tool_calls)
             except Gone as gone:
@@ -655,6 +694,21 @@ class Session:
         self.lock_at = 0
         self.lock_hit = []
 
+    def _acted(self) -> None:
+        """A call acted, or the turn ended in a stop: a cut-off no longer holds the next turn to
+        a tool call (mqucifer/print-shop#525)."""
+        self.cut_at = 0
+        self.cut_kept = None
+
+    def _after_cut(self, kept: tuple[str, bool] | None) -> str:
+        """What leads the reply to a turn that ended without a tool call while a cut-off holds:
+        why it's refused, and what to call. `kept` is the newest kept note, and whether it holds
+        a script."""
+        if not self.cut_at:
+            return ""
+        how = ACT_SCRIPT.format(path=kept[0]) if kept is not None and kept[1] else ACT_ANY
+        return REFUSED_AFTER_CUT.format(cut=self.cut_at, how=how) + "\n\n"
+
     def lock_said(self) -> dict[str, Any]:
         """What an ending under the lock names (mqucifer/print-shop#192): the call that set it,
         what stayed open, each call it refused and why, and what the last refused `ask` lacked,
@@ -695,11 +749,16 @@ class Session:
         request whose only tools are the asking ones, and once each a build, a run and a check
         (mqucifer/print-shop#86). A call cut at the answer's limit has what its reasoning
         settled kept in `record/`, and one cut while writing a script is told to write it, not
-        asked what's missing (mqucifer/print-shop#99). Nothing cuts a call or limits thinking."""
+        asked what's missing (mqucifer/print-shop#99). A cut call's reply says the next turn has
+        to act, and until a call does, anything but `READING`, a turn that ends without a tool
+        call is refused, its reply led by why (mqucifer/print-shop#525). Nothing cuts a call or
+        limits thinking."""
         asking = self._asking()
         if not {"ask", "blocked"} <= set(asking):
             return QUIET
         n = self.requests
+        # A cut-off not yet followed by an action refuses this turn (mqucifer/print-shop#525).
+        after_cut = self.cut_at
         used = usage(answer)
         tokens = used.get("reasoning_tokens")
         if tokens is None:
@@ -724,6 +783,8 @@ class Session:
             reply = SCRIPT_KEPT.format(reasoning=reasoning, unfinished=unfinished, path=kept_at)
         else:
             reply = ASK_WHAT.format(reasoning=reasoning, cut=cut)
+        if finish == "length":
+            reply += ACT_NEXT
         # A call cut while writing a script wasn't stuck, so it never sets the lock: that's for a
         # quiet call that holds no script. A lock an earlier one set still holds.
         if again and not self.only and not script:
@@ -741,6 +802,12 @@ class Session:
                 said = left[0] if len(left) == 1 else ", ".join(left[:-1]) + f" and {left[-1]}"
                 reply += STILL_ALLOWED.format(left=said)
             reply += self._open_said()
+        # This call's own kept note, if it has one, is the newer to point at.
+        refused = self._after_cut((kept_at, script) if kept_at else self.cut_kept)
+        if finish == "length":
+            self.cut_at = n
+            self.cut_kept = (kept_at, script) if kept_at else None
+        reply = refused + reply
         self._record(
             "quiet_reply",
             n=n,
@@ -756,6 +823,7 @@ class Session:
             **({"notes": list(self.notes)} if self.only and self.notes else {}),
             reply=reply,
             **({"script": script, "kept": kept_at} if kept_at else {}),
+            **({"after_cut": after_cut} if refused else {}),
         )
         self.quiet_at = n
         return reply
@@ -1283,6 +1351,12 @@ def _sendable(tool_calls: list[Any]) -> list[Any]:
             call = {**call, "function": {**function, "arguments": "{}"}}
         fixed.append(call)
     return fixed
+
+
+def _name_of(call: Any) -> Any:
+    """A tool call's tool, as the model named it."""
+    function = (call.get("function") if isinstance(call, dict) else None) or {}
+    return function.get("name")
 
 
 def _arguments(raw: Any) -> dict[str, Any]:
