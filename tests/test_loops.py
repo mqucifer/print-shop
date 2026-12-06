@@ -13,13 +13,16 @@ from typing import Any
 
 import pytest
 
-from print_shop.rounds import nudge
+from print_shop.rounds import nudge, stuck, transcript
 from print_shop.rounds.needs import Need
+from print_shop.rounds.run import Run
 from print_shop.rounds.session import ACT_NEXT, Limits, Session
 from tests.rounds_fakes import Scripted, tool
 from tests.test_asking import CIRCLING, DRAFTING, THINKING, Desk, Killed, cut, events, rebuilds
 from tests.test_asking import session as a_session
 from tests.test_holding import replies, settled, started
+from tests.test_intake import PLAN_ASK, SENT, again, pick, to_the_plan
+from tests.test_needs_swap_cost import HOLES_TOO_CLOSE, MARKS, MOVED, picked_with
 
 # 1. A cut-off turn is followed by an action
 
@@ -322,3 +325,95 @@ def test_the_count_leaves_out_wrong_commands_and_passes_at_other_settings() -> N
 
 def test_the_limit_is_recorded_on_the_run() -> None:
     assert Limits().recorded()["same_verdict"] == 4
+
+
+# 3. Needs a reopening left open are named at each part-file write
+
+UNSENT = "aren't sent again yet, so at the next stop they'd describe the files as they were before"
+
+
+def turns_after(run: Run) -> list[dict[str, Any]]:
+    """The replies since the resume: the tool events after the last `resumed` one."""
+    found: list[dict[str, Any]] = []
+    for event in transcript.events_of(run.session.events):
+        if event["kind"] == "resumed":
+            found = []
+        elif event["kind"] == "tool":
+            found.append(event)
+    return found
+
+
+def unsent_now(run: Run) -> dict[str, Any] | None:
+    """The run's reopening not yet answered, read afresh."""
+    return run.state.needs_unsent
+
+
+def test_after_a_fix_first_each_part_file_write_names_the_needs_not_sent_again(
+    tmp_path: Path,
+) -> None:
+    run = again(
+        picked_with(tmp_path, [HOLES_TOO_CLOSE]),
+        [tool("write", path="bracket.step", content="the bracket, its holes moved")],
+        [tool("read", path="bracket.step")],
+        [tool("write", path="make.py", content="print('no part written')\n")],
+        [tool("bench", command="info bracket.step")],
+        [tool("write", path="bracket.step", content="the bracket, its holes moved again")],
+        [tool("needs", needs=MOVED, against_note=MARKS)],
+        [tool("write", path="bracket.step", content="the bracket, after the needs")],
+    )
+    run.resume(reopen_needs=True)
+    assert run.state.needs_unsent is not None
+    assert run.state.needs_unsent["whence"] == "the pick's fix-first"
+    run.drive()
+    told_now = turns_after(run)
+    names = [t["name"] for t in told_now]
+    assert names[:7] == ["write", "read", "write", "bench", "write", "needs", "write"]
+    first = told_now[0]["reply"]
+    assert unsent_now(run) is None, "cleared once the needs are taken"
+    assert first.startswith("You wrote `bracket.step`. The needs reopened at call "), first
+    assert f", by the pick's fix-first, {UNSENT}:" in first
+    # The needs reading the file just written come first, each saying so.
+    assert "- `holds`: " in first and "it reads `bracket.step`, which this call wrote" in first
+    assert "each marked kept or changed against the note in `against_note`" in first
+    assert told_now[0]["detail"]["stuck"]["unsent"]["written"] == ["bracket.step"]
+    assert set(told_now[0]["detail"]["stuck"]["unsent"]["needs"]) >= {"holds", "holes"}
+    # Said once a write: not on a read, a script with no part, or a check of the files.
+    for i in (1, 2, 3):
+        assert UNSENT not in told_now[i]["reply"], i
+    assert stuck.REOPENED in told_now[3]["reply"], "the bench still leads with it"
+    assert UNSENT in told_now[4]["reply"], "and again at the next write"
+    assert told_now[5]["outcome"] == "ok", told_now[5]["reply"]
+    assert UNSENT not in told_now[6]["reply"], "the needs went: nothing more"
+
+
+def test_a_stop_ends_it(tmp_path: Path) -> None:
+    run = again(
+        picked_with(tmp_path, [HOLES_TOO_CLOSE]),
+        [tool("ask", question="Is the profile right?", stop="S1", pictures=["profile.png"])],
+        SENT,
+    )
+    run.resume(reopen_needs=True)
+    assert run.state.needs_unsent is not None
+    assert run.drive().name == "ask", turns_after(run)[0]["reply"]
+    assert unsent_now(run) is None
+
+
+def test_a_none_at_the_plan_names_the_needs_without_marks(tmp_path: Path) -> None:
+    run = to_the_plan(tmp_path, [PLAN_ASK], SENT)
+    assert run.drive().name == "ask"
+    pick(run, 1, "none")
+    run = again(run, [tool("write", path="bracket.step", content="a new bracket")])
+    run.resume()
+    assert run.state.needs_unsent is not None
+    run.drive()
+    said = turns_after(run)[0]["reply"]
+    assert said.startswith("You wrote `bracket.step`. The needs reopened at call ")
+    assert ", by the `none` at the plan, " in said
+    assert "against_note" not in said
+    assert "changed where the files moved on and as it was where it still holds" in said
+
+
+def test_a_reopening_before_the_needs_are_settled_leaves_nothing(tmp_path: Path) -> None:
+    run = started(tmp_path)
+    run._left_unsent("the note")
+    assert run.state.needs_unsent is None

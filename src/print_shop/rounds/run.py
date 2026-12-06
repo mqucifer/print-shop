@@ -423,6 +423,10 @@ class State:
     # approved again, until the stop for approval: one-off relays every compaction's note gives
     # again, since a compaction drops the turn they came in (mqucifer/print-shop#527).
     reopen_said: str | None = None
+    # A reopening of the settled needs, by a note, a pick's fix-first or a `none` at the plan,
+    # until `needs` is taken or a stop goes out: what reopened them, the call, and the needs it
+    # left open. Each part-file write until then is answered naming them (mqucifer/print-shop#525).
+    needs_unsent: dict[str, Any] | None = None
     # Each part approved again since the last stop for approval, by its file: its line as the
     # model was told it.
     reapproved_lines: dict[str, str] = field(default_factory=dict)
@@ -1164,6 +1168,7 @@ class Run:
             )
         self._relay("reopen_needs", who, said)
         self.state.reopen_said = said
+        self._left_unsent(whence if noted else f"{from_words(who)}'s reopening")
         if noted and self.state.needs_version:
             self.state.reopened = {
                 "by": who,
@@ -1175,6 +1180,19 @@ class Run:
                 "shown": False,
             }
         return told
+
+    def _left_unsent(self, whence: str) -> None:
+        """A reopening of settled needs, kept until `needs` is taken or a stop goes out, so each
+        part-file write meanwhile names the needs it left open (mqucifer/print-shop#525). On a
+        design run a fix-first reopened the needs, the files changed, and the needs never went
+        again: at the next stop they described the files as they had been."""
+        if not self.state.needs_version:
+            return
+        self.state.needs_unsent = {
+            "whence": whence,
+            "at_call": self.session.requests + 1,
+            "needs": [n.id for n in self._needs()],
+        }
 
     def _set_beside(self) -> str:
         """After a note that reopened the needs, each settled need set beside it, and `needs`
@@ -2239,6 +2257,7 @@ class Run:
             if line.id == forms.PLAN and not self.state.needs_open and not reopening:
                 self.state.needs_open = True
                 self.session._record("needs_reopened", by=by, at_ask=ask, why="plan_none")
+                self._left_unsent("the `none` at the plan")
                 fixed = [f"`{n.id}`" for n in self._needs() if n.fixed]
                 said += (
                     " The plan shows the needs, so they're open again: if the reason is about one, "
@@ -3141,7 +3160,7 @@ class Run:
         leads with what comes next, until `needs` is settled (mqucifer/print-shop#92). Session
         calls it through `lead`. It also marks the call's progress, for `thrashing`
         (mqucifer/print-shop#417)."""
-        self.progress(name)
+        written = self.progress(name)
         lines: list[str] = []
         said: dict[str, Any] = {}
         more: dict[str, Any] = {}
@@ -3162,7 +3181,12 @@ class Run:
         if needless is not None:
             lines.append(needless[0])
             more["assembly_needs"] = needless[1]
-        if self.state.reopened and (name == "bench" or ran):
+        unsent = self._unsent_said(written)
+        if unsent is not None:
+            # Said once a part-file write, in place of `REOPENED` (mqucifer/print-shop#525).
+            lines.append(unsent[0])
+            said["unsent"] = unsent[1]
+        elif self.state.reopened and (name == "bench" or ran):
             lines.append(stuck.REOPENED)
             said["reopened"] = True
         if name == "bench" or ran:
@@ -3187,6 +3211,25 @@ class Run:
             reply="\n".join(lines) + "\n\n" + reply,
             detail={**judged.detail, **more},
         )
+
+    def _unsent_said(self, written: list[str]) -> tuple[str, dict[str, Any]] | None:
+        """What a reply leads with when its call wrote a part file while a reopening's needs
+        aren't sent again (mqucifer/print-shop#525), and its detail. None otherwise."""
+        unsent = self.state.needs_unsent
+        if not unsent or not written:
+            return None
+        ids = list(unsent.get("needs") or [])
+        left = [n for n in self._needs() if n.id in ids]
+        if not left:
+            return None
+        text = stuck.unsent(
+            left,
+            written,
+            str(unsent.get("whence") or "the reopening"),
+            int(unsent.get("at_call") or 0),
+            bool(self.state.reopened),
+        )
+        return text, {"needs": [n.id for n in left], "written": written}
 
     def stage_open(self) -> tuple[tuple[str, ...], str]:
         """What the ask-only lock leaves open at this stage, besides the asking tools and its one
@@ -3325,7 +3368,7 @@ class Run:
         named one, or each JSON file shaped as one (`assembled.in_work`)."""
         return assembled.in_work(self.work, self.state.assembly, self._assemblies_seen)
 
-    def progress(self, name: Any) -> None:
+    def progress(self, name: Any) -> list[str]:
         """Whether the call just made made progress, for `thrashing`: a part file written (by
         what it holds, read after each `write`, `edit`, `run` and `bench`), a need settled or
         changed, or a stop sent. An assembly run's part is its assembly file, so for one an
@@ -3333,9 +3376,11 @@ class Run:
         design run rewrote its assembly files between compactions and was ended `thrashing`, as
         only a STEP, STL or BREP file counted. Re-reading files, listing and restating aren't
         progress. `done` with new arguments is marked in `done`, and a resume in `resume`. Lead
-        calls it after every tool."""
+        calls it after every tool. It gives the part files this call wrote: the model's own
+        geometry, outside `references/`, whose contents changed."""
         n = self.session.requests
         moved = False
+        parts: list[str] = []
         key = json.dumps(
             [self.state.needs, self.state.asks, self.state.questions, self.state.approvals],
             sort_keys=True,
@@ -3349,6 +3394,11 @@ class Run:
             seen = descriptions.seen(before, now, n)
             if seen != before:
                 self.state.progress_files = seen
+                parts = sorted(
+                    name
+                    for name, one in seen.items()
+                    if one[0] is not None and one[1] == n and not name.startswith("references/")
+                )
                 moved = moved or any(one[1] == n for one in seen.values())
             # Tracked on every run, so a run that becomes an assembly run by its breakdown
             # doesn't count its assembly file as new; progress only on an assembly run's.
@@ -3362,6 +3412,7 @@ class Run:
         if moved and self.state.progress_at != n:
             self.state.progress_at = n
             self.save()
+        return parts
 
     # `done`'s last refusal, kept across compaction (mqucifer/print-shop#417)
 
@@ -4290,6 +4341,7 @@ class Run:
         (folder / f"{n}.md").write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
         self.ledger.question(self.state.name, n, text, self.session.requests)
         self.state.stop = {"kind": "questions", "n": n}
+        self.state.needs_unsent = None
         self.state.said.append(f"You asked the Sponsor:\n\n{text}")
         self.save()
         # Who answers isn't known until they do: a stand-in's answers say so, and the reply
@@ -4465,6 +4517,7 @@ class Run:
         self._needs_described(found)
         self.state.fixed_open = None
         self.state.reopened = None
+        self.state.needs_unsent = None
         if self.state.stage == "intake":
             self.state.stage = "rounds"
             self._start_round()
@@ -6235,6 +6288,7 @@ class Run:
                 self.state.round,
             )
         self.state.stop = {"kind": MET, "n": n}
+        self.state.needs_unsent = None
         self.save()
         reply += (
             "\n\nThe run stops here for approval: a person sees the sheet and your closing words. "
@@ -7336,6 +7390,7 @@ class Run:
         self.state.draft = None
         self.state.unsent = None
         self.state.stop = {"kind": "ask", "n": n}
+        self.state.needs_unsent = None
         self.save()
         reply = (
             "The sheet has gone out with what you said of it, to the Sponsor or someone standing "

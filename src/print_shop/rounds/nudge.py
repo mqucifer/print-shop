@@ -36,6 +36,11 @@ long call, which this doesn't reach.
 `AFTER` is from the design runs' records (`~/print-shop/proofs/m18-close/streaks.json`): of 41 runs
 of failures of one check in a row, 35 were 3 or fewer, and the 6 of 4 or more include both of
 `suncatcher-2`'s loops. It's a line in a reply, never a limit: nothing is cut.
+
+**The same verdict, then ask** (mqucifer/print-shop#525). What holds a check back is apart from the
+nudge: once its tries have failed with one verdict `Limits.same_verdict` times, since it last
+passed as a need checks it and since the run last asked or set it aside, it isn't run until it
+does (`same_verdict`, `same_verdict_said`, and `Run.bench_refused`).
 """
 
 from __future__ import annotations
