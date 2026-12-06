@@ -3198,7 +3198,9 @@ class Run:
         if needless is not None:
             lines.append(needless[0])
             more["assembly_needs"] = needless[1]
-        unsent = self._unsent_said(written)
+        # A write, not a check: a `bench` reads the part, and anything it finds new it found,
+        # not wrote.
+        unsent = self._unsent_said(written if name in ("write", "edit", "run") else [])
         if unsent is not None:
             # Said once a part-file write, in place of `REOPENED` (mqucifer/print-shop#525).
             lines.append(unsent[0])
