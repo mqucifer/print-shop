@@ -17,11 +17,12 @@ from print_shop.rounds import nudge, stuck, transcript
 from print_shop.rounds.needs import Need
 from print_shop.rounds.run import Run
 from print_shop.rounds.session import ACT_NEXT, Limits, Session
+from tests import test_tweaks
 from tests.rounds_fakes import Scripted, tool
 from tests.test_asking import CIRCLING, DRAFTING, THINKING, Desk, Killed, cut, events, rebuilds
 from tests.test_asking import session as a_session
 from tests.test_holding import replies, settled, started
-from tests.test_intake import PLAN_ASK, SENT, again, pick, to_the_plan
+from tests.test_intake import PLAN_ASK, SENT, again, boxed, pick, to_the_plan
 from tests.test_needs_swap_cost import HOLES_TOO_CLOSE, MARKS, MOVED, picked_with
 
 # 1. A cut-off turn is followed by an action
@@ -99,8 +100,10 @@ def test_a_cut_with_no_script_points_at_any_action(tmp_path: Path) -> None:
     assert s.go().name == "blocked"
     refused = said_to(model, 2)
     assert refused.startswith("Refused: ")
-    assert "`write` and `run` what you have, one `bench` check of it, or `ask`" in refused
-    # The lock is as it was: a second quiet call with no script narrows the tools.
+    # The lock is as it was: a second quiet call with no script narrows the tools, and the
+    # refusal says only what it leaves open.
+    assert "`ask` what's missing and `send_ask`, or end with `blocked`" in refused
+    assert "or first, you may still build one change with `write` or `edit`" in refused
     assert events(s, "quiet_reply")[1]["only"] == ["ask", "send_ask", "blocked"]
 
 
@@ -290,14 +293,94 @@ def test_a_verdict_its_need_declares_passing_is_a_pass(tmp_path: Path) -> None:
     assert [t["outcome"] for t in replies(run)[:5]] == ["ok"] * 5
 
 
+HOLES = "wall bracket.step --hole-x"
+
+
 def test_an_ask_sent_since_lets_it_run(tmp_path: Path) -> None:
+    """The bracket's `holes` need runs `wall` on `bracket.step`: four tries at other figures fail
+    the same way, the fifth isn't run, and once the plan's ask has gone and been picked, it
+    runs."""
+    tries = [[tool("bench", command=f"{HOLES} {x}")] for x in (11, 12, 13, 14, 15)]
+    run = to_the_plan(tmp_path, *tries, [PLAN_ASK], SENT)
+    boxed(run, 1, 1, 1, 1)
+    assert run.drive().name == "ask"
+    benched = [t for t in replies(run) if t["name"] == "bench"]
+    assert [t["outcome"] for t in benched] == ["ok"] * 4 + ["failed"]
+    assert benched[4]["detail"]["same_verdict"]["needs"] == ["holes"]
+    pick(run, 1, "yes")
+    run = again(run, [tool("bench", command=f"{HOLES} 16")], codes=(1,))
+    run.resume()
+    run.drive()
+    assert turns_after(run)[0]["outcome"] == "ok", turns_after(run)[0]["reply"]
+
+
+def four_failed(run: Run, argv: list[str], at_call: int, via: str | None = None) -> None:
+    """Four failed tries of a check, kept as the bench keeps them."""
+    for _ in range(4):
+        record = {"verdict": "FAIL", "why": "too thin"}
+        run.ledger.bench_call(run.state.name, 1, at_call, argv, 1, record, {}, 0.1, via=via)
+
+
+def test_a_script_s_tries_dont_count(tmp_path: Path) -> None:
+    """A script sweeping figures in one `run` would spend the count before the check was benched
+    once by hand."""
+    run = started(tmp_path, *walls(4), answers=("FAIL",) * 4, limits=Limits(calls=4))
+    for lip in ("2", "1.5", "1", "0.5", "0.4"):
+        run.script_benched([{"argv": [*WALL.split(), "--min-wall", lip], "code": 1}])
+    assert run.drive().name == "call_cap"
+    assert ran_walls(run) == 4, "the model's own four ran"
+    assert run.bench_refused(WALL.split()) is not None, "and they're what's counted"
+    fresh = started(tmp_path / "s")
+    four_failed(fresh, WALL.split(), 1, via="run")
+    assert fresh.bench_refused(WALL.split()) is None
+
+
+def test_a_blocked_ending_starts_the_count_again(tmp_path: Path) -> None:
     run = started(tmp_path, *walls(4), answers=("FAIL",) * 4)
     assert run.drive().name == "blocked"
-    argv = WALL.split()
-    refused = run.bench_refused(argv)
-    assert refused is not None and refused.why == "same_verdict"
-    run.ledger.asked(run.state.name, 1, 1, None, "Which wall?", [], "", 5)
+    assert run.state.checks_from == 5
+    assert run.bench_refused(WALL.split()) is None
+
+
+def test_a_resume_starts_the_count_again(tmp_path: Path) -> None:
+    run = started(tmp_path, *walls(4), answers=("FAIL",) * 4, limits=Limits(calls=4))
+    assert run.drive().name == "call_cap"
+    refused = run.bench_refused(WALL.split())
+    assert refused is not None and "without passing" in refused.reply
+    back = Run.load(run.folder, Scripted([tool("blocked", reason="x")]), sleep=lambda _: None)
+    back.resume(note="Go on.", note_from="sponsor")
+    assert back.bench_refused(WALL.split()) is None
+    four_failed(back, WALL.split(), 5)
+    again_refused = back.bench_refused(WALL.split())
+    assert again_refused is not None
+    assert "since the run last stopped and went on, at call 4" in again_refused.reply
+
+
+def test_a_send_back_starts_the_count_again(tmp_path: Path) -> None:
+    run = test_tweaks.approved(tmp_path)
+    argv = ["wall", "block.step", "--min-wall", "2"]
+    four_failed(run, argv, run.session.requests)
+    assert run.bench_refused(argv) is not None
+    run.send_back("sponsor", "The walls are too thin.")
     assert run.bench_refused(argv) is None
+
+
+def test_tries_at_other_figures_reading_the_needs_verdict_dont_count(tmp_path: Path) -> None:
+    """A part meant to come out reads `NOT HELD`, its need's verdict: tries at other figures
+    reading it aren't failures, so the need's own command isn't refused after four of them."""
+    slide = "clearance pane.step references/frame.step --slide +z"
+    need = Need(
+        "out", "the pane lifts out", "chosen", "bench", command=slide, verdicts=["NOT HELD"]
+    )
+    run = started(
+        tmp_path,
+        *[tool("bench", command=f"{slide} --step {x}") for x in ("1", "2", "3", "4")],
+        tool("bench", command=slide),
+        answers=("NOT HELD",) * 5,
+    )
+    settled(run, need)
+    assert run.drive().name == "blocked"
+    assert [t["outcome"] for t in replies(run)[:5]] == ["ok"] * 5
 
 
 def test_the_count_leaves_out_wrong_commands_and_passes_at_other_settings() -> None:
@@ -417,3 +500,42 @@ def test_a_reopening_before_the_needs_are_settled_leaves_nothing(tmp_path: Path)
     run = started(tmp_path)
     run._left_unsent("the note")
     assert run.state.needs_unsent is None
+
+
+def test_blocked_ends_the_reminder(tmp_path: Path) -> None:
+    run = again(picked_with(tmp_path, [HOLES_TOO_CLOSE]), [tool("blocked", reason="Stuck.")])
+    run.resume(reopen_needs=True)
+    assert run.state.needs_unsent is not None
+    assert run.drive().name == "blocked"
+    assert unsent_now(run) is None
+
+
+# Rule 1 under the ask-only lock
+
+
+def test_under_the_lock_with_its_build_and_run_spent_the_refusal_says_what_it_allows(
+    tmp_path: Path,
+) -> None:
+    model = Scripted(
+        THINKING,
+        THINKING,  # the lock
+        [tool("write", path="a.py", content="x = 1\n")],
+        [tool("run", path="a.py")],
+        cut(DRAFTING),
+        THINKING,
+        [tool("blocked", reason="x")],
+    )
+    s = a_session(tmp_path, model)
+    assert s.go().name == "blocked"
+    refused = said_to(model, 6)
+    assert refused.startswith("Refused: ")
+    assert "`write` the script" not in refused.split("\n\n")[0]
+    assert "`ask` what's missing and `send_ask`, or end with `blocked`" in refused
+    assert "you may still read one check with `bench`" in refused.split("\n\n")[0]
+
+
+def test_a_live_ending_frees_the_next_turn(tmp_path: Path) -> None:
+    model = Scripted(cut(CIRCLING), [tool("send_ask", says="x")])
+    s = a_session(tmp_path, model)
+    assert s.go().name == "ask"
+    assert s.cut_at == 0, "as a resume from the events reads it"

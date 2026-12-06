@@ -137,6 +137,7 @@ REFUSED_AFTER_CUT = (
 )
 #: What a refused turn after a cut-off is pointed at, by what the cut call kept.
 ACT_SCRIPT = "`write` the script kept in `{path}` as it stands, unfinished or not, and `run` it"
+ACT_LOCKED = "`ask` what's missing and `send_ask`, or end with `blocked`, saying what's missing"
 ACT_ANY = (
     "`write` and `run` what you have, one `bench` check of it, or `ask` what's missing and "
     "`send_ask`; or end with `blocked`, saying what's missing"
@@ -712,7 +713,19 @@ class Session:
         a script."""
         if not self.cut_at:
             return ""
-        how = ACT_SCRIPT.format(path=kept[0]) if kept is not None and kept[1] else ACT_ANY
+        script = kept is not None and kept[1]
+        if self.only:
+            # Under the lock, only what it leaves open (mqucifer/print-shop#86, #192).
+            left = self._left()
+            if script and not {"build", "run"} & self.spent and kept is not None:
+                how = f"{ACT_SCRIPT.format(path=kept[0])}, the lock's one build and run; or "
+                how += ACT_LOCKED
+            else:
+                how = ACT_LOCKED + (f"; or first, you may still {_and(left)}" if left else "")
+        elif script and kept is not None:
+            how = ACT_SCRIPT.format(path=kept[0])
+        else:
+            how = ACT_ANY
         return REFUSED_AFTER_CUT.format(cut=self.cut_at, how=how) + "\n\n"
 
     def lock_said(self) -> dict[str, Any]:
@@ -1296,6 +1309,7 @@ class Session:
             # (mqucifer/print-shop#192).
             ending.said = {**ending.said, "lock": self.lock_said()}
         self._unlock()
+        self._acted()
         self.snapshot()
         self._record("ended", name=ending.name, said=ending.said)
         return ending

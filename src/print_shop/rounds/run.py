@@ -427,6 +427,10 @@ class State:
     # until `needs` is taken or a stop goes out: what reopened them, the call, and the needs it
     # left open. Each part-file write until then is answered naming them (mqucifer/print-shop#525).
     needs_unsent: dict[str, Any] | None = None
+    # The call each check's same-verdict count starts after (mqucifer/print-shop#525): the last
+    # `blocked`, or the last resume or send-back, which go on from any stop. An ask sent, its
+    # questions and a set-aside are read from the ledger and the asides.
+    checks_from: int = 0
     # Each part approved again since the last stop for approval, by its file: its line as the
     # model was told it.
     reapproved_lines: dict[str, str] = field(default_factory=dict)
@@ -1351,6 +1355,9 @@ class Run:
         # (mqucifer/print-shop#417). A send-back of an approved part didn't, and was ended
         # before its first call by its whole history of compactions (mqucifer/print-shop#453).
         self.state.progress_at = self.session.requests
+        # A person has spoken: each check's same-verdict count starts again
+        # (mqucifer/print-shop#525).
+        self.state.checks_from = self.session.requests
         self.session._record("resumed", commit=self.state.harness[-1])
         self.ledger.run_resumed(self.state.name)
         kept = self._facts()
@@ -2737,14 +2744,18 @@ class Run:
             default=0,
         )
         after = self.limits.same_verdict
-        tries = nudge.same_verdict(self._judged_tries(), check, wanted, max(asked, aside), after)
+        went_on = self.state.checks_from
+        since_call = max(asked, aside, went_on)
+        tries = nudge.same_verdict(self._judged_tries(), check, wanted, since_call, after)
         if not tries:
             return None
         runs = nudge.wanted_for(check, wanted)
-        if aside and aside >= asked:
+        if aside and aside == since_call:
             since = f"since you set it aside at call {aside}"
-        elif asked:
+        elif asked and asked == since_call:
             since = f"since you last asked, at call {asked}"
+        elif went_on:
+            since = f"since the run last stopped and went on, at call {went_on}"
         elif runs:
             since = "without passing as a need checks it"
         else:
@@ -2776,7 +2787,7 @@ class Run:
                 "verdict": nudge.verdict_of(tries[-1]),
                 "calls": [one.at_call for one in tries],
                 "after": after,
-                "since": max(asked, aside),
+                "since": since_call,
                 "needs": [w.need for w in runs],
             }
         }
@@ -2793,14 +2804,17 @@ class Run:
         return found
 
     def _judged_tries(self) -> list[nudge.Try]:
-        """Every bench call, oldest first, a need's own command read against its need: one that
-        meets it, a verdict its need declares passing among them, is a pass whatever its exit,
-        and one that doesn't is a failure (mqucifer/print-shop#525)."""
+        """The model's own bench calls, oldest first, a need's own command read against its need:
+        one that meets it, a verdict its need declares passing among them, is a pass whatever its
+        exit, and one that doesn't is a failure (mqucifer/print-shop#525). A try at other figures
+        whose verdict its need declares passing isn't a failure either. A command the model's
+        script ran isn't a try here: one `run` sweeping figures would spend the count before the
+        check was benched once by hand."""
         wanted = self._needs_now()
         found: list[nudge.Try] = []
         for row in self.ledger.rows(
             "SELECT at_call, argv, exit, verdict, why, numbers FROM bench_calls WHERE run=? "
-            "ORDER BY id",
+            "AND (via IS NULL OR via != 'run') ORDER BY id",
             self.state.name,
         ):
             argv = json.loads(row["argv"])
@@ -2810,9 +2824,12 @@ class Run:
                     code == nudge.USAGE
                     or need.by != "bench"
                     or not need.command
-                    or nudge.differences(argv, need.argv())
                     or nudge.check_of(need.argv()) != nudge.check_of(argv)
                 ):
+                    continue
+                if nudge.differences(argv, need.argv()):
+                    if code != 0 and verdict and verdict in need.verdicts:
+                        code = 0  # its need's verdict, at other figures: not a failure
                     continue
                 record = {
                     "verdict": str(verdict or ""),
@@ -6526,6 +6543,11 @@ class Run:
 
     def blocked(self, args: dict[str, Any]) -> Judged:
         reason = args["reason"]
+        # A stop: it ends what a reopening's reminder and each check's count were holding
+        # (mqucifer/print-shop#525).
+        self.state.needs_unsent = None
+        self.state.checks_from = self.session.requests
+        self.save()
         return Judged("blocked", "ok", "", ending=Ending("blocked", {"reason": reason}))
 
     def ask(self, args: dict[str, Any]) -> Judged:
