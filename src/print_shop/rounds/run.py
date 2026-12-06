@@ -4843,8 +4843,6 @@ class Run:
         together_wrong = _together_wrong(groups, on_bed, shaped)
         if together_wrong:
             return Judged("done", "failed", together_wrong, "not_together")
-        together = [g["together"] for g in groups if g.get("together")]
-        self.state.together = together
         # Each fault named to fix first has the way taken said, before anything runs: the next
         # stop shows it beside the fault (mqucifer/print-shop#175).
         ways_wrong = self._ways_taken("done", args.get("ways"))
@@ -4879,6 +4877,10 @@ class Run:
             return Judged(
                 "done", "failed", descriptions.refused(stale), "descriptions_stale", detail=said
             )
+        # Kept once nothing more refuses this `done`: an ask reads its files with these
+        # (mqucifer/print-shop#531).
+        together = [g["together"] for g in groups if g.get("together")]
+        self.state.together = together
         script = str(args["script"])
         n = self.state.round
         folder = self.folder / "rounds" / f"{n:03}"
@@ -5693,7 +5695,8 @@ class Run:
             if outside:
                 reply = f"The group `{name}` names `{outside[0]}`, which isn't in `part`. {shape}"
                 return Judged("done", "failed", reply, "not_a_group")
-            together = _together(entry.get("together"), name, files)
+            request = (self.folder / "request.md").read_text(encoding="utf-8")
+            together = _together(entry.get("together"), name, files, request)
             if isinstance(together, str):
                 return Judged("done", "failed", f"{together} {TOGETHER_SHAPE}", "not_together")
             groups.append(
@@ -6028,6 +6031,7 @@ class Run:
             "",
             closing,
             "",
+            *review.as_one_said(delivered["groups"]),
             "## Each need",
             "",
         ]
@@ -7922,11 +7926,15 @@ TOGETHER_SHAPE = (
 )
 
 
-def _together(given: Any, group: str, files: list[str]) -> dict[str, str] | str:
+def _together(
+    given: Any, group: str, files: list[str], request: str
+) -> dict[str, str] | str:
     """A group's files printed as one object, each with its material, as `done` gives them, or
     what's wrong with it (mqucifer/print-shop#531). Parts of one material printed as one are
     drawn as one file, as `load` holds a bonded pair to two materials
-    (mqucifer/print-shop#524): a declaration of one material, or of one file, can't be true."""
+    (mqucifer/print-shop#524): a declaration of one material, or of one file, can't be true.
+    Each material is one the request names, by `material_name`'s spelling of it, so it's the
+    person's, not the model's word."""
     if given is None:
         return {}
     if not isinstance(given, dict) or not all(
@@ -7943,6 +7951,13 @@ def _together(given: Any, group: str, files: list[str]) -> dict[str, str] | str:
         return (
             f"The group `{group}`'s `together` is all {next(iter(found.values()))}: parts of one "
             "material printed as one are drawn as one file."
+        )
+    named = {material_name(word) for word in re.findall(r"[A-Za-z0-9+]+", request)}
+    unnamed = [m for m in dict.fromkeys(found.values()) if m not in named]
+    if unnamed:
+        return (
+            f"The group `{group}`'s `together` gives {', '.join(unnamed)}, which the request "
+            "doesn't name: each material is one the request asks for, as it names it."
         )
     return found
 

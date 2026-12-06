@@ -18,10 +18,11 @@ import numpy as np
 import pytest
 import trimesh
 
+from print_shop.refine import approved
 from print_shop.rounds import downward, standing
 from print_shop.rounds import run as run_module
 from print_shop.rounds.box import Ran
-from print_shop.rounds.run import Run
+from print_shop.rounds.run import Refused, Run
 from print_shop.setup import features
 from tests import test_print_side
 from tests.rounds_fakes import Scripted, laid, tool
@@ -86,13 +87,18 @@ def test_a_gap_under_the_cores_end_face_is_over_air_read_together(gap: float) ->
 
 
 def test_a_face_over_air_beside_another_file_reads_as_alone() -> None:
-    """A ledge on the core over nothing, beside the cap but not over it, reads as it does alone:
-    the cap carries only what's right over it."""
-    ledged = _mesh(_cylinder(10, 2, 42) + m3.Manifold.cube((6, 6, 2)).translate((10, -3, 20)))
-    under = downward._joined([LOW, TOP])
-    with_cap, _ = features.overhang_to_support(ledged, together=under)
-    assert with_cap == pytest.approx(features.overhang_to_support(ledged)[0], abs=0.01)
-    assert with_cap > 20
+    """A ledge on the low cup's outside, at z 5, where the core stands inside the cup: the core
+    has a cross-section at that height, 2 mm in from the ledge's root, and carries none of it.
+    A file carries only what's right over it, within a layer."""
+    ledge = m3.Manifold.cube((6, 6, 1)).translate((10, -3, 5))
+    ledged = _mesh(_cylinder(12, 0, 8) - _cylinder(10, 2, 9) + ledge)
+    beside = core()
+    assert beside.bounds[0][2] < 5 < beside.bounds[1][2], "the core is there at the ledge's height"
+    alone, _ = features.overhang_to_support(ledged)
+    with_core, _ = features.overhang_to_support(ledged, together=beside)
+    assert with_core == pytest.approx(alone, abs=1e-9)
+    assert with_core > 10
+    assert features.overhang_places(ledged, together=beside) == features.overhang_places(ledged)
 
 
 def test_files_touch_within_a_layer() -> None:
@@ -204,14 +210,31 @@ def test_a_file_of_glass_is_never_read_together(tmp_path: Path) -> None:
     assert "a file of `glass`" in read["low.step"].numbers["read_alone"]
 
 
+def test_an_undeclared_file_touching_a_declared_object_is_read_alone(tmp_path: Path) -> None:
+    """A shim filling the gap under the core's end face, touching both, but not declared: it
+    carries nothing, and is read alone."""
+    shim = _mesh(_cylinder(9.9, 2, 3))
+    meshes = {"core.step": core(1.0), "low.step": LOW, "top.step": TOP, "shim.step": shim}
+    read = _read(tmp_path, meshes, [DECLARED])
+    assert features.touching(shim, core(1.0)) and features.touching(shim, LOW)
+    bad = read["core.step"]
+    assert not bad.passed and "shim.step" not in bad.numbers["printed_with"]
+    assert bad.numbers["to_support_mm2"] == pytest.approx(np.pi * 9.8**2, rel=0.01)
+    assert read["shim.step"] == downward.reading("shim.step", "-z", shim, SAID)
+
+
+HOLLOW = m3.Manifold.cube((26, 26, 20)).translate((2, 2, 2))
+BOX = _mesh(m3.Manifold.cube((30, 30, 20)) - HOLLOW)
+LID = _mesh(
+    m3.Manifold.cube((30, 30, 4)).translate((0, 0, 20))
+    - m3.Manifold.cube((20, 20, 2)).translate((5, 5, 20))
+)
+
+
 def test_a_lid_resting_on_its_box_undeclared_is_unchanged(tmp_path: Path) -> None:
     """Two parts that print apart: the lid's ceiling over its box is still over air."""
-    hollow = m3.Manifold.cube((26, 26, 20)).translate((2, 2, 2))
-    box = _mesh(m3.Manifold.cube((30, 30, 20)) - hollow)
-    lid = _mesh(
-        m3.Manifold.cube((30, 30, 4)).translate((0, 0, 20))
-        - m3.Manifold.cube((20, 20, 2)).translate((5, 5, 20))
-    )
+    box, lid = BOX, LID
+    assert features.touching(box, lid)
     read = _read(tmp_path, {"box.step": box, "lid.step": lid}, None)
     assert read["lid.step"] == downward.reading("lid.step", "-z", lid, SAID)
     assert not read["lid.step"].passed
@@ -240,13 +263,42 @@ def test_a_one_file_part_reads_as_before(tmp_path: Path) -> None:
     ],
 )
 def test_a_together_that_cant_be_true_is_refused(given: Any, said: str) -> None:
-    found = run_module._together(given, "two", FILES)
+    found = run_module._together(given, "two", FILES, REQUEST)
     assert isinstance(found, str) and said in found, found
 
 
 def test_a_together_is_read_with_each_material_by_its_one_name() -> None:
-    found = run_module._together({"core.step": "pet", "low.step": "tpu"}, "two", FILES)
+    found = run_module._together({"core.step": "pet", "low.step": "tpu"}, "two", FILES, REQUEST)
     assert found == {"core.step": "PETG", "low.step": "TPU"}
+
+
+@pytest.mark.parametrize(
+    ("materials", "said"),
+    [
+        (("PETG", "PETG"), "is all PETG: parts of one material printed as one are drawn as one"),
+        (("PET", "petg"), "is all PETG"),
+        (("PETG", "ABS"), "gives ABS, which the request doesn't name"),
+    ],
+)
+def test_a_lid_and_its_box_declared_together_is_refused(
+    materials: tuple[str, str], said: str
+) -> None:
+    """Declaring two parts that print apart takes two materials, each the request's."""
+    given = dict(zip(("box.step", "lid.step"), materials, strict=True))
+    found = run_module._together(given, "two", ["box.step", "lid.step"], REQUEST)
+    assert isinstance(found, str) and said in found, found
+
+
+def test_a_declaration_left_one_material_without_its_given_files_is_read_alone(
+    tmp_path: Path,
+) -> None:
+    """A given file isn't printed, so isn't read: what's left of the declaration is all PETG."""
+    meshes = {"core.step": core(), "top.step": TOP}
+    declared = {"core.step": "PETG", "top.step": "PETG", "references/low.step": "TPU"}
+    read = _read(tmp_path, meshes, [declared])
+    top = read["top.step"]
+    assert top.numbers["to_support_mm2"] == pytest.approx(289.9, abs=0.1)
+    assert "it's no object of two materials" in top.numbers["read_alone"]
 
 
 def test_a_together_on_two_sides_or_of_glass_is_refused() -> None:
@@ -341,6 +393,15 @@ def test_done_reads_declared_files_together_and_is_met(tmp_path: Path) -> None:
     top = next(one for one in kept["downward"] if one["file"] == "top.step")
     assert top["passed"] and top["numbers"]["printed_with"] == ["core.step", "low.step"]
     assert run.state.together == [{"core.step": "PETG", "low.step": "TPU", "top.step": "TPU"}]
+    # The handoff says it prints as one object, and the pass, which can't, refuses it.
+    said = "**Print these as one object, in one job, each file where it sits:** `core.step` in PETG"
+    stop = (run.folder / "approvals" / "1" / "stop.md").read_text()
+    assert "## Printed as one object" in stop and said in stop
+    assert stop.index("## What the model said") < stop.index("## Printed as one object")
+    assert said in (run.folder / "review" / "README.md").read_text()
+    run.approve("sponsor")
+    with pytest.raises(Refused, match="sliced as one object with several materials"):
+        approved.read(run.folder, run.ledger)
 
 
 def test_done_without_the_declaration_reads_each_file_alone(tmp_path: Path) -> None:
@@ -349,6 +410,18 @@ def test_done_without_the_declaration_reads_each_file_alone(tmp_path: Path) -> N
     done = replies(run)[2]
     assert done["detail"]["met"] is False, done["reply"]
     assert "- top.step, NEEDS SUPPORT: lying on its -z side" in done["reply"]
+    assert run.state.together == []
+
+
+def test_a_done_refused_after_the_declaration_keeps_none(tmp_path: Path) -> None:
+    """A `done` refused later, here for a fault named to fix with no way said, doesn't keep its
+    declaration for the asks."""
+    group = {"name": "one", "files": FILES, "together": DECLARED}
+    run = _run(tmp_path, [group])
+    run.state.faults = [{"id": "F1", "fault": "a fault", "ask": 1, "by": "sponsor"}]
+    run.drive()
+    done = replies(run)[2]
+    assert done["outcome"] == "failed" and done["why"] == "fault_way_unsaid", done
     assert run.state.together == []
 
 

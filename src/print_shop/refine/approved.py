@@ -146,6 +146,16 @@ def read(folder: Path, ledger: DesignLedger) -> Approved:
     shared: dict[str, str] = review.get("shared") or {}
     renamed_from = {v: k for k, v in shared.items()}
     base = folder / "approvals" / str(approval) / "review"
+    as_one = [g for g in review.get("groups") or [] if g.get("together")]
+    if as_one:
+        # Its plates are by colour, each file apart (mqucifer/print-shop#531).
+        named = ", ".join(f"`{g['folder']}`" for g in as_one)
+        raise Refused(
+            f"{name}'s `done` declared files printed as one object ({named}): that group is "
+            "sliced as one object with several materials, and the pass can't do that yet (a "
+            "multi-material job is a backlog item, `slicer/orca.py`). The design is approved on "
+            "the bench; the print settings are a person's"
+        )
     groups: list[Group] = []
     for group in review.get("groups") or []:
         files: list[File] = []

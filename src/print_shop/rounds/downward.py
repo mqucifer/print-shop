@@ -450,8 +450,17 @@ def read(
             failed = str(exc)
     # Each file as laid, for reading files printed as one object together.
     meshes: dict[str, trimesh.Trimesh] = {}
-    declared = [{f: m for f, m in one.items() if f in mine} for one in together or []]
-    declared = [one for one in declared if len(one) > 1]
+    # A given file isn't printed: what's left of a declaration is still two materials or more,
+    # or it's no object of several materials, and its files are read alone.
+    printed = [({f: m for f, m in one.items() if f in mine}, one) for one in together or []]
+    declared = [one for one, _ in printed if len(set(one.values())) > 1]
+    lone = {
+        f: "`done` declares it printed as one object, but without the given files under "
+        "`references/`, which aren't printed, it's no object of two materials"
+        for one, whole in printed
+        if len(set(one.values())) < 2 and any(f.startswith("references/") for f in whole)
+        for f in one
+    }
     in_glass = {f for one in glass or [] for f in one.files()} if declared else set()
     left_out: dict[str, str] = {}
     for one in declared:
@@ -462,6 +471,8 @@ def read(
             elif name in copies and not failed and stl.is_file():
                 meshes.setdefault(name, trimesh.load_mesh(str(stl), force="mesh"))
     kept_with = companies(declared, laid, meshes, left_out) if declared else {}
+    for name, why in lone.items():
+        kept_with.setdefault(name, [Company(apart=why)])
     found = []
     for name in mine:
         if name in prints_from:
