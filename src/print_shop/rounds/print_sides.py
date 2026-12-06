@@ -30,6 +30,10 @@ from typing import Any
 
 from print_shop.rounds import paths
 
+#: The sides a run's part is laid on, square to an axis. `fit-bed` names a side off an axis by its
+#: normal, and it's read only there (mqucifer/print-shop#521).
+SQUARE = ("-z", "+z", "-x", "+x", "-y", "+y")
+
 AXES = ("x", "y", "z")
 #: A request line that leaves the side a part prints on to the refinement pass after approval:
 #: then `done` needn't name it, and the file prints as stored unless the pass says otherwise.
@@ -146,7 +150,7 @@ def against(parts: list[Layered], sides: dict[str, Fitted]) -> list[dict[str, An
     found = []
     for part in parts:
         fit = sides.get(part.file)
-        if fit is not None and fit.side[1:] != part.layers:
+        if fit is not None and (fit.side not in SQUARE or fit.side[1:] != part.layers):
             found.append(
                 {
                     "part": part.name,
@@ -164,6 +168,14 @@ def against_said(found: list[dict[str, Any]]) -> str:
     """The line a `load` reply leads with, where a part's `layers` disagree with `fit-bed`."""
     lines = []
     for one in found:
+        if one["fit_bed_side"] not in SQUARE:
+            lines.append(
+                f"`fit-bed` laid `{one['file']}` on a tilted face, {one['fit_bed_side']}, at call "
+                f"{one['fit_bed_call']}: a tilted side is read only by `fit-bed`, and `load` read "
+                f"the part {one['part']}'s layers along {one['layers']}, as `{one['assembly']}` "
+                "says, square, so its strain across them is read for that axis, not the face's."
+            )
+            continue
         lines.append(
             f"`load` read the part {one['part']} with its layers stacked along {one['layers']}, "
             f"as `{one['assembly']}` says, but `fit-bed` laid `{one['file']}` on its "

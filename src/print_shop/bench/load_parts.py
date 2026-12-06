@@ -384,20 +384,18 @@ class _Alone(load._Model):
         for one in self.planes_given:
             if one.part is not None and one.part != self.part.name:
                 continue
-            axis = AXES.index(one.axis)
             between = load.Faces(self.between)
-            faces = [
-                f for f in self.shape.Faces if load._flat(f, axis, one.at) and not between.has(f)
-            ]
+            found = load.held_faces(one, [self.part.name], [self.shape], between)
+            faces = [face for _, face in found]
             if not faces:
                 continue
             if one.how == "fixed":
                 self.fixed += faces
             else:
-                self.standing.setdefault(axis, []).extend(faces)
+                self.standing.setdefault(AXES.index(one.axis), []).extend(faces)
             self.held_parts.add(self.part.name)
             self.held_said.append(
-                f"{one.how} {'to' if one.how == 'fixed' else 'on'} {one.axis}={one.at:g}, "
+                f"{one.how} {'to' if one.how == 'fixed' else 'on'} {one.said()}, "
                 f"{len(faces)} face(s), {sum(f.Area for f in faces):.1f} mm²"
             )
         self.free = not self.fixed and not self.standing
