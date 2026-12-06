@@ -40,6 +40,7 @@ from print_shop.bench import colours as colours_module
 from print_shop.bench import host
 from print_shop.bench import overlap as overlap_module
 from print_shop.bench import usage as usage_module
+from print_shop.materials import material_name
 from print_shop.rounds import (
     after_action,
     assembled,
@@ -288,6 +289,9 @@ class State:
     # The latest frames and panes `done` or `ask` declared, for the kind's standing checks
     # (`standing.py`).
     glass: list[dict[str, Any]] | None = None
+    # The files the latest `done` declared printed as one object, each with its material, one
+    # entry an object: an ask reads its downward faces with them (mqucifer/print-shop#531).
+    together: list[dict[str, str]] = field(default_factory=list)
     # Each `needs` refused once they were settled, shown beside the next question.
     needs_refused: list[dict[str, Any]] = field(default_factory=list)
     # Who each of `notes` is from, in order: a run from before this has none, and its notes were
@@ -4834,6 +4838,13 @@ class Run:
         if unnamed:
             reply = self._no_bed_side_refused(unnamed, shaped)
             return Judged("done", "failed", reply, "no_bed_side")
+        # Files printed as one object lie on one side, and none is of `glass`
+        # (mqucifer/print-shop#531).
+        together_wrong = _together_wrong(groups, on_bed, shaped)
+        if together_wrong:
+            return Judged("done", "failed", together_wrong, "not_together")
+        together = [g["together"] for g in groups if g.get("together")]
+        self.state.together = together
         # Each fault named to fix first has the way taken said, before anything runs: the next
         # stop shows it beside the fault (mqucifer/print-shop#175).
         ways_wrong = self._ways_taken("done", args.get("ways"))
@@ -4939,7 +4950,7 @@ class Run:
                 self._stood(one, "done", judged)
             # Each file's downward faces as it lies on the bed, beside `thin`
             # (mqucifer/print-shop#147).
-            faces = self._downward(part, judged, folder / "standing", on_bed)
+            faces = self._downward(part, judged, folder / "standing", on_bed, together)
             for one in faces:
                 self._stood(one, "done", judged)
             # An assembly run that made nothing has no printed files to read together. A flush
@@ -5379,11 +5390,18 @@ class Run:
         return glass_checks.curves(self.box, files, where, kept, asides)
 
     def _downward(
-        self, files: list[str], where: Path, kept: Path, on_bed: dict[str, str] | None = None
+        self,
+        files: list[str],
+        where: Path,
+        kept: Path,
+        on_bed: dict[str, str] | None = None,
+        together: list[dict[str, str]] | None = None,
     ) -> list[judge.Standing]:
         """Each printed file's downward faces, as it lies on the side its bed need or `on_bed`
         names, by the print loop's own overhang reading (`downward.py`,
-        mqucifer/print-shop#147). A run from before the request's form carries on as it began."""
+        mqucifer/print-shop#147), the files `together` declares printed as one object read
+        together (mqucifer/print-shop#531). A run from before the request's form carries on as
+        it began."""
         if self.toolset.legacy:
             return []
         wanted = self._needs_now()
@@ -5410,6 +5428,7 @@ class Run:
             plain,
             glass_checks.load(self.state.glass),
             {name: said for name, (_, said) in laid.items()},
+            together,
         )
 
     def _no_bed_side(
@@ -5656,6 +5675,7 @@ class Run:
                 "name",
                 "files",
                 "about",
+                "together",
             }:
                 return Judged("done", "failed", shape, "not_a_group")
             name, files = str(entry["name"]), entry["files"]
@@ -5673,7 +5693,17 @@ class Run:
             if outside:
                 reply = f"The group `{name}` names `{outside[0]}`, which isn't in `part`. {shape}"
                 return Judged("done", "failed", reply, "not_a_group")
-            groups.append({"name": name, "about": str(entry.get("about") or ""), "files": files})
+            together = _together(entry.get("together"), name, files)
+            if isinstance(together, str):
+                return Judged("done", "failed", f"{together} {TOGETHER_SHAPE}", "not_together")
+            groups.append(
+                {
+                    "name": name,
+                    "about": str(entry.get("about") or ""),
+                    "files": files,
+                    **({"together": together} if together else {}),
+                }
+            )
         return groups
 
     def _assembly_run_by(self) -> str | None:
@@ -6482,7 +6512,8 @@ class Run:
         # Nor is a given file read for printing (mqucifer/print-shop#365): a need still reads it.
         given_drawn = [f for f in of_part if unprintable.given(f)]
         to_print = [f for f in of_part if f not in given_drawn]
-        standing = self._standing_at_ask(to_print, declared) if of_part else []
+        rows = [list(one["files"]) for one in named]
+        standing = self._standing_at_ask(to_print, declared, rows) if of_part else []
         self.state.draft = {
             "question": question,
             "need": need,
@@ -6864,7 +6895,10 @@ class Run:
         return found
 
     def _standing_at_ask(
-        self, files: list[str], glass: list[glass_checks.Glass] | None = None
+        self,
+        files: list[str],
+        glass: list[glass_checks.Glass] | None = None,
+        rows: list[list[str]] | None = None,
     ) -> list[judge.Standing]:
         """What an ask shows, read as it stands: each settled need's own check, and `thin` on each
         file. On `cup-1` a question said a pane was split in two where `capture` read one, and no
@@ -6902,7 +6936,14 @@ class Run:
                 self.box, on_sheet, scratch, scratch / ".kept", ran, self.state.glass_lips
             )
             found += self._curves(files, scratch, scratch / ".kept")
-            found += self._downward(files, scratch, scratch / ".kept")
+            # The latest `done`'s objects of several files, each where one row draws them all
+            # (mqucifer/print-shop#531).
+            together = [
+                one
+                for one in self.state.together
+                if any(set(one) <= set(row) for row in rows or [])
+            ]
+            found += self._downward(files, scratch, scratch / ".kept", together=together)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         return found
@@ -7869,6 +7910,65 @@ def _close_problem(given: Any) -> tuple[str, str] | None:
         if float(numbers[3]) <= 0:
             return "not_a_close", f"`{one}` reaches over nothing: R is more than 0. {shape}."
     return None
+
+
+#: What a group's `together` is, said with each refusal of one (mqucifer/print-shop#531).
+TOGETHER_SHAPE = (
+    'A group\'s `together` names files of its `files` printed as one object in one job, each with '
+    'its material: {"core.step": "PETG", "cap.step": "TPU"}, two files or more, of two materials '
+    "or more, lying on one side and touching where they sit, none of them a file of `glass`. A "
+    "face of one is then read as carried where another lies right under it, within a layer. Leave "
+    "it out where they print apart."
+)
+
+
+def _together(given: Any, group: str, files: list[str]) -> dict[str, str] | str:
+    """A group's files printed as one object, each with its material, as `done` gives them, or
+    what's wrong with it (mqucifer/print-shop#531). Parts of one material printed as one are
+    drawn as one file, as `load` holds a bonded pair to two materials
+    (mqucifer/print-shop#524): a declaration of one material, or of one file, can't be true."""
+    if given is None:
+        return {}
+    if not isinstance(given, dict) or not all(
+        isinstance(f, str) and isinstance(m, str) and m.strip() for f, m in given.items()
+    ):
+        return f"The group `{group}`'s `together` isn't files with their materials."
+    outside = [f for f in given if f not in files]
+    if outside:
+        return f"The group `{group}`'s `together` names `{outside[0]}`, which isn't in its `files`."
+    found = {f: material_name(m) for f, m in given.items()}
+    if len(found) < 2:
+        return f"The group `{group}`'s `together` names one file: one object is two files or more."
+    if len(set(found.values())) < 2:
+        return (
+            f"The group `{group}`'s `together` is all {next(iter(found.values()))}: parts of one "
+            "material printed as one are drawn as one file."
+        )
+    return found
+
+
+def _together_wrong(
+    groups: list[dict[str, Any]], laid: dict[str, str], glass: list[glass_checks.Glass]
+) -> str:
+    """A `together` that can't be true of the part as `done` gives it, said, or nothing: a file
+    of `glass` in it, or its files on two sides (mqucifer/print-shop#531)."""
+    in_glass = {f for one in glass for f in one.files()}
+    for group in groups:
+        together = group.get("together") or {}
+        framed = [f for f in together if f in in_glass]
+        if framed:
+            return (
+                f"The group `{group['name']}`'s `together` names `{framed[0]}`, a file of "
+                f"`glass`, which is read as its frame and panes are. {TOGETHER_SHAPE}"
+            )
+        sides = {f: laid.get(f, "-z") for f in together}
+        if len(set(sides.values())) > 1:
+            said = ", ".join(f"`{f}` on {side}" for f, side in sides.items())
+            return (
+                f"The group `{group['name']}`'s `together` lies on more than one side ({said}): "
+                f"one object is laid on one. {TOGETHER_SHAPE}"
+            )
+    return ""
 
 
 def _on_bed(given: Any, part: list[str]) -> dict[str, str] | str:

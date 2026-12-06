@@ -23,7 +23,7 @@ from print_shop.setup.outline import Outlines, lengths
 
 __all__ = [
     "FLARE_MM", "Feature", "Overhang", "measure", "overhang_places", "overhang_to_support",
-    "resting_on",
+    "resting_on", "touching",
 ]
 
 #: A face this far from vertical, facing down, needs support (Orca's own
@@ -149,7 +149,9 @@ def _footprint(mesh: trimesh.Trimesh) -> tuple[float, float]:
 
 
 def overhang_to_support(
-    mesh: trimesh.Trimesh, beneath: trimesh.Trimesh | None = None
+    mesh: trimesh.Trimesh,
+    beneath: trimesh.Trimesh | None = None,
+    together: trimesh.Trimesh | None = None,
 ) -> tuple[float, float]:
     """What of a seated mesh, as it lies, would need support, and the round or chamfer rising
     from the plate that's left out of it (`FLARE_MM`), in mm2: the orientation step's overhang
@@ -158,11 +160,21 @@ def overhang_to_support(
     `beneath` is what else stands under the mesh when its faces are printed, in the mesh's own
     coordinates, such as the panes put in a frame at its pause: a face with it right under
     is carried, as one with the part's own material under it is (mqucifer/print-shop#153).
-    None of `beneath`'s own faces is read."""
-    rising = _from_the_plate(mesh)
+    None of `beneath`'s own faces is read.
+
+    `together` is the other files printed with it as one, where they sit, laid as it's laid
+    (mqucifer/print-shop#531): the plate is then under the lowest of them all, and a point the
+    mesh alone doesn't carry is carried where one of them lies right under it, within a layer
+    (`_carried`). Nothing else changes: a face over nothing in any of them reads as it would
+    alone. None of `together`'s own faces is read."""
+    plate = _plate(mesh, together)
+    rising = _from_the_plate(mesh, plate)
     # Read once, with the round in, and it's then left out: whether a point overhangs doesn't
     # depend on which other faces are read (mqucifer/print-shop#235).
-    found = [(p.key, p.areas, rising[p.face]) for p in _over(mesh, _downward(mesh), beneath)]
+    found = [
+        (p.key, p.areas, rising[p.face])
+        for p in _over(mesh, _downward(mesh, plate), beneath, together, plate)
+    ]
     if not found:
         return 0.0, 0.0
     areas, aside = _in_order([f[0] for f in found], [f[1] for f in found], [f[2] for f in found])
@@ -189,13 +201,15 @@ _APART_MM = 1.0
 
 
 def overhang_places(
-    mesh: trimesh.Trimesh, beneath: trimesh.Trimesh | None = None
+    mesh: trimesh.Trimesh,
+    beneath: trimesh.Trimesh | None = None,
+    together: trimesh.Trimesh | None = None,
 ) -> tuple[Overhang, ...]:
     """Where a seated mesh, as it lies, would need support: `overhang_to_support`'s own area,
     by the same reading, as each stretch of height it's in, lowest first. For a design run's
     stops, which show a person where a part that prints without supports has downward faces
     (mqucifer/print-shop#147)."""
-    found = _overhanging(mesh, beneath=beneath)
+    found = _overhanging(mesh, beneath=beneath, together=together)
     if found is None:
         return ()
     points, areas, read, flat = found
@@ -217,11 +231,19 @@ def overhang_places(
     return tuple(places)
 
 
-def _from_the_plate(mesh: trimesh.Trimesh) -> np.ndarray:
+def _plate(mesh: trimesh.Trimesh, together: trimesh.Trimesh | None = None) -> float:
+    """The plate's height in the mesh's coordinates: under its lowest point, or under the lowest
+    of the files printed with it as one."""
+    low = float(mesh.bounds[0][2])
+    return low if together is None else min(low, float(together.bounds[0][2]))
+
+
+def _from_the_plate(mesh: trimesh.Trimesh, plate: float | None = None) -> np.ndarray:
     """Each face that's part of a round or chamfer rising from the plate: a downward face reached
     from the plate through downward faces, none of them higher than `FLARE_MM`. A flat one joins
-    only in the first layer: a ceiling reached through a chamfer is still a ceiling."""
-    z = mesh.triangles[:, :, 2] - mesh.bounds[0][2]
+    only in the first layer: a ceiling reached through a chamfer is still a ceiling. The plate is
+    under the mesh's lowest point unless `plate` says where."""
+    z = mesh.triangles[:, :, 2] - (_plate(mesh) if plate is None else plate)
     nz = mesh.face_normals[:, 2]
     flat = nz < -_FLAT
     low = (nz < -1e-6) & (z.max(axis=1) <= FLARE_MM) & (~flat | (z.max(axis=1) <= _FIRST_LAYER_MM))
@@ -285,26 +307,36 @@ def _overhang(mesh: trimesh.Trimesh) -> tuple[float, float, float]:
 
 
 def _overhanging(
-    mesh: trimesh.Trimesh, beneath: trimesh.Trimesh | None = None
+    mesh: trimesh.Trimesh,
+    beneath: trimesh.Trimesh | None = None,
+    together: trimesh.Trimesh | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Each point of a seated mesh that overhangs, as `_overhang` reads it: where it is, in
     the mesh's own coordinates, the area it stands for, its slope in degrees past vertical, and
     whether it's on a flat face deeper than the slope is read over. None where nothing does."""
-    rising = _from_the_plate(mesh)
+    plate = _plate(mesh, together)
+    rising = _from_the_plate(mesh, plate)
     found = [(p.key, p.at, p.areas, *p.slope_and_flat())
-             for p in _over(mesh, _downward(mesh) & ~rising, beneath)]
+             for p in _over(mesh, _downward(mesh, plate) & ~rising, beneath, together, plate)]
     if not found:
         return None
     at, areas, read, flat = _in_order(
         [f[0] for f in found], *([f[n] for f in found] for n in range(1, 5))
     )
-    return at + mesh.bounds[0], areas, read, flat
+    return at + _corner(mesh, plate), areas, read, flat
 
 
-def _downward(mesh: trimesh.Trimesh) -> np.ndarray:
+def _corner(mesh: trimesh.Trimesh, plate: float) -> np.ndarray:
+    """The corner a mesh is read from: its lowest in x and y, and the plate in z."""
+    lo = np.array(mesh.bounds[0], dtype=float)
+    lo[2] = plate
+    return lo
+
+
+def _downward(mesh: trimesh.Trimesh, plate: float | None = None) -> np.ndarray:
     """Each face that could overhang: facing down past the threshold, and not wholly in the
     first layer, on the plate."""
-    top = mesh.triangles[:, :, 2].max(axis=1) - mesh.bounds[0][2]
+    top = mesh.triangles[:, :, 2].max(axis=1) - (_plate(mesh) if plate is None else plate)
     # An angle from vertical is the arcsine of how far the normal points down: a cosine of the
     # threshold is the same only at 45 degrees exactly.
     down: np.ndarray = (mesh.face_normals[:, 2] < -np.sin(np.radians(_PAST_DEG))) & (
@@ -335,15 +367,19 @@ class _Points:
 
 
 def _over(
-    mesh: trimesh.Trimesh, faces: np.ndarray, beneath: trimesh.Trimesh | None = None
+    mesh: trimesh.Trimesh,
+    faces: np.ndarray,
+    beneath: trimesh.Trimesh | None = None,
+    together: trimesh.Trimesh | None = None,
+    plate: float | None = None,
 ) -> Iterator[_Points]:
     """The points on `faces` that overhang, some at a time, so that a wide ceiling's millions
     are never all held with their triangles (mqucifer/print-shop#235). `_in_order` puts what's
-    kept of them back in the halving's order."""
+    kept of them back in the halving's order. A point `together` carries doesn't (`_carried`)."""
     chosen = np.flatnonzero(faces)
     if not len(chosen):
         return
-    lo = mesh.bounds[0]
+    lo = _corner(mesh, _plate(mesh) if plate is None else plate)
     normals = mesh.face_normals
     seated = mesh.copy()
     if beneath is not None:
@@ -355,6 +391,9 @@ def _over(
         )
     seated.apply_translation(-lo)
     outlines = Outlines(seated)
+    others = None
+    if together is not None:
+        others = Outlines(together.copy().apply_translation(-lo))
     for triangles, index, key in _bisect(np.array(mesh.triangles[chosen] - lo), _SAMPLE_MM):
         points = (triangles[:, 0] + triangles[:, 1] + triangles[:, 2]) / 3.0
         keep = points[:, 2] > _FIRST_LAYER_MM
@@ -371,9 +410,62 @@ def _over(
         probe = np.maximum(points[:, 2] - _ENVELOPE_MM, _FIRST_LAYER_MM / 2)
         slope = np.degrees(np.arctan2(outlines.reach(points, probe), _ENVELOPE_MM))
         over = slope > _PAST_DEG
+        if others is not None and over.any():
+            over[over] = ~_carried(others, points[over])
         if over.any():
             yield _Points(key=key[over], at=points[over], areas=areas[over], face=face[over],
                           down=-normals[face[over], 2], slope=slope[over], outlines=outlines)
+
+
+def _carried(others: Outlines, points: np.ndarray) -> np.ndarray:
+    """Which points the files printed with a mesh carry (mqucifer/print-shop#531): one of them
+    lies right under the point within a layer, its outline a layer down reaching it at
+    `_OVERHANG_DEG` or steeper. A layer, not the two the slope is read over: a face over a gap
+    to the other file is over air, however near it is. Below the first layer is the plate, read
+    at the first layer's middle as `_over` reads it."""
+    probe = np.maximum(points[:, 2] - _FIRST_LAYER_MM, _FIRST_LAYER_MM / 2)
+    slope = np.degrees(np.arctan2(others.reach(points, probe), _FIRST_LAYER_MM))
+    carried: np.ndarray = slope <= _PAST_DEG
+    return carried
+
+
+#: Two files this near each other, in mm, a layer, touch: they're printed as one where they sit.
+_TOUCHING_MM = _FIRST_LAYER_MM
+
+
+def touching(a: trimesh.Trimesh, b: trimesh.Trimesh) -> bool:
+    """Whether two meshes, as they lie, touch: some point of either's surface within a layer of
+    the other, beside it, above it or under it (mqucifer/print-shop#531). Each surface is read
+    at points `_SAMPLE_MM` apart at most, near the other's box."""
+    near = _TOUCHING_MM
+    a_lo, a_hi = a.bounds
+    b_lo, b_hi = b.bounds
+    if np.any(a_lo > b_hi + near) or np.any(b_lo > a_hi + near):
+        return False
+    return _reaches(a, b) or _reaches(b, a)
+
+
+def _reaches(one: trimesh.Trimesh, other: trimesh.Trimesh) -> bool:
+    """Whether a point of `one`'s surface is within a layer of `other`, read against its outline
+    at the point's height and a layer above and below."""
+    near = _TOUCHING_MM
+    lo, hi = other.bounds[0] - near, other.bounds[1] + near
+    triangles = np.array(one.triangles)
+    boxed = np.all(triangles.max(axis=1) >= lo, axis=1) & np.all(
+        triangles.min(axis=1) <= hi, axis=1
+    )
+    if not boxed.any():
+        return False
+    outlines = Outlines(other)
+    for pieces, _, _ in _bisect(triangles[boxed], _SAMPLE_MM):
+        points = np.concatenate([pieces.reshape(-1, 3), pieces.mean(axis=1)])
+        points = points[np.all((points >= lo) & (points <= hi), axis=1)]
+        if not len(points):
+            continue
+        for dz in (0.0, -near, near):
+            if (outlines.reach(points, points[:, 2] + dz) <= near).any():
+                return True
+    return False
 
 
 def _bisect(

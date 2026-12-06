@@ -37,6 +37,18 @@ prints the other way up. So a flush frame's pane is read as it prints: its laid 
 file's, said as such, so no file goes unread; and the frame is read with its panes in place as
 any frame is.
 
+**Files printed as one object are read together** (mqucifer/print-shop#531). A part of two
+materials printed in one job is sent as two files, placed where they sit, and the slicer takes
+them as one object: a PETG core with a TPU cap over its end, standing on that end, has its end
+face resting on the cap a few layers up. Read alone, that face looks down at nothing. So where
+`done` declares files of a group `together`, each with its material, those that lie on one side
+and touch, within a layer, are laid as one, the plate under the lowest of them: a face of one
+counts as carried where another lies right under it, within a layer, and every other face reads
+as it would alone. Each is still said by file, with what it reads alone. A declared file that
+touches none of the others, or lies on another side, is read alone, and says why. Nothing is
+read together that isn't declared: the print loop arranges a group's files apart, and doesn't
+yet print such a group as one object.
+
 **What it holds.** It's a reading, shown beside `thin` at each stop, for every file. Where the
 request, or a need on the file, says it prints with no supports, any area to support is a check
 that doesn't pass: at `done` the round isn't met, and at an `ask` it's listed with the checks that
@@ -49,6 +61,7 @@ import json
 import re
 import shutil
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +204,17 @@ def _point(p: list[float]) -> str:
     return "(" + ", ".join(f"{v:g}" for v in p) + ")"
 
 
+@dataclass(frozen=True)
+class Company:
+    """The files a file is printed with as one object, where they sit and laid as it's laid, as
+    one mesh (`together`, with their names in `files`); or, with no mesh, why a file declared so
+    is read alone (`apart`)."""
+
+    files: tuple[str, ...] = ()
+    together: trimesh.Trimesh | None = None
+    apart: str = ""
+
+
 def reading(
     name: str,
     side: str,
@@ -199,12 +223,16 @@ def reading(
     panes: trimesh.Trimesh | None = None,
     pane_count: int = 0,
     whence: str = "",
+    company: Company | None = None,
 ) -> judge.Standing:
     """One file's downward faces, from its mesh as it lies on the bed. `panes` are a frame's
     panes where they sit in it, turned as the frame is: they're in place from the pause up, so
-    a lip that prints over one isn't a ceiling over air (mqucifer/print-shop#153)."""
-    area, flare = features.overhang_to_support(mesh, panes)
-    bare = features.overhang_to_support(mesh)[0] if panes is not None else area
+    a lip that prints over one isn't a ceiling over air (mqucifer/print-shop#153). `company` is
+    the files it's printed with as one object, where they sit (mqucifer/print-shop#531)."""
+    together = company.together if company is not None else None
+    area, flare = features.overhang_to_support(mesh, panes, together)
+    alone = panes is not None or together is not None
+    bare = features.overhang_to_support(mesh)[0] if alone else area
     places: list[dict[str, Any]] = [
         {
             "area_mm2": round(p.area_mm2, 2),
@@ -212,7 +240,7 @@ def reading(
             "flat_mm2": round(p.flat_mm2, 2),
             "steepest_deg": round(p.steepest_deg, 1),
         }
-        for p in features.overhang_places(mesh, panes)
+        for p in features.overhang_places(mesh, panes, together)
     ]
     numbers: dict[str, Any] = {
         "side": side,
@@ -231,6 +259,18 @@ def reading(
         )
         if bare - area >= LEAST_MM2:
             lying += f" ({bare - area:.1f} mm² of lip prints over them, and isn't over air)"
+    if company is not None and together is not None:
+        named = ", ".join(f"`{f}`" for f in company.files)
+        numbers["printed_with"] = list(company.files)
+        numbers["alone_mm2"] = round(bare, 2)
+        lying += (
+            f", printed as one object with {named} where they sit, as `done`'s `together` "
+            "declares, the plate under the lowest of them: a face with one of them right under "
+            f"it, within a layer, is carried. Alone it reads {bare:.1f} mm² to support"
+        )
+    elif company is not None and company.apart:
+        numbers["read_alone"] = company.apart
+        lying += f", read alone: {company.apart}"
     rising = (
         f" A round or chamfer rising from the plate, {flare:.1f} mm², is carried by the layers "
         "under it and isn't counted."
@@ -269,6 +309,62 @@ def _command(name: str, side: str) -> str:
     return f"downward faces of {name}, on its {side} side"
 
 
+def companies(
+    together: list[dict[str, str]],
+    laid: dict[str, str],
+    meshes: dict[str, trimesh.Trimesh],
+    left_out: dict[str, str],
+) -> dict[str, list[Company]]:
+    """For each file a `together` declaration names, the company it's read with in each
+    declaration: the others of it that lie on its side and touch it, within a layer, as one
+    mesh, joined through each other. A file of a declaration that touches none of the others,
+    or lies on a side none of them does, is read alone, and its company says why. `meshes` are
+    the files as laid; `left_out` the files never read together, with why (a frame or a pane of
+    `glass`, or a file that couldn't be read)."""
+    found: dict[str, list[Company]] = {}
+    for declared in together:
+        names = list(declared)
+        for name in names:
+            if name in left_out:
+                found.setdefault(name, []).append(Company(apart=left_out[name]))
+        read = [n for n in names if n not in left_out and n in meshes]
+        # Joined face to face, by who touches whom, on one side.
+        root = {n: n for n in read}
+        for k, a in enumerate(read):
+            for b in read[k + 1 :]:
+                same = laid.get(a, "-z") == laid.get(b, "-z")
+                if (
+                    same
+                    and _root(root, a) != _root(root, b)
+                    and features.touching(meshes[a], meshes[b])
+                ):
+                    root[_root(root, a)] = _root(root, b)
+        for name in read:
+            others = [n for n in read if n != name and _root(root, n) == _root(root, name)]
+            if others:
+                joined = _joined([meshes[n] for n in others])
+                found.setdefault(name, []).append(Company(tuple(others), joined))
+                continue
+            rest = ", ".join(f"`{n}`" for n in names if n != name)
+            sides = {laid.get(n, "-z") for n in read}
+            why = (
+                f"`done` declares it printed as one object with {rest}, but none of them lies "
+                f"on its {laid.get(name, '-z')} side and touches it, within a layer"
+                if len(sides) > 1
+                else f"`done` declares it printed as one object with {rest}, but it touches "
+                "none of them, within a layer, where they sit"
+            )
+            found.setdefault(name, []).append(Company(apart=why))
+    return found
+
+
+def _root(root: dict[str, str], name: str) -> str:
+    """The file a file's joined to, by union-find."""
+    while root[name] != name:
+        name = root[name]
+    return name
+
+
 def _unread(name: str, side: str, why: str) -> judge.Standing:
     return judge.Standing(
         DOWNWARD, name, _command(name, side), False, True, "", f"it couldn't be read: {why}"
@@ -284,10 +380,16 @@ def read(
     no_supports: dict[str, str] | None = None,
     glass: list[Any] | None = None,
     whence: dict[str, str] | None = None,
+    together: list[dict[str, str]] | None = None,
 ) -> list[judge.Standing]:
     """Each printed file's downward faces: laid on its side and meshed by the bench, in a
     container, then read here by the print loop's own function. A given file under `references/`
     isn't printed, so it isn't read.
+
+    `together` is the files `done` declares printed as one object, each with its material
+    (mqucifer/print-shop#531): those that lie on one side and touch, within a layer, are read
+    together (`companies`). A file in more than one such object is said by the one that leaves
+    the most to support.
 
     `glass` is the frames and panes as declared (`standing.Glass`). A frame that lies flat, on
     its -z or +z side, is read with its panes in place, each turned as the frame is: its top
@@ -346,6 +448,20 @@ def read(
             answer = answered(ran, MARK, scratch).get("files") or {}
         except Unanswered as exc:
             failed = str(exc)
+    # Each file as laid, for reading files printed as one object together.
+    meshes: dict[str, trimesh.Trimesh] = {}
+    declared = [{f: m for f, m in one.items() if f in mine} for one in together or []]
+    declared = [one for one in declared if len(one) > 1]
+    in_glass = {f for one in glass or [] for f in one.files()} if declared else set()
+    left_out: dict[str, str] = {}
+    for one in declared:
+        for name in one:
+            stl = scratch / str(answer.get(copies.get(name, ""), {}).get("stl") or "")
+            if name in in_glass:
+                left_out[name] = "it's a file of `glass`, read as its frame and panes are"
+            elif name in copies and not failed and stl.is_file():
+                meshes.setdefault(name, trimesh.load_mesh(str(stl), force="mesh"))
+    kept_with = companies(declared, laid, meshes, left_out) if declared else {}
     found = []
     for name in mine:
         if name in prints_from:
@@ -367,13 +483,17 @@ def read(
             missing = f"the bench's answer names a mesh, {stl.name}, that isn't there"
             found.append(_unread(name, side, missing))
         else:
-            mesh = trimesh.load_mesh(str(stl), force="mesh")
+            mesh = meshes.get(name) or trimesh.load_mesh(str(stl), force="mesh")
             said = (no_supports or {}).get(name, "")
             panes = _panes(scratch, answer, pane_copies.get(name, []))
             why = (whence or {}).get(name, "")
             if name in framed and panes is not None:
                 count = framed[name].count()
                 found.append(reading(name, side, mesh, said, panes, count, why))
+            elif name in kept_with:
+                ways = [reading(name, side, mesh, said, whence=why, company=c)
+                        for c in kept_with[name]]
+                found.append(max(ways, key=lambda one: one.numbers["to_support_mm2"]))
             else:
                 found.append(reading(name, side, mesh, said, whence=why))
     by_name = {one.file: one for one in found}
@@ -406,6 +526,11 @@ def _panes(scratch: Path, answer: dict[str, Any], copies: list[str]) -> trimesh.
         meshes.append(trimesh.load_mesh(str(stl), force="mesh"))
     if not meshes:
         return None
+    return _joined(meshes)
+
+
+def _joined(meshes: list[trimesh.Trimesh]) -> trimesh.Trimesh:
+    """Several meshes as one, each where it is."""
     offsets = np.cumsum([0, *[len(m.vertices) for m in meshes[:-1]]])
     return trimesh.Trimesh(
         np.vstack([m.vertices for m in meshes]),
