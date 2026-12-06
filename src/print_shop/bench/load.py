@@ -87,7 +87,10 @@ mqucifer/print-shop#346). Anything `load` can't read is `NO ANSWER`, naming the 
 part or the joint, where it stopped. CalculiX runs on one thread, as gmsh does, and each mesh's
 and solve's files are deleted from the container's /tmp, which is memory, once read. Where the
 solve still meets the container's memory, the reply says so from the container's own count, and
-what of the mesh is finer than --mesh asks.
+what of the mesh is finer than --mesh asks, what sizes it there and the ways out; a place off the
+surface is refused before any mesh, and elements without six mid-side nodes of their own as soon
+as the mesh is made, naming the faces nearest them (`load_where.py`, mqucifer/print-shop#515 and
+mqucifer/print-shop#518).
 
 **Second methods.** The whole solve again on a mesh half as coarse again: each figure that's
 judged, on both. The held faces' reaction, which CalculiX prints, against the weight put on. And
@@ -158,6 +161,7 @@ from . import (
     infill,
     load_dovetail,
     load_through,
+    load_where,
     progress,
     way_in,
     wedges,
@@ -1571,6 +1575,15 @@ class _Model:
                     raise self._unparted_read(unparted) from unparted
         # The mesh's size, said as a step, so a container stopped past here says it.
         made = f"a mesh of {fem.VolumeCount} elements and {fem.NodeCount} nodes"
+        # Each element's ten nodes, in FreeCAD's order, checked as soon as the mesh is made
+        # (mqucifer/print-shop#518): the same check `_wired` makes once it's solved, on the same
+        # mesh, which no solve can change, so a mesh it refuses is refused before CalculiX.
+        with step(f"checking each element's mid-side nodes, before anything is solved, {made}"):
+            order = sorted(self.nodes)
+            self._wiring_checked(
+                {n: i for i, n in enumerate(order)}, np.array([self.nodes[n] for n in order]),
+                before=True,
+            )  # fmt: skip
         if self.cores:
             with step(f"reading each element of the printed parts by their layers, {made}"):
                 classifying = time.time()
@@ -1893,10 +1906,14 @@ class _Model:
         refused = getattr(tools, "memory", None)
         if refused is not None:
             need, left, high = refused
+            reached = load_where.gmsh_reached(getattr(tools, "said", None))
             _model_unread(
                 self,
                 f"gmsh meshed the joined parts at a mesh of at most {self.size:g} mm"
-                f"{STRAIGHT if self.straight else ''}, and its mesh takes about "
+                f"{STRAIGHT if self.straight else ''}"
+                + (f" ({reached.removeprefix('gmsh had made ')})"
+                   if reached.startswith("gmsh had made ") else "")
+                + f", and its mesh takes about "
                 f"{need / 2**30:.2f} GiB read back, where the container's memory has "
                 f"{max(left, 0) / 2**30:.2f} GiB left, by its own count: so it isn't read back"
                 + (", as held high, where a lower bound can follow, it may not fit"
@@ -1907,12 +1924,15 @@ class _Model:
         full = memory_met(kills)
         if full is None:
             return
+        # How far gmsh got, in its own words, where it said (mqucifer/print-shop#518).
+        reached = load_where.gmsh_reached(getattr(tools, "said", None))
         _model_unread(
             self,
             f"gmsh made no mesh of the joined parts at a mesh of at most {self.size:g} mm"
             f"{STRAIGHT if self.straight else ''}: it met the container's memory, "
             f"{full / 2**30:g} GiB, meshing them, and the kernel stopped it there, as the "
             "container's own count of what it stopped for memory says"
+            + (f"; {reached} by then" if reached else "")
         )
 
     def _gmsh(self, gmsh_tools: Any, mesh: Any, sizes: str) -> Any:
@@ -2539,34 +2559,79 @@ class _Model:
         it can't be read, nothing is read from it."""
         if self._wiring is not None:
             return self._wiring
+        self._wiring = self._wiring_checked(self.row, self.points)
+        return self._wiring
+
+    def _wiring_checked(self, row: dict[int, int], points: np.ndarray, before: bool = False
+                        ) -> np.ndarray:  # fmt: skip
+        """Each element's nodes as rows of `points`, by `row`, checked (`misordered`): `_wired`'s
+        check, made once the mesh is solved, and as soon as it's made, `before` anything is
+        solved (mqucifer/print-shop#518). Where it fails, the reply names the faces nearest the
+        elements it fails on (`_wrong_where`)."""
         given = [self.fem.getElementNodes(e) for e in self.fem.Volumes]
-        corners = np.array([[self.row[n] for n in nodes[:4]] for nodes in given])
+        corners = np.array([[row[n] for n in nodes[:4]] for nodes in given])
         short = [k for k, nodes in enumerate(given) if len(nodes) != 4 + len(MIDS)]
         if short:
             raise NoAnswer(
                 f"the mesh's elements can't be read in their order: {len(short)} element(s) "
-                f"of {self._parts_of(corners, short)} haven't ten nodes, at a mesh of at most "
-                f"{self.size:g} mm{STRAIGHT if self.straight else ''}, so no force on a joint is "
-                "read from them, and nothing is read"
+                f"of {self._parts_of(corners, short, row, points)} haven't ten nodes, at a mesh "
+                f"of at most {self.size:g} mm{STRAIGHT if self.straight else ''}, so no force on "
+                "a joint is read from them, and nothing is read"
+                + self._wrong_where(corners, short, points, before)
             )
-        wired = np.array([[self.row[n] for n in nodes] for nodes in given])
-        wrong = np.flatnonzero(misordered(wired, self.points))
+        wired = np.array([[row[n] for n in nodes] for nodes in given])
+        wrong = np.flatnonzero(misordered(wired, points))
         if wrong.size:
             raise NoAnswer(
                 f"the mesh's elements can't be read in FreeCAD's order: {wrong.size} "
-                f"element(s) of {self._parts_of(corners, wrong)} haven't six mid-side nodes of "
-                "their own, each on its own side, at a mesh of at most "
+                f"element(s) of {self._parts_of(corners, wrong, row, points)} haven't six "
+                "mid-side nodes of their own, each on its own side, at a mesh of at most "
                 f"{self.size:g} mm{STRAIGHT if self.straight else ''}, so no force on a joint is "
                 "read from them, and nothing is read"
+                + self._wrong_where(corners, wrong, points, before)
             )
-        self._wiring = wired
         return wired
 
-    def _parts_of(self, corners: np.ndarray, elements: Any) -> str:
+    def _wrong_where(self, corners: np.ndarray, wrong: Any, points: np.ndarray, before: bool
+                     ) -> str:  # fmt: skip
+        """Where a mesh's wrong elements are, in words (`load_where.wrong_said`,
+        mqucifer/print-shop#518): the face of the joined parts nearest each of at most
+        `load_where.LOOKED` of them, spread over them, each face's parts, kind and a point on
+        it; kept for the read's steps (`wrong_where`). Placing them is only words: where it
+        fails, nothing more is said, and the refusal stands as it is."""
+        numbers = load_where.spread_over([int(k) for k in wrong])
+        try:
+            with progress.step(f"finding the faces nearest {len(numbers)} of the mesh's "
+                               f"{len(wrong)} wrong element(s)"):  # fmt: skip
+                middles = points[corners[numbers]].mean(axis=1)
+                faces = self.whole.Faces
+                found: dict[int, dict[str, Any]] = {}
+                for index, _, at in load_where.faces_near(middles, faces, self.size):
+                    one = found.get(index)
+                    if one is None:
+                        face = faces[index]
+                        radius = getattr(face.Surface, "Radius", None)
+                        one = found[index] = {
+                            "face": index + 1, "kind": close_faces.kind_of(face),
+                            "radius_mm": round(float(radius), 3) if radius else None,
+                            "parts": self._owners(face), "at": _list(at, 3), "elements": 0,
+                        }  # fmt: skip
+                    one["elements"] += 1
+        except Exception:  # noqa: BLE001 - placing them is only words: the refusal stands
+            return ""
+        finally:
+            forget()
+        self.wrong_where = sorted(found.values(), key=lambda f: -int(f["elements"]))
+        return load_where.wrong_said(list(found.values()), len(wrong), len(numbers), before)
+
+    def _parts_of(self, corners: np.ndarray, elements: Any, row: dict[int, int] | None = None,
+                  points: np.ndarray | None = None) -> str:  # fmt: skip
         """The parts some of the mesh's elements are in, named: each part is what's reached from
         one of its elements without crossing a joint (`_owned`), which takes each element's
-        corners alone, so it's told whatever its mid-side nodes are."""
-        owned = self._owned(corners, self.row, self.points)
+        corners alone, so it's told whatever its mid-side nodes are. Each node's row and the
+        points are the solve's, unless given."""
+        owned = self._owned(corners, self.row if row is None else row,
+                            self.points if points is None else points)  # fmt: skip
         names = [p.name for p, mine in zip(self.assembly.parts, owned, strict=True)
                  if mine[elements].any()]  # fmt: skip
         return ("the part " if len(names) == 1 else "the parts ") + ", ".join(names)
@@ -2694,6 +2759,10 @@ class _Model:
             if finer > alone
             else "give a coarser --mesh, or read fewer of the parts at once"
         )
+        # What sizes it finer, by size and place, and the ways out (mqucifer/print-shop#518).
+        driven = getattr(self, "_driven_said", None)
+        if callable(driven):
+            evidence += driven()
         tries = getattr(self, "tries", [])
         if tries:
             evidence += (
@@ -2709,6 +2778,26 @@ class _Model:
             evidence,
             memory=True,
         )
+
+    def _driven_said(self) -> str:
+        """What sizes the mesh finer than `--mesh`, in words, for a read that meets the
+        container's memory (`load_where.finest`, mqucifer/print-shop#518): its finest curved
+        faces by kind, radius, size and place, its shortest edges, whether this pass spreads
+        their sizes, and the ways out; kept for the read's steps (`driven`). Read from the joined
+        parts alone, where they're joined; it's only words, so where it fails nothing more is
+        said."""
+        whole = getattr(self, "whole", None)
+        if whole is None:
+            return ""
+        try:
+            with progress.step("finding what sizes the mesh finer than --mesh, for the reply"):
+                found = load_where.finest(whole.Faces, whole.Edges, self.size, self._owners)
+        except Exception:  # noqa: BLE001 - only words: the read is unread for memory as it is
+            return ""
+        finally:
+            forget()
+        self.driven = found
+        return load_where.driven_said(found, bool(getattr(self, "spread", True)))
 
     def _balance(self) -> None:
         """The force each part's elements put on each node, and what's put on each part's
@@ -2956,15 +3045,17 @@ class _Model:
         for place, each in places:
             point = np.asarray(place, dtype=float)
             vertex = Part.Vertex(App.Vector(*place))
-            near = [(f.distToShape(vertex)[0], f) for f in outer]
+            measured = [(f.distToShape(vertex), f) for f in outer]
+            near = [(found[0], f) for found, f in measured]
             least = min(d for d, _ in near)
             if least > ON_SURFACE:
+                # Said as the check before any mesh says it (`load_where.off_surface`,
+                # mqucifer/print-shop#515): here for a place on a face where two parts meet.
                 box = self.shape.BoundBox
-                raise NoAnswer(
-                    f"--at {_xyz(point)} is {least:.3f} mm from the assembly's surface, which "
-                    f"runs from {_xyz((box.XMin, box.YMin, box.ZMin))} to "
-                    f"{_xyz((box.XMax, box.YMax, box.ZMax))}: a weight sits on a surface"
-                )
+                on = min(measured, key=lambda m: m[0][0])[0][1][0][0]
+                raise NoAnswer(load_where.off_said(
+                    point, least, (on.x, on.y, on.z), (box.XMin, box.YMin, box.ZMin),
+                    (box.XMax, box.YMax, box.ZMax)))  # fmt: skip
             faces = [f for d, f in near if d <= ON_SURFACE]
             triangles = [t for f in faces for t in self._triangles(f)]
             if not triangles:
@@ -4186,8 +4277,13 @@ def _banded_to_do() -> str:
 def _model_unread(
     model: Any, evidence: str, need: float | None = None, room: float | None = None
 ) -> NoReturn:
-    """`_memory_unread`, for a model: banded where any of its parts names its glass band."""
+    """`_memory_unread`, for a model: banded where any of its parts names its glass band; and
+    with what drove its mesh, where it has its parts joined (`_Model._driven_said`,
+    mqucifer/print-shop#518)."""
     parts = getattr(getattr(model, "assembly", None), "parts", [])
+    driven = getattr(model, "_driven_said", None)
+    if callable(driven):
+        evidence += driven()
     _memory_unread(evidence, any(getattr(p, "band", None) is not None for p in parts), need, room)
 
 
@@ -5204,6 +5300,13 @@ def _read_solved(assembly: Assembly, model: _Model, doc: Any, size: float) -> di
             "unfactored": getattr(model, "unfactored", None) or None,
             "read_s": round(time.time() - reading, 2) if reading is not None else None,
             "total_s": round(time.time() - began, 2),
+            # Whether gmsh spread the features' sizes into the solid; and where the mesh was
+            # past the memory, what sized it, or where its elements were wrong, where it was
+            # (mqucifer/print-shop#518).
+            "spread": bool(getattr(model, "spread", True)),
+            **({"driven": model.driven} if getattr(model, "driven", None) else {}),
+            **({"wrong_midsides": model.wrong_where}
+               if getattr(model, "wrong_where", None) else {}),
         })
         App.closeDocument(doc.Name)
 
@@ -5725,6 +5828,11 @@ def _run(
     placed = _placed(assembly, without_bands)
     keep(placed)
     _placed_now[:] = placed
+    # Each place a weight sits on, held to the parts' faces as they're placed, before anything
+    # is joined or meshed (mqucifer/print-shop#515): it needs no mesh, so it waits for none.
+    if args.lift is None:
+        with step("finding each --at on the parts' faces, before any mesh"):
+            load_where.off_surface(placed, args.at, ON_SURFACE)
     # Each through-bolt's way through both parts, before anything is solved.
     with step("finding each through joint's bolts' way through its parts"):
         ways = load_through.ways(assembly, placed)

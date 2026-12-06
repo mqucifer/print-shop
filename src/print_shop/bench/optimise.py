@@ -71,11 +71,11 @@ from typing import Any
 
 import numpy as np
 
-from . import cae
+from . import cae, load_where
 from .assembly import AXES, read
 from .cae import freecad
 from .limits import apart, over, said
-from .load import REACTION, G, _Curved, _Model, _placed, _quiet, _reaction, _xyz
+from .load import ON_SURFACE, REACTION, G, _Curved, _Model, _placed, _quiet, _reaction, _xyz
 from .report import NoAnswer, Report
 
 #: BESO's files in the second image, as its Dockerfile puts them there.
@@ -629,6 +629,9 @@ def _optimise(args: Any, report: Report) -> None:
     # layers against the interlayer adhesion, each at its low end.
     yield_mpa, layers_mpa = material.press_across_mpa, material.press_along_mpa
     placed = _placed(assembly)
+    # Each place held to the part's faces before it's meshed, as `load` holds it
+    # (mqucifer/print-shop#515).
+    load_where.off_surface(placed, args.at, ON_SURFACE)
     size = _mesh_size(placed[0], args.mesh)
     load_args = SimpleNamespace(
         weight=args.weight, at=args.at, toward=args.toward, over=args.over, lift=None
