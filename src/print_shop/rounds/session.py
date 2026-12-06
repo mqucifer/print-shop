@@ -817,10 +817,10 @@ class Session:
 
         Compaction used to prune the conversation in place: it dropped reasoning, shrank replies
         to gists, turned texts into notes and kept one current copy of each edited file
-        (mqucifer/print-shop#47, #78). It never dropped a turn, and every turn left a few hundred
-        tokens behind for good. On a long design run at xhigh effort it kept several times what a
-        restart from the record needed, and the calls between compactions fell to a handful
-        (`~/print-shop/proofs/compaction-527/`).
+        (mqucifer/print-shop#47, mqucifer/print-shop#78). It never dropped a turn, and every
+        turn left a few hundred tokens behind for good. On a long design run at xhigh effort it
+        kept several times what a restart from the record needed, and the calls between
+        compactions fell to a handful (`~/print-shop/proofs/compaction-527/`).
 
         - A turn is an assistant message and all that came after it: its tool replies, its
           pictures and anything said to the model. One cut off at the answer's limit was sent
