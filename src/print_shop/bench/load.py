@@ -691,12 +691,14 @@ def _kind_said(face: Any) -> str:
     every = (", held fixed every way, as no bar holds a ring: a bar lets it turn and slide, and "
              "pushes it one way only, so it reads stiffer than in use, and the ring's own strain "
              "at the face isn't read as it is in use")
+    # How far round its axis the face turns: a C-shaped ring's less than a full circle.
+    u0, u1 = face.ParameterRange[:2]
+    turns = f"turning {math.degrees(u1 - u0):.0f}° round its axis {_xyz(surface.Axis)}"
     if kind == "Cylinder":
-        return (f"a cylinder {2 * surface.Radius:g} mm across, its axis {_xyz(surface.Axis)}"
-                + every)
+        return f"a cylinder {2 * surface.Radius:g} mm across, {turns}" + every
     if kind == "Toroid":
         return (f"a torus, its ring {2 * surface.MajorRadius:g} mm across and "
-                f"{2 * surface.MinorRadius:g} thick, its axis {_xyz(surface.Axis)}" + every)
+                f"{2 * surface.MinorRadius:g} thick, {turns}" + every)
     u0, u1, v0, v1 = face.ParameterRange
     normal = face.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
     return f"flat, facing {_xyz((normal.x, normal.y, normal.z))}"

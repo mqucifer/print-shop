@@ -945,3 +945,21 @@ def test_in_the_image_an_assembly_missing_a_part_has_no_answer_unless_read_alone
     ), done.stdout + done.stderr
     done = host.run(["fit-bed", "--alone", "missing.json"], tmp_path)
     assert done.stdout.startswith("verdict: OK"), done.stdout + done.stderr
+
+
+def test_a_channel_on_a_part_laid_tilted_is_said_unread_not_unsupported() -> None:
+    """mqucifer/print-shop#521: a part laid on a face off an axis has its side named by its
+    normal, and `fit-bed` doesn't read which way its channel opens there. The skeleton's reading
+    says so, where on a square side it says the channel doesn't open up."""
+    joint = joints.Joint("j1", ("a", "b"), "failed", "")
+    end = {"part": "a.step", "wall": "head", "faces_up": False}
+    tilted = {"at": [1, 2, 3], "ends": [{**end, "side": "(-0.999, 0.035, 0.000)"}]}
+    assert joints._lacks(joint, tilted, "channels") == [
+        "the bolt at (1, 2, 3): in `a.step`, laid on a tilted face, (-0.999, 0.035, 0.000), which "
+        "way the channel opens isn't read: a tilted side is read only by `fit-bed`'s fit"
+    ]
+    square = {"at": [1, 2, 3], "ends": [{**end, "side": "-z"}]}
+    assert joints._lacks(joint, square, "channels") == [
+        "the bolt at (1, 2, 3): in `a.step`, laid on its -z face, the channel doesn't open up, "
+        "so it needs support"
+    ]

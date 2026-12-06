@@ -711,9 +711,17 @@ def _lacks(joint: Joint, row: dict[str, Any], where: str) -> list[str]:
                 f"{at}: in `{part}`, {_number(end.get('over_mm3')) or 0:.3f} mm³ of the part is in "
                 "the bolt's way in through the channel's open side"
             )
-        if end.get("side") and end.get("faces_up") is False:
+        side = end.get("side")
+        if side and end.get("faces_up") is False and len(str(side)) != 2:
+            # A tilted side, named by its normal: read only by `fit-bed`'s fit
+            # (mqucifer/print-shop#521).
             found.append(
-                f"{at}: in `{part}`, laid on its {end.get('side')} face, the channel doesn't open "
+                f"{at}: in `{part}`, laid on a tilted face, {side}, which way the channel opens "
+                "isn't read: a tilted side is read only by `fit-bed`'s fit"
+            )
+        elif side and end.get("faces_up") is False:
+            found.append(
+                f"{at}: in `{part}`, laid on its {side} face, the channel doesn't open "
                 "up, so it needs support"
             )
     return found or [f"{at}: `fit-bed` reads its channel as not fitting"]
