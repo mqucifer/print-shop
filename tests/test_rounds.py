@@ -16,7 +16,7 @@ from print_shop.rounds import run as run_module
 from print_shop.rounds.box import Ran
 from print_shop.rounds.ledger import DesignLedger
 from print_shop.rounds.needs import Need
-from print_shop.rounds.session import COMPACTED, SHOWN_BEFORE, Ending, Judged, Limits, Session
+from print_shop.rounds.session import SHOWN_BEFORE, Ending, Judged, Limits, Session
 from print_shop.rounds.tools import WorkTools
 from tests.rounds_fakes import Scripted, raw, tool
 
@@ -551,7 +551,9 @@ def test_every_call_in_a_turn_gets_its_reply_even_after_a_stop(tmp_path: Path) -
     assert s.by_tool["x"] == 0, "what comes after a stop isn't carried out"
 
 
-def test_compaction_keeps_the_script_the_sponsor_and_the_latest_answers(tmp_path: Path) -> None:
+def test_compaction_keeps_the_sponsor_and_the_newest_turns_whole(tmp_path: Path) -> None:
+    # Compaction rebuilds from the record now (mqucifer/print-shop#527). The script's latest
+    # text is a run's: `test_compact_record.py` holds that the main script comes whole.
     model = Scripted(
         [tool("write", path="a.py", content="OLD" * 100)],
         [tool("write", path="a.py", content="NEW" * 100)],
@@ -567,16 +569,12 @@ def test_compaction_keeps_the_script_the_sponsor_and_the_latest_answers(tmp_path
     s.compact()
     text = json.dumps(s.messages)
     assert "keep me" in text
-    assert "NEW" * 100 in text, "the file's latest full text stays"
-    assert "OLD" * 100 not in text
-    assert "thinking 1" not in text, "reasoning goes before the newest turn"
+    assert "OLD" * 100 not in text and "NEW" * 100 not in text, "the turns before the last 3 go"
+    assert "thinking 5" not in text, "reasoning goes before the newest turn"
     assert "thinking 7" in text
     replies = [m["content"] for m in s.messages if m["role"] == "tool"]
-    assert replies[2].startswith(COMPACTED.split("{")[0]), "an earlier run's reply shrinks"
-    assert replies[3] == "bench did it", "the latest bench answer stays"
-    assert replies[4] == "run did it", "the latest run's reply stays"
-    rebuilt_up_to = transcript.conversation(s.events)
-    assert rebuilt_up_to, "the rewrites are in the records"
+    assert replies == ["run did it", "x did it", "stopped"], "the newest turns' replies, whole"
+    assert transcript.conversation(s.events) == s.messages, "the records rebuild it"
 
 
 def test_a_conversation_that_wont_fit_says_so_and_is_compacted_first(tmp_path: Path) -> None:

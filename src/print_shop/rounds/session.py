@@ -21,6 +21,7 @@ import base64
 import copy
 import hashlib
 import json
+import posixpath
 import re
 import time
 from collections import Counter
@@ -72,18 +73,14 @@ COMPACT_AT = compact_line(WINDOW, MAX_TOKENS, ESTIMATE_MARGIN)
 COMPACTED = "(compacted: {what})"
 #: A line that is a compaction's note, which a file's text never is (mqucifer/print-shop#47).
 NOTE_LINE = re.compile(r"^\s*\(compacted: .*\)\s*$", re.MULTILINE)
-#: Where a reply carries a file's one current copy, after compaction made the rest notes.
-COPY = "\n\n(compacted: `{path}` whole, as your last edit left it. Its earlier text is notes:)\n"
+#: Where a reply carried a file's one current copy, in a run compacted before
+#: mqucifer/print-shop#527: the records still count them.
 COPY_AT = re.compile(r"\n\n\(compacted: `(.+?)` whole, as your last edit left it\. [^\n]*\)\n")
-NUMBERED = re.compile(r"^ *(\d+)\| ?(.*)$")
-#: The most a shrunk reply keeps of each line it keeps.
+#: The most a compaction's note, quoted in a refusal, keeps of its line.
 GIST_CHARS = 300
-#: A reply that says only how its command exited (mqucifer/print-shop#39).
-EXIT_ONLY = re.compile(r"^exit -?\d+(?: after [\d.]+ ?s)?$")
-#: A line that names an error, as Python prints its last: `TypeError: ...`, `cq.Error: ...`.
-ERROR_LINE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Warning)\b")
-#: Where a `write` or `edit` reply says what the run after it did.
-RAN = "\n\nRan "
+#: The newest turns a compaction keeps whole after the record (mqucifer/print-shop#527), only
+#: the newest with its reasoning: the 527 study's replay of a long design run.
+KEEP_TURNS = 3
 # A picture's tokens in the next prompt, before a response reports them: `cad_eval`'s was 576.
 PICTURE_TOKENS = 600
 #: The reply to a call with no tool call where there's no `ask` to call: the after-action review.
@@ -176,24 +173,16 @@ NOTE_AS_WORDS = (
     "`{name}` did nothing and nothing went to anyone: call it again with what you mean, in full."
 )
 NOT_CARRIED_OUT = "Not carried out: an earlier call in this turn stopped the turn."
-#: The calls whose latest arguments are what stands: each earlier one is replaced by it, and
-#: compaction makes it a note (mqucifer/print-shop#78).
-REPLACED_BY_LATEST = ("needs", "ask", "breakdown")
-#: Where each of those keeps what stands.
-LATEST_KEPT = {
-    "needs": "`record/needs.json` holds the needs as settled",
-    "ask": "the latest `ask` stays whole",
-    "breakdown": "`record/breakdown.md` holds the latest",
-}
-#: An argument this short stays as it is in a replaced call, such as an ask's `stop`.
-SHORT_ARGUMENT = 80
-#: A one-off script's share of the main one's changes, under which it isn't a main script: the
-#: context study's rule for the main script (`findings.md`, "Limits").
-MAIN_SHARE = 0.35
 #: What an earlier compaction's note becomes: only the latest stays.
 EARLIER_NOTE = "(compacted: an earlier compaction's note. The latest one, further on, says it now.)"
 #: The old note's opening, for a run from before notes were kept by their place.
 OLD_NOTE = "Compacted. Still failing, from `record/CHECKS.md`:"
+#: Said in a compaction's note while the ask-only lock holds, before what it leaves open.
+LOCK_STILL = "The ask-only lock set at call {at} still holds."
+#: The latest run's reply, whole, after the record, where its turn is older than those a
+#: compaction keeps (mqucifer/print-shop#527): a traceback or a figure it printed stays, as
+#: compaction always kept it, so the model needn't run the script again to see it.
+LATEST_RUN = "Your latest run's reply, whole, from your `{tool}` of `{path}`:\n\n{reply}"
 #: Said in the note when the newest turn's reasoning didn't fit and isn't sent back.
 WITHHELD = (
     "Your last turn's reasoning, about {tokens:,} tokens, didn't fit in the conversation even "
@@ -373,6 +362,19 @@ class Session:
     after_compaction: Callable[[], str] | None = None
     # Where this conversation's compaction notes are, so only the latest stays whole.
     notes_at: list[int] = field(default_factory=list)
+    # Asked at each compaction for the conversation a restart from the record would begin with,
+    # the run's (mqucifer/print-shop#527): the newest turns follow it whole. None is this
+    # conversation's own opening.
+    from_the_record: Callable[[], list[dict[str, Any]]] | None = None
+    # What the last compaction kept and dropped, for its `compacted` event.
+    rebuilt: dict[str, Any] = field(default_factory=dict)
+    # Each file's `write` and `edit` calls carried out, and the call of its latest, for the
+    # run's main script, which a compaction gives whole (mqucifer/print-shop#527).
+    changes: Counter[str] = field(default_factory=Counter)
+    changed_at: dict[str, int] = field(default_factory=dict)
+    # The latest reply that ran something: `run`'s, or a `write` or `edit` that ran: its tool,
+    # its path and its text. A compaction gives it whole where its turn isn't kept.
+    latest_run: dict[str, Any] | None = None
     # Asked before each call whether the run's own limits end it here: the run's, for an ask
     # drafted and never sent (mqucifer/print-shop#410), and for compactions with no progress
     # (mqucifer/print-shop#417). None goes on.
@@ -442,6 +444,7 @@ class Session:
                 self.outcomes[event["outcome"]] += 1
                 if isinstance(event.get("name"), str):
                     self.by_tool[event["name"]] += 1
+                self._changed(event.get("name"), event["info"], event.get("reply"))
                 self.replies[int(event["index"])] = event["info"]
                 if self.only and event["outcome"] == "ok" and event.get("name") in ALLOWANCE:
                     self.spent.add(ALLOWANCE[event["name"]])
@@ -449,6 +452,11 @@ class Session:
                     self._hit(event.get("name"), str(event.get("why") or ""), event.get("reply"))
             elif kind == "compacted":
                 self.compactions += 1
+                if "replies" in event:
+                    # A conversation rebuilt from the record: the kept turns' replies, by their
+                    # new places (mqucifer/print-shop#527).
+                    self.replies = {int(i): info for i, info in event["replies"].items()}
+                    self.notes_at = []
                 if isinstance(event.get("before_call"), int):
                     self.compacted_before.append(event["before_call"])
             elif kind == "compaction_note":
@@ -801,253 +809,109 @@ class Session:
         return self.last_prompt + int((self._chars() - self.last_chars) / CHARS_PER_TOKEN)
 
     def compact(self) -> None:
-        """crew's compaction on this conversation, each change a recorded rewrite.
+        """A new conversation from the record, with the newest turns whole
+        (mqucifer/print-shop#527): `from_the_record`'s messages, the conversation a restart from
+        the record would begin with, then the last `KEEP_TURNS` turns as they stand, only the
+        newest with its reasoning. With no `from_the_record`, the record is this conversation's
+        own opening, everything before its first turn.
 
-        - Every assistant turn before the newest loses its reasoning.
-        - **Each file's latest full text stays whole** (`cad_eval`'s review of #41): its last
-          `write` (the call), or its last whole `read` (the reply).
-        - **Once it's been edited, it's one current copy** (mqucifer/print-shop#47): the reply to
-          its last edit carries the file as the edits left it, numbered as `read` shows it, and
-          its `write` and edits become notes. Kept as a text and every edit since, it was 22.0k
-          tokens on `suncatcher-2` against 11.7k as one copy, and four of the seven refused edits
-          after its compactions were on one file kept as a write and 25 edits. Where the copy
-          can't be rebuilt from the conversation, or an edit is in the newest turn, the text and
-          every edit since stay whole, call and reply, as before.
-        - The latest reply of `run`, of `bench` and of `done` stays whole, and so do the newest
-          turn's. A run's reply through `write` or `edit` counts as `run`'s.
-        - Every other `write` or `edit` call keeps its own keys, its text a note, and every other
-          tool reply shrinks to what failed and why (`gist`): a bench answer's verdict and its
-          reason, or a run's last error, never only its exit code (mqucifer/print-shop#39).
-        - What the Sponsor said is never touched: it's in user messages. So is the start, with
-          the required skills it gives whole (mqucifer/print-shop#61): on `suncatcher-3` a skill
-          read with `skill` was lost to the next of 31 compactions, and read again.
+        Compaction used to prune the conversation in place: it dropped reasoning, shrank replies
+        to gists, turned texts into notes and kept one current copy of each edited file
+        (mqucifer/print-shop#47, mqucifer/print-shop#78). It never dropped a turn, and every
+        turn left a few hundred tokens behind for good. On a long design run at xhigh effort it
+        kept several times what a restart from the record needed, and the calls between
+        compactions fell to a handful (`~/print-shop/proofs/compaction-527/`).
 
-        **What a later call replaced goes** (mqucifer/print-shop#78). On pi5 at call 138, 29% of
-        what compaction kept was replaced content: a `needs` list sent 7 times stayed 7 times,
-        26.8k tokens with 22.1k replaced, beside 11 one-off scripts and 18 restated lists. The
-        context study's estimate is that this takes that floor from 109k tokens to about 70k.
-        - Only the latest `needs`, `ask` and `breakdown` call keeps its arguments whole. Each
-          earlier one keeps its short arguments, and the rest becomes a note.
-        - A one-off script, written once, run once and left since, becomes a note with its run's
-          gist. The main scripts stay: any `done` names, and any changed at least 35% as often as
-          the most changed one.
-        - Only the latest compaction's note stays: each earlier one becomes a note.
+        - A turn is an assistant message and all that came after it: its tool replies, its
+          pictures and anything said to the model. One cut off at the answer's limit was sent
+          back without its reasoning already (mqucifer/print-shop#47), and stays so.
+        - An earlier compaction's note among the kept turns becomes a note, so only the latest
+          stays whole.
+        - It's kept as a snapshot from the conversation's first message, `why` `compacted`, so
+          `transcript.rebuild` replays it, and `compacted` gives the kept replies' facts, so a
+          resume has them.
         """
-        last = max((i for i, m in enumerate(self.messages) if m["role"] == "assistant"), default=-1)
-        kept, copies = self._files(last)
-        one_offs = self._one_offs(last, kept)
-        kept -= {("call", i, k) for i, k in one_offs}
-        replaced = self._replaced(last)
-        latest: dict[str, int] = {}
-        for i, info in self.replies.items():
-            for name in ("run", "bench", "done"):
-                if info["name"] == name or (name == "run" and info["ran"]):
-                    latest[name] = max(latest.get(name, -1), i)
-        stay = set(latest.values())
-        for i, m in enumerate(self.messages):
-            if m["role"] == "assistant" and i != last:
-                changed = dict(m)
-                if m.get("reasoning_content"):
-                    changed["reasoning_content"] = ""
-                calls = []
-                for k, called in enumerate(m.get("tool_calls") or []):
-                    function = called.get("function") or {}
-                    called_name = function.get("name")
-                    if called_name in ("write", "edit") and ("call", i, k) not in kept:
-                        args = _arguments(function.get("arguments"))
-                        texts = ("content",) if called_name == "write" else ("old", "new")
-                        noted = all(NOTE_LINE.fullmatch(str(args[t])) for t in texts if t in args)
-                        if not noted:
-                            size = len(str(function.get("arguments")))
-                            note = one_offs.get((i, k)) or COMPACTED.format(
-                                what=f"{size} characters"
-                            )
-                            short = {**args, **{t: note for t in texts if t in args}}
-                            called = {
-                                **called,
-                                "function": {**function, "arguments": json.dumps(short)},
-                            }
-                    elif (i, k) in replaced:
-                        called = _noted_call(called, replaced[(i, k)])
-                    calls.append(called)
-                if calls:
-                    changed["tool_calls"] = calls
-                if changed != m:
-                    self.messages[i] = changed
-                    self._record("rewrite", index=i, message=changed)
-            elif m["role"] == "tool" and i < last and ("reply", i, -1) not in kept:
-                content = str(m.get("content") or "")
-                found = COPY_AT.search(content)
-                body = content[: found.start()] if found else content
-                if i not in stay and not body.startswith("(compacted:"):
-                    tool = (self.replies.get(i) or {}).get("name", "tool")
-                    body = COMPACTED.format(what=f"{tool}: {gist(body)}")
-                if i in copies:
-                    path, text = copies[i]
-                    body += COPY.format(path=path) + _numbered(text)
-                if body != content:
-                    self.rewrite(i, body)
-        for i in self.notes_at:
-            if i < len(self.messages) and self.messages[i].get("content") != EARLIER_NOTE:
-                self.rewrite(i, EARLIER_NOTE)
-        for i, m in enumerate(self.messages):
-            # A run from before notes were kept by their place: its notes, by how they open.
-            if m["role"] == "user" and str(m.get("content") or "").startswith(OLD_NOTE):
-                self.rewrite(i, EARLIER_NOTE)
-        self.compactions += 1
-
-    def _replaced(self, last: int) -> dict[tuple[int, int], str]:
-        """Each `needs`, `ask` and `breakdown` call a later one of its name replaced, by (message,
-        call), and what it says in place of its arguments."""
-        found: dict[str, list[tuple[int, int]]] = {}
-        for i, m in enumerate(self.messages[:last]):
-            if m["role"] != "assistant":
-                continue
-            for k, called in enumerate(m.get("tool_calls") or []):
-                name = (called.get("function") or {}).get("name")
-                if name in REPLACED_BY_LATEST:
-                    found.setdefault(name, []).append((i, k))
-        for m in self.messages[last:]:
-            for called in m.get("tool_calls") or []:
-                name = (called.get("function") or {}).get("name")
-                if name in REPLACED_BY_LATEST:
-                    # The newest turn's is the latest, and every earlier one is replaced.
-                    found.setdefault(name, []).append((-1, -1))
-        replaced: dict[tuple[int, int], str] = {}
-        for name, at in found.items():
-            for i, k in at[:-1]:
-                replaced[(i, k)] = f"a later `{name}` replaced this: {LATEST_KEPT[name]}"
-        return replaced
-
-    def _one_offs(self, last: int, kept: set[tuple[str, int, int]]) -> dict[tuple[int, int], str]:
-        """Each one-off script's `write`, by (message, call), and the note it becomes: a `.py`
-        file written once, never edited, run once and left since, that isn't a main script.
-        A main script is one a `done` names, or one changed at least 35% as often as the most
-        changed one, so while no script has been changed three times, none is a one-off. One
-        whose run is the latest `run` reply, or whose text stays whole as a `read`, isn't
-        either."""
-        writes: dict[str, list[tuple[int, int]]] = {}
-        changes: Counter[str] = Counter()
-        runs: dict[str, list[int]] = {}
-        main: set[str] = set()
-        for i, m in enumerate(self.messages):
-            for k, called in enumerate(m.get("tool_calls") or []):
-                function = called.get("function") or {}
-                name = function.get("name")
-                args = _arguments(function.get("arguments"))
-                path = str(args.get("path"))
-                if name == "done" and isinstance(args.get("script"), str):
-                    main.add(args["script"])
-                if name not in ("write", "edit", "run"):
-                    continue
-                reply = self._reply_index(i, k)
-                ran = (self.replies.get(reply) or {}).get("ran")
-                if name in ("write", "edit"):
-                    changes[path] += 1
-                    if name == "write":
-                        writes.setdefault(path, []).append((i, k))
-                    script = args.get("run_script")
-                    if ran and isinstance(script, str):
-                        runs.setdefault(script, []).append(reply)
-                        continue
-                if ran:
-                    runs.setdefault(path, []).append(reply)
-        most = max(changes.values(), default=0)
-        main |= {p for p, n in changes.items() if n >= MAIN_SHARE * most}
-        latest_run = max(
-            (i for i, info in self.replies.items() if info["name"] == "run" or info["ran"]),
-            default=-1,
-        )
-        found: dict[tuple[int, int], str] = {}
-        for path, at in writes.items():
-            ran_at = runs.get(path, [])
-            if (
-                not path.endswith(".py")
-                or path in main
-                or len(at) != 1
-                or changes[path] != 1
-                or len(ran_at) != 1
-                or ran_at[0] >= last
-                or ran_at[0] == latest_run
-                or ("call", *at[0]) not in kept
+        turns = [i for i, m in enumerate(self.messages) if m["role"] == "assistant"]
+        if not turns:
+            self.rebuilt = {}
+            self.compactions += 1
+            return
+        kept = min(KEEP_TURNS, len(turns))
+        at, newest = turns[-kept], turns[-1]
+        if self.from_the_record is not None:
+            opening = self.from_the_record()
+        else:
+            opening = copy.deepcopy(self.messages[: turns[0]])
+        ran = self.latest_run
+        if ran is not None and not any(
+            info.get("ran") for i, info in self.replies.items() if i >= at
+        ):
+            opening = [*opening, {"role": "user", "content": LATEST_RUN.format(**ran)}]
+        # A person's words the record gives again, as a resume's note, are said once.
+        given = "\n\n".join(str(m.get("content")) for m in opening if m["role"] == "user")
+        notes = set(self.notes_at)
+        tail: list[dict[str, Any]] = []
+        moved: dict[int, int] = {}
+        for i in range(at, len(self.messages)):
+            m = self.messages[i]
+            content = m.get("content")
+            if m["role"] == "assistant" and i != newest and m.get("reasoning_content"):
+                m = {**m, "reasoning_content": ""}
+            elif m["role"] == "user" and (
+                i in notes or str(content or "").startswith(OLD_NOTE)
+            ):
+                # An earlier compaction's note, or one from a run before notes were kept by
+                # their place, found by how it opens.
+                m = {**m, "content": EARLIER_NOTE}
+            elif (
+                m["role"] == "user"
+                and isinstance(content, str)
+                and content.strip()
+                and content.strip() in given
             ):
                 continue
-            said = gist(str(self.messages[ran_at[0]].get("content") or ""))
-            what = f"`{path}`, a one-off script, run once and left since; it said: {said}"
-            found[at[0]] = COMPACTED.format(what=f"{what}. `read` gives it whole")
-        return found
+            moved[i] = len(opening) + len(tail)
+            tail.append(m)
+        dropped = turns[: len(turns) - kept]
+        replies = {moved[i]: info for i, info in self.replies.items() if i in moved}
+        self.rebuilt = {
+            "from_the_record": self.from_the_record is not None,
+            "opening": len(opening),
+            "turns_kept": kept,
+            "turns_dropped": len(dropped),
+            "reasoning_dropped": sum(
+                1 for i in turns if i != newest and self.messages[i].get("reasoning_content")
+            ),
+            "replies": {str(i): info for i, info in replies.items()},
+        }
+        self.messages = [*opening, *tail]
+        self.replies = replies
+        self.notes_at = []
+        self.logged = 0
+        self.snapshot(why="compacted")
+        self.compactions += 1
 
-    def _files(self, last: int) -> tuple[set[tuple[str, int, int]], dict[int, tuple[str, str]]]:
-        """Each file's latest full text, what stays whole of it as (kind, message, call), and the
-        files that are one current copy instead: by the reply that carries it, its path and its
-        text, rebuilt from its text in the conversation and each edit since."""
-        full: dict[str, set[tuple[str, int, int]]] = {}
-        base: dict[str, tuple[str, int, int]] = {}
-        text: dict[str, str | None] = {}
-        asked: dict[int, tuple[str, dict[str, Any]]] = {}
-        for i, m in enumerate(self.messages):
-            for k, called in enumerate(m.get("tool_calls") or []):
-                function = called.get("function") or {}
-                args = _arguments(function.get("arguments"))
-                path = str(args.get("path"))
-                if function.get("name") == "write":
-                    full[path] = {("call", i, k)}
-                    base[path] = ("call", i, k)
-                    content = args.get("content")
-                    known = isinstance(content, str) and not NOTE_LINE.search(content)
-                    text[path] = content if known else None
-                    asked[self._reply_index(i, k)] = ("write", args)
-                elif function.get("name") == "edit":
-                    full.setdefault(path, set()).add(("call", i, k))
-                    asked[self._reply_index(i, k)] = ("edit", args)
-            if m["role"] != "tool":
-                continue
-            info = self.replies.get(i) or {}
-            content = str(m.get("content") or "")
-            what, args = asked.pop(i, ("", {}))
-            if what == "write" and not info.get("ok"):
-                text[str(args.get("path"))] = None
-            if info.get("ok") and info["name"] == "read" and info["whole"]:
-                path = str(info["path"])
-                full[path] = {("reply", i, -1)}
-                base[path] = ("reply", i, -1)
-                text[path] = _from_read(content)
-            elif info.get("ok") and info["name"] == "edit":
-                path = str(info["path"])
-                full.setdefault(path, set()).add(("reply", i, -1))
-                text[path] = _edited(text.get(path), args) if what == "edit" else None
-                found = COPY_AT.search(content)
-                if found is not None and found.group(1) == path:
-                    # An earlier compaction's copy: the file as it stood after this edit.
-                    full[path] = {("reply", i, -1)}
-                    base[path] = ("reply", i, -1)
-                    text[path] = _from_numbered(content[found.end() :])
-        kept: set[tuple[str, int, int]] = set()
-        copies: dict[int, tuple[str, str]] = {}
-        for path, members in full.items():
-            edited = [
-                i
-                for kind, i, _ in members
-                if kind == "reply"
-                and (kind, i, -1) != base.get(path)
-                and (self.replies.get(i) or {}).get("name") == "edit"
-            ]
-            current = text.get(path)
-            if current is None or not edited or any(i >= last for _, i, _ in members):
-                kept |= members
-            else:
-                copies[max(edited)] = (path, current)
-        return kept, copies
+    def _changed(self, name: Any, info: dict[str, Any], reply: Any) -> None:
+        """A `write` or `edit` carried out, counted for its file as one path however it's named;
+        and a reply that ran something, kept as the latest run's."""
+        path = info.get("path")
+        if name in ("write", "edit") and info.get("ok") and isinstance(path, str):
+            named = plain_path(path)
+            self.changes[named] += 1
+            self.changed_at[named] = self.requests
+        if info.get("ran"):
+            self.latest_run = {"tool": name, "path": path, "reply": str(reply or "")}
 
-    def _reply_index(self, i: int, k: int) -> int:
-        """Where the reply to message `i`'s `k`th call is: by its id, or else by its place."""
-        call_id = (self.messages[i].get("tool_calls") or [{}])[k].get("id")
-        j = i + 1
-        while j < len(self.messages) and self.messages[j]["role"] == "tool":
-            if call_id is not None and self.messages[j].get("tool_call_id") == call_id:
-                return j
-            j += 1
-        return i + 1 + k
+    def _lock_still(self) -> str:
+        """What a compaction's note says while the ask-only lock holds: a conversation rebuilt
+        from the record no longer has the quiet reply that set it (mqucifer/print-shop#527)."""
+        if not self.only:
+            return ""
+        said = LOCK_STILL.format(at=self.lock_at) + STILL_ONLY
+        left = self._left()
+        if left:
+            said += STILL_ALLOWED.format(left=_and(left))
+        return said + self._open_said()
 
     def _call(self, over: dict[str, Any] | None = None) -> tuple[dict[str, Any], Ending | None]:
         """One call, compacted first where the estimate is at the line. `over` is a call the
@@ -1068,15 +932,16 @@ class Session:
                 estimated_after=self.estimate(),
                 prompt_before=self.last_prompt,
                 before_call=self.requests + 1,
+                **self.rebuilt,
                 **({"withheld_reasoning": withheld, "compacted_to": compacted} if withheld else {}),
                 **({"over_window": over["n"]} if over is not None else {}),
             )
             self.compacted_before.append(self.requests + 1)
             restated = self.after_compaction() if self.after_compaction is not None else ""
+            parts = [restated, self._lock_still()]
             if withheld:
-                restated = "\n\n".join(
-                    one for one in (restated, WITHHELD.format(tokens=withheld)) if one
-                )
+                parts.append(WITHHELD.format(tokens=withheld))
+            restated = "\n\n".join(one for one in parts if one)
             if restated:
                 self.say(restated)
                 self.notes_at.append(len(self.messages) - 1)
@@ -1252,6 +1117,7 @@ class Session:
             }
             index = len(self.messages)
             self.replies[index] = info
+            self._changed(name, info, judged.reply or "ok")
             self._record(
                 "tool",
                 index=index,
@@ -1339,12 +1205,14 @@ class Session:
         if self.heard is not None:
             self.heard(event)
 
-    def snapshot(self) -> None:
-        """What's come since the last request, so a resume goes on from this very message."""
+    def snapshot(self, why: str = "") -> None:
+        """What's come since the last request, so a resume goes on from this very message. `why`
+        is said where it isn't that: `compacted` for a conversation compaction rebuilt."""
         if self.logged < len(self.messages) or self.logged == 0:
             self._record(
                 "snapshot",
                 **{"from": self.logged, "append": copy.deepcopy(self.messages[self.logged :])},
+                **({"why": why} if why else {}),
             )
             self.logged = len(self.messages)
 
@@ -1359,22 +1227,10 @@ class Session:
         return ending
 
 
-def _noted_call(called: dict[str, Any], why: str) -> dict[str, Any]:
-    """A replaced call with its short arguments as they came and each long one a note."""
-    function = called.get("function") or {}
-    args = _arguments(function.get("arguments"))
-    short: dict[str, Any] = {}
-    for key, value in args.items():
-        said = json.dumps(value)
-        if len(said) <= SHORT_ARGUMENT or (
-            isinstance(value, str) and NOTE_LINE.fullmatch(value)
-        ):
-            short[key] = value
-        else:
-            short[key] = COMPACTED.format(what=f"{len(said)} characters; {why}")
-    if short == args:
-        return called
-    return {**called, "function": {**function, "arguments": json.dumps(short)}}
+def plain_path(path: str) -> str:
+    """A path in the work folder as one name, as the tools resolve it: `./a.py` is `a.py`. A
+    `work/` prefix is a folder of that name to them, and stays."""
+    return posixpath.normpath(path.strip())
 
 
 def noted(said: str, *, anywhere: bool) -> str | None:
@@ -1411,99 +1267,6 @@ def _named(names: Any) -> str:
 
 def _cut(line: str) -> str:
     return line if len(line) <= GIST_CHARS else f"{line[:GIST_CHARS]}…"
-
-
-def _ran_gist(text: str) -> str:
-    """A run's reply, `exit N after S s` and its output, as its exit and its last error: the last
-    line that names one, or the last line it printed."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        return ""
-    head, rest = lines[0], lines[1:]
-    errors = [line for line in rest if ERROR_LINE.match(line)]
-    last = errors[-1] if errors else (rest[-1] if rest else "it printed nothing")
-    return f"{head}; {_cut(last)}"
-
-
-def gist(content: str) -> str:
-    """What a tool reply keeps when compaction shrinks it: what failed and why. On `suncatcher-2`
-    139 of the shrunk replies said only `exit 1`, and after a summary the model couldn't compare
-    its failures (mqucifer/print-shop#39).
-
-    - A bench answer keeps its exit and its verdict line, with the reason, or its usage error.
-    - A run keeps its exit and its last error, or the last line it printed.
-    - A `write` or `edit` that ran a script keeps its first line and what the run did.
-    - Anything else keeps its first line, as before, and an exit alone gains the last line said."""
-    text = content.strip()
-    if not text:
-        return ""
-    body, ran, after = text.partition(RAN)
-    lines = [line.strip() for line in body.splitlines() if line.strip()]
-    first = lines[0]
-    if EXIT_ONLY.match(first):
-        said = next(
-            (line for line in lines if line.startswith(("verdict:", "usage error:"))), None
-        )
-        if said is not None:
-            kept = f"{first}, {_cut(said)}"
-        elif " after " in first:
-            kept = _ran_gist(body)
-        else:
-            kept = f"{first}; {_cut(lines[-1]) if len(lines) > 1 else 'nothing else was said'}"
-    else:
-        kept = _cut(first)
-    if ran:
-        script, _, output = after.partition(": ")
-        kept += f" Ran {script}: {_ran_gist(output)}"
-    return kept
-
-
-def _numbered(text: str) -> str:
-    """A file's lines with their numbers, as `read` shows them."""
-    return "\n".join(f"{n:5}| {line}" for n, line in enumerate(text.splitlines(), 1))
-
-
-def _from_numbered(block: str) -> str | None:
-    """Numbered lines back to the text, or None where they aren't 1, 2, 3... in order."""
-    lines = []
-    for n, line in enumerate(block.split("\n") if block else [], 1):
-        found = NUMBERED.match(line)
-        if found is None or int(found.group(1)) != n:
-            return None
-        lines.append(found.group(2))
-    return "\n".join(lines)
-
-
-def _from_read(reply: str) -> str | None:
-    """The text a whole `read` showed: its head says `lines 1-N of N`."""
-    head, _, rest = reply.partition("\n")
-    found = re.search(r"lines 1-(\d+) of (\d+):$", head)
-    if found is None or found.group(1) != found.group(2):
-        return None
-    text = _from_numbered(rest)
-    return text if text is not None and len(text.splitlines()) == int(found.group(2)) else None
-
-
-def _edited(text: str | None, args: dict[str, Any]) -> str | None:
-    """An `edit` that was carried out, applied as `tools.WorkTools._edit` applies it, or None
-    where it can't be: the text isn't known, or its lines aren't there once."""
-    old, new = args.get("old"), args.get("new")
-    if text is None or not isinstance(old, str) or not isinstance(new, str):
-        return None
-    old, new = _trim(old), _trim(new)
-    lines, want = text.splitlines(), old.split("\n")
-    at = [i for i in range(len(lines) - len(want) + 1) if lines[i : i + len(want)] == want]
-    if len(at) != 1:
-        return None
-    i = at[0]
-    changed = lines[:i] + (new.split("\n") if new else []) + lines[i + len(want) :]
-    return "\n".join(changed) + ("\n" if text.endswith("\n") else "")
-
-
-def _trim(text: str) -> str:
-    """As `tools._trim`: one leading and one trailing newline off."""
-    text = text[1:] if text.startswith("\n") else text
-    return text[:-1] if text.endswith("\n") else text
 
 
 def _sendable(tool_calls: list[Any]) -> list[Any]:

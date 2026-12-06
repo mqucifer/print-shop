@@ -184,6 +184,11 @@ class Recorder:
         self.compacted_at = self.timeline + 1
         self.compactions += 1
         self.calls_since_compaction = 0
+        if "turns_dropped" in event:
+            # Rebuilt from the record (mqucifer/print-shop#527): the turns it dropped and kept,
+            # and the kept turns' reasoning it took out.
+            for key in ("turns_dropped", "turns_kept", "reasoning_dropped"):
+                self.cut[key] = event[key]
         cut = _json(self.cut) if self.cut else None
         self._row(
             "compaction",
@@ -362,6 +367,10 @@ class Recorder:
         return str(found[0]["picked_by"]) if found and found[0]["picked_by"] else UNKNOWN
 
     def _on_snapshot(self, event: dict[str, Any]) -> None:
+        if event.get("why") == "compacted":
+            # A conversation compaction rebuilt from the record (mqucifer/print-shop#527): what
+            # a person said in it was counted when it first came.
+            return
         self._appended(event.get("append") or [], self.requests + 1)
 
     def _on_request(self, event: dict[str, Any]) -> None:

@@ -108,6 +108,12 @@ def _cut_said(said: str | None) -> str:
     if not cut:
         return "what it cut isn't recorded"
     parts = []
+    if "turns_dropped" in cut:
+        # Rebuilt from the record (mqucifer/print-shop#527).
+        parts.append(
+            f"rebuilt from the record: {cut['turns_dropped']} turns dropped, the newest "
+            f"{cut.get('turns_kept', 0)} kept whole"
+        )
     shrunk = cut.get("replies_shrunk") or {}
     if shrunk:
         each = ", ".join(f"{tool} {n}" for tool, n in sorted(shrunk.items()))

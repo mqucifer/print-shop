@@ -15,9 +15,9 @@ from typing import Any
 from print_shop.rounds import facts, prompt, transcript
 from print_shop.rounds import run as run_module
 from print_shop.rounds.run import Run
-from print_shop.rounds.session import EARLIER_NOTE, WITHHELD, Judged, Limits, Session
+from print_shop.rounds.session import EARLIER_NOTE, WITHHELD, Limits, Session
 from tests.rounds_fakes import Scripted, Spoken, tool
-from tests.test_rounds import Echo, session
+from tests.test_rounds import session
 
 NEEDS = [{"id": f"n{i}", "what": "x" * 200} for i in range(4)]
 
@@ -45,9 +45,12 @@ def rebuilds(s: Session, model: Scripted) -> None:
 # Compaction drops what a later call replaced
 
 
-def test_after_three_needs_calls_and_a_compaction_only_the_latest_is_whole(
+def test_after_three_needs_calls_and_a_compaction_only_the_latest_is_said(
     tmp_path: Path,
 ) -> None:
+    # Compaction rebuilds from the record now (mqucifer/print-shop#527): a replaced call is no
+    # longer a note in place, it goes with its turn, and only the latest stays, in the turns kept
+    # whole. A run's record gives the needs as settled.
     model = Scripted(
         [tool("breakdown", parts=["one"] * 40, joins=[], look=[])],
         [tool("needs", needs=NEEDS[:2])],
@@ -62,75 +65,13 @@ def test_after_three_needs_calls_and_a_compaction_only_the_latest_is_whole(
     s = session(tmp_path, model)
     assert s.go().name == "blocked"
     s.compact()
-    sent = arguments(s, "needs")
-    assert sent[-1] == {"needs": NEEDS}, "the latest stays whole"
-    for earlier in sent[:-1]:
-        assert earlier["needs"].startswith("(compacted: ")
-        assert "a later `needs` replaced this: `record/needs.json` holds" in earlier["needs"]
-    asked = arguments(s, "ask")
-    assert asked[-1]["variants"] == [{"name": "B"}] * 20
-    assert asked[0]["variants"].startswith("(compacted: ")
-    assert (asked[0]["question"], asked[0]["stop"]) == ("Which?", "plan"), "short ones stay"
-    broken = arguments(s, "breakdown")
-    assert broken[-1]["parts"] == ["two"] * 40
-    assert "`record/breakdown.md` holds the latest" in broken[0]["parts"]
-    assert transcript.conversation(s.events) == s.messages, "every change is a recorded rewrite"
+    assert arguments(s, "needs") == [{"needs": NEEDS}], "the latest stays whole"
+    # A run's note points at `record/breakdown.md` and its record has the drafted ask
+    # (`test_compact_record.py`).
+    assert arguments(s, "ask") == [] and arguments(s, "breakdown") == []
+    assert transcript.conversation(s.events) == s.messages, "every change is in the records"
     s.compact()
-    assert arguments(s, "needs") == sent, "a second compaction leaves the notes as they are"
-
-
-def test_a_one_off_script_run_once_and_left_becomes_a_note_with_its_gist(
-    tmp_path: Path,
-) -> None:
-    replies = {"run": "exit 0 after 0.5s\nmeasuring\nblock x 3.0-7.5, top z 12.0\n"}
-
-    class Runs(Echo):
-        def call(self, name: Any, raw_args: Any) -> Judged:
-            if name == "run":
-                return Judged("run", "ok", replies["run"])
-            return super().call(name, raw_args)
-
-    model = Scripted(
-        [tool("write", path="make.py", content="a = 1\nb = 2\n" + "# main\n" * 50)],
-        [tool("edit", path="make.py", old="a = 1", new="a = 3")],
-        [tool("edit", path="make.py", old="b = 2", new="b = 4")],
-        [tool("write", path="probe.py", content="# probe\n" * 60)],
-        [tool("run", path="probe.py")],
-        [tool("write", path="again.py", content="# run twice\n" * 60)],
-        [tool("run", path="again.py")],
-        [tool("run", path="again.py")],
-        [tool("run", path="make.py")],
-        [tool("x")],
-        [tool("stop")],
-    )
-    s = session(tmp_path, model, Runs())
-    assert s.go().name == "blocked"
-    s.compact()
-    written = {a["path"]: a["content"] for a in arguments(s, "write")}
-    assert written["probe.py"] == (
-        "(compacted: `probe.py`, a one-off script, run once and left since; it said: exit 0 "
-        "after 0.5s; block x 3.0-7.5, top z 12.0. `read` gives it whole)"
-    )
-    assert written["again.py"] == "# run twice\n" * 60, "run twice, it isn't a one-off"
-    assert "# main" in json.dumps(s.messages), "the main script stays, as one current copy"
-    assert transcript.conversation(s.events) == s.messages
-
-
-def test_no_script_is_a_one_off_until_one_has_changed_three_times(tmp_path: Path) -> None:
-    model = Scripted(
-        [tool("write", path="make.py", content="# main\n" * 50)],
-        [tool("run", path="make.py")],
-        [tool("write", path="probe.py", content="# probe\n" * 60)],
-        [tool("run", path="probe.py")],
-        [tool("run", path="make.py")],
-        [tool("x")],
-        [tool("stop")],
-    )
-    s = session(tmp_path, model)
-    assert s.go().name == "blocked"
-    s.compact()
-    written = {a["path"]: a["content"] for a in arguments(s, "write")}
-    assert written == {"make.py": "# main\n" * 50, "probe.py": "# probe\n" * 60}
+    assert arguments(s, "needs") == [{"needs": NEEDS}], "a second compaction keeps it as it is"
 
 
 def test_only_the_latest_compaction_note_stays_whole(tmp_path: Path) -> None:
@@ -158,15 +99,6 @@ def test_only_the_latest_compaction_note_stays_whole(tmp_path: Path) -> None:
     assert users[-3:] == [EARLIER_NOTE, EARLIER_NOTE, "Compacted. Third."]
     assert len(events(s, "compaction_note")) == 3
     rebuilds(s, model)
-
-
-def test_a_note_from_before_this_is_known_by_its_opening(tmp_path: Path) -> None:
-    model = Scripted([tool("x")], [tool("stop")])
-    s = session(tmp_path, model)
-    s.say("Compacted. Still failing, from `record/CHECKS.md`:\n- `thin a.step`, call 1: FAIL")
-    s.go()
-    s.compact()
-    assert EARLIER_NOTE in [m.get("content") for m in s.messages]
 
 
 # A newest turn too big to fit

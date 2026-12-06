@@ -1122,6 +1122,20 @@ class WorkTools:
         self.observed[path] = digest
         self.changed_by.pop(path, None)
 
+    def given(self, path: str, most: int) -> str | None:
+        """A text file's whole text, given the model outside a `read`, as a compaction gives the
+        main script (mqucifer/print-shop#527): the model has it whole from here, as after a
+        whole `read`. None where it isn't a text file inside the directory, or is over `most`
+        characters."""
+        try:
+            text = read_inside(self.work, path)
+        except (Outside, OSError, UnicodeDecodeError):
+            return None
+        if len(text) > most:
+            return None
+        self._had(path, text)
+        return text
+
     def _observe(self, name: str, args: dict[str, Any]) -> None:
         """After a call that runs something: each file the model had that's now otherwise, and
         what changed it. A `write` or `edit` of the file itself has already said."""

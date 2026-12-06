@@ -15,7 +15,7 @@ from print_shop.rounds import needs, nudge, tools, transcript
 from print_shop.rounds.box import Ran
 from print_shop.rounds.needs import Need
 from print_shop.rounds.run import Run
-from print_shop.rounds.session import COMPACTED, Ending, Judged, Limits, Session, gist
+from print_shop.rounds.session import Limits
 from tests.rounds_fakes import Scripted, tool
 from tests.test_close import Answers
 
@@ -35,76 +35,6 @@ RUN_FAIL = (
 
 
 # What a shrunk reply keeps
-
-
-def test_a_shrunk_reply_keeps_what_failed_and_why_never_only_an_exit_code() -> None:
-    assert gist(BENCH_FAIL) == (
-        "exit 1, verdict: FAIL: pane 2's lip is under 1.2 mm for 30 mm of its edge"
-    )
-    assert gist(RUN_FAIL) == (
-        "exit 1 after 1.8s; TypeError: box() missing 1 required positional argument: 'height'"
-    )
-    assert gist("exit 0 after 0.9s\nmaking\nsaved frame.step\n") == (
-        "exit 0 after 0.9s; saved frame.step"
-    )
-    assert gist("exit 0 after 0.2s\n") == "exit 0 after 0.2s; it printed nothing"
-    assert gist("exit 3\nusage error: the following arguments are required: file\n") == (
-        "exit 3, usage error: the following arguments are required: file"
-    )
-    assert gist("exit 137\n\nthe container was stopped\n") == (
-        "exit 137; the container was stopped"
-    )
-    assert gist(f"Wrote a.py (40 characters).\n\nRan a.py: {RUN_FAIL}") == (
-        "Wrote a.py (40 characters). Ran a.py: exit 1 after 1.8s; TypeError: box() missing 1 "
-        "required positional argument: 'height'"
-    )
-    assert gist("Replaced lines in `a.py`.\nIt now reads:\n  1| x = 1") == (
-        "Replaced lines in `a.py`."
-    )
-    long = gist("exit 1\nverdict: FAIL: " + "x" * 1000)
-    assert len(long) < 320 and long.endswith("…")
-
-
-class Replies:
-    """Tools that answer with the text a test gives each call, by name."""
-
-    specs = [tools.specs()[0]]
-
-    def __init__(self, replies: dict[str, str]) -> None:
-        self.replies = replies
-
-    def call(self, name: Any, raw_args: Any) -> Judged:
-        if name == "stop":
-            return Judged("stop", "ok", "stopped", ending=Ending("blocked", {"reason": "x"}))
-        return Judged(str(name), "ok", self.replies.get(str(name), f"{name} did it"))
-
-
-def test_compaction_shrinks_an_older_failure_to_its_verdict_and_keeps_the_latest_whole(
-    tmp_path: Path,
-) -> None:
-    model = Scripted(
-        [tool("bench", command="capture frame.step")],
-        [tool("run", path="a.py")],
-        [tool("bench", command="capture frame.step")],
-        [tool("run", path="a.py")],
-        [tool("x")],
-        [tool("stop")],
-    )
-    s = Session(
-        tools=Replies({"bench": BENCH_FAIL, "run": RUN_FAIL}),
-        send=model,
-        alias="crew-code-think",
-        events=tmp_path / "events.jsonl",
-        sleep=lambda _: None,
-    )
-    s.begin({"role": "system", "content": "sys"}, {"role": "user", "content": "go"})
-    s.go()
-    s.compact()
-    replies = [m["content"] for m in s.messages if m["role"] == "tool"]
-    assert replies[0] == COMPACTED.format(what=f"bench: {gist(BENCH_FAIL)}")
-    assert replies[1] == COMPACTED.format(what=f"run: {gist(RUN_FAIL)}")
-    assert replies[2] == BENCH_FAIL, "the latest bench answer stays whole"
-    assert replies[3] == RUN_FAIL, "the latest run's reply stays whole"
 
 
 # Each check's tries, in the record

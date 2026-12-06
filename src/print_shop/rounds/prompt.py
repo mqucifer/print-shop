@@ -139,6 +139,15 @@ AGAIN_WHY = {
         "you need, starting with `record/ROUNDS.md`."
     ),
 }
+#: A compaction's conversation, rebuilt from the record (mqucifer/print-shop#527). Its newest
+#: turns follow, then the note: it doesn't send the model to `record/ROUNDS.md`, which every
+#: compaction would then have it read.
+AGAIN_WHY["compacted"] = (
+    "This conversation was compacted: it starts again from the record, as above, and your "
+    "newest turns follow as they were, only the last with its reasoning. After them, a note "
+    "says what stands: the failing checks, the facts and the needs still open. Your files are "
+    "as you left them, and `read` gives any of them whole."
+)
 AGAIN_TRIES = (
     " Each check's latest tries are above, so there's no need to read `record/CHECKS.md`: it "
     "holds the same, and older tries only."
