@@ -81,7 +81,7 @@ from print_shop.rounds.ledger import DesignLedger, now
 from print_shop.rounds.needs import GEOMETRY, UNSURE, Need, Reading
 from print_shop.rounds.send import ALIAS, EFFORT_GIVEN, EFFORTS, UNKNOWN
 from print_shop.rounds.session import Ending, Judged, Limits, Session
-from print_shop.rounds.tools import WorkTools, recorded
+from print_shop.rounds.tools import WorkTools, numbered, recorded
 
 DEFAULT_ROOT = Path("~/print-shop/design-runs").expanduser()
 MET = "met"
@@ -98,6 +98,17 @@ SENT_BACK = "sent_back"
 CONTEXT_FULL = "context_full"
 END_CHECKS = "end_checks"
 FRESH_SEND_BACK = "send_back"
+#: A compaction's conversation, rebuilt from the record as a restart's is (mqucifer/print-shop#527).
+#: It isn't a restart: `restarts` and `restart_kinds` don't count it.
+COMPACTION = "compacted"
+#: The most of a main script a compaction gives whole, in characters: one larger is left to
+#: `read`. (mqucifer/print-shop#527)
+MAIN_COPY_CHARS = 60_000
+#: How a compaction gives the main script, headed as `read` heads a whole file.
+MAIN_COPY = (
+    "Your main script, as it stands now, so there's no need to `read` it again:\n\n"
+    "`{path}`, lines 1-{lines} of {lines}:\n{shown}"
+)
 #: The endings an after-action review follows, each a person's decision.
 DECIDED = (APPROVED, CLOSED)
 #: Stops, which wait for a person and aren't endings. `met` waits for approval.
@@ -302,7 +313,8 @@ class State:
     # The last thing a person said to the model: its kind, who, the text and the call it came
     # before. Every compaction's note says what it asked.
     last_said: dict[str, Any] | None = None
-    # The reasoning-trim switch, as an eval's arm set it at the start: None is off.
+    # The reasoning-trim switch, as the start or a resume set it: the tokens of past reasoning
+    # it trims at and the turns it keeps. None is off (mqucifer/print-shop#527).
     trim_reasoning: dict[str, int] | None = None
     # A note's reopening of the settled needs, until `needs` is taken: who, from what, the needs
     # it set beside the note, and whether they've been shown (mqucifer/print-shop#79).
@@ -763,6 +775,12 @@ class Run:
         # After a compaction, a note: each check whose latest try fails (`holding.py`), the
         # facts, the open needs and what a person last asked (mqucifer/print-shop#78).
         self.session.after_compaction = self.compaction_note
+        # A compaction rebuilds the conversation from the record, as a restart does, and keeps
+        # the newest turns whole (mqucifer/print-shop#527).
+        self.session.from_the_record = self.compacted_opening
+        # What the after-action review says to the model, while it runs: a compaction in it
+        # gives it again.
+        self._review_opening: list[str] | None = None
         self.tools.at_call = lambda: self.session.requests
         # A reply leads with what a stuck model needs said first (`stuck.py`), and the call whose
         # replies have had the line after a call that circled.
@@ -1013,7 +1031,7 @@ class Run:
         run = cls(folder, send, limits, alias, sleep)
         run.state = State(**json.loads((folder / "state.json").read_text(encoding="utf-8")))
         if run.state.trim_reasoning:
-            # An eval's arm turned it on at the start, so every process of the run has it.
+            # The start or a resume turned it on, so every process of the run has it.
             trim = run.state.trim_reasoning
             run.limits = replace(run.limits, trim_reasoning_at=trim["at"], trim_keep=trim["keep"])
             run.session.limits = run.limits
@@ -1451,6 +1469,25 @@ class Run:
         self.ledger.run_effort(self.state.name, effort, EFFORT_GIVEN)
         self.save()
 
+    def set_trim_reasoning(self, at: int, who: str) -> None:
+        """A person's reasoning trim from here on, at a resume (mqucifer/print-shop#527): once
+        past turns' reasoning passes `at` tokens, every turn but the last `trim_keep` loses it, in
+        one step. 0 turns it off. Kept in its state, for every process of the run, and in its
+        events. The same again changes nothing."""
+        if at < 0:
+            raise Refused("--trim-reasoning-at is a count of tokens: 0 turns it off")
+        now = (self.state.trim_reasoning or {}).get("at", 0)
+        if at == now:
+            return
+        keep = self.limits.trim_keep
+        self.state.trim_reasoning = {"at": at, "keep": keep} if at else None
+        self.limits = replace(self.limits, trim_reasoning_at=at)
+        self.session.limits = self.limits
+        self.session._record(
+            "trim_reasoning", at=at, keep=keep, by=who, at_call=self.session.requests
+        )
+        self.save()
+
     def approve(self, by: str, note: str = "") -> Ending:
         """A person's yes. It ends the run: the refinement pass and the delivery come after this."""
         stop = self.state.stop
@@ -1541,6 +1578,7 @@ class Run:
         )
         self.session.say(asked)
         opening.append(asked)
+        self._review_opening = opening
         limits = self.session.limits
         # Its own cap on calls, and none on time: a run cut off by `model_time` is reviewed too.
         self.session.limits = replace(
@@ -1568,6 +1606,7 @@ class Run:
             ending = self.session._ended(Ending("harness_fault", fell))
         finally:
             self.session.limits = limits
+            self._review_opening = None
         self._after_action_ended(n, ending)
         return ending
 
@@ -2255,40 +2294,11 @@ class Run:
         before = self.session.requests + 1
         self.state.restart_kinds.append({"why": why, "before_call": before})
         self.session._record("restart", why=why, before_call=before)
-        state = f"This is round {self.state.round}." if self.state.round else "This is intake."
-        state = f"{state} {self._stops_said()}".strip()
-        for pending in (self.drafted_said(), self.done_refused_said()):
-            if pending:
-                state = f"{state}\n\n{pending}"
-        needs_json = json.dumps([n.plain() for n in self._needs()], indent=1)
-        # A run from before this kept no sender, and those notes come first.
-        older = [NOTE_FROM] * (len(self.state.notes) - len(self.state.notes_from))
-        relayed = [
-            f"A note from {from_words(who)}:\n\n{note}"
-            for note, who in zip(self.state.notes, [*older, *self.state.notes_from], strict=True)
-        ]
-        tries = self._bench_tries()
-        # With no try yet, there's nothing to give, and the message says where they'll be.
-        given = any(one.exit != nudge.USAGE for one in tries)
-        checks = nudge.record(tries, self._wanted(), last=AGAIN_TRIES) if given else ""
-        text = prompt.again(
-            self._start_text(),
-            [*self.state.said, *relayed],
-            needs_json,
-            state,
-            checks,
-            facts.block(self._facts()),
-            why,
-        )
         self.session.begin(
             {"role": "system", "content": prompt.SYSTEM},
-            {"role": "user", "content": text},
+            {"role": "user", "content": self._record_text(why)},
         )
-        # The new start is built with the run's toolset, its required skills given whole.
-        if not self.toolset.legacy:
-            self.state.start_toolset = _toolset_key(self.toolset)
-            self.tools.in_start = frozenset(self.toolset.required)
-        self._skills_given()
+        self._started_again()
         sent = self.state.end_sent
         if sent and why == END_CHECKS:
             # The harness's own note, signed so: kept as what it relayed, and never as what a
@@ -2309,6 +2319,93 @@ class Run:
         for said in after or []:
             self.session.say(said)
         self.save()
+
+    def compacted_opening(self) -> list[dict[str, Any]]:
+        """What a compaction's conversation starts with (mqucifer/print-shop#527): the record, as
+        a restart's first message gives it, and the main script whole. The newest turns follow,
+        and then the compaction's note (`compaction_note`), which says the rest: so the record
+        here leaves out what the note gives whole, the facts, a drafted stop, `done`'s last
+        refusal, the end checks' note, the faults that stand and an open tweak, each said once.
+        The facts listed beside a person's word come again, as in a restart, and so does what
+        the after-action review was told, while it runs."""
+        said = [self._record_text(COMPACTION)]
+        self._started_again()
+        listed = self._facts_listed()
+        if listed:
+            said.append(facts.beside(listed, str((self.state.facts_beside or {}).get("whence"))))
+        said += self._review_opening or []
+        main = self._main_copy()
+        if main:
+            said.append(main)
+        return [
+            {"role": "system", "content": prompt.SYSTEM},
+            *({"role": "user", "content": one} for one in said),
+        ]
+
+    def _record_text(self, why: str) -> str:
+        """The first message of a conversation from the record: the start, the answers and
+        notes, the needs, the facts, the stage and stops, any drafted stop and `done`'s last
+        refusal, and each check's latest tries. A compaction's leaves out the facts, the drafted
+        stop and the refusal, which its note gives."""
+        state = f"This is round {self.state.round}." if self.state.round else "This is intake."
+        state = f"{state} {self._stops_said()}".strip()
+        if why != COMPACTION:
+            for pending in (self.drafted_said(), self.done_refused_said()):
+                if pending:
+                    state = f"{state}\n\n{pending}"
+        needs_json = json.dumps([n.plain() for n in self._needs()], indent=1)
+        # A run from before this kept no sender, and those notes come first.
+        older = [NOTE_FROM] * (len(self.state.notes) - len(self.state.notes_from))
+        relayed = [
+            f"A note from {from_words(who)}:\n\n{note}"
+            for note, who in zip(self.state.notes, [*older, *self.state.notes_from], strict=True)
+        ]
+        tries = self._bench_tries()
+        # With no try yet, there's nothing to give, and the message says where they'll be.
+        given = any(one.exit != nudge.USAGE for one in tries)
+        checks = nudge.record(tries, self._wanted(), last=AGAIN_TRIES) if given else ""
+        return prompt.again(
+            self._start_text(),
+            [*self.state.said, *relayed],
+            needs_json,
+            state,
+            checks,
+            facts.block(self._facts()) if why != COMPACTION else "",
+            why,
+        )
+
+    def _started_again(self) -> None:
+        """A conversation's new start is built with the run's toolset, its required skills given
+        whole."""
+        if not self.toolset.legacy:
+            self.state.start_toolset = _toolset_key(self.toolset)
+            self.tools.in_start = frozenset(self.toolset.required)
+        self._skills_given()
+
+    def _main_script(self) -> str | None:
+        """The run's main script: the one its last `done` named, or else the `.py` file written
+        and edited most often, the latest of any tied. None while there's none."""
+        named = (self.state.done_args or {}).get("script")
+        if isinstance(named, str) and named.strip():
+            return named.strip().removeprefix("./")
+        changes = self.session.changes
+        scripts = [path for path in changes if path.endswith(".py")]
+        if not scripts:
+            return None
+        return max(scripts, key=lambda path: (changes[path], self.session.changed_at[path]))
+
+    def _main_copy(self) -> str:
+        """The main script whole, as it stands now and numbered as `read` gives it, so the model
+        needn't read it again after each compaction (mqucifer/print-shop#527): the model has it
+        whole from here, as after a `read`. Empty when there's none, it isn't text, or it's over
+        `MAIN_COPY_CHARS`."""
+        path = self._main_script()
+        text = self.tools.given(path, MAIN_COPY_CHARS) if path else None
+        if text is None or path is None:
+            return ""
+        lines = text.splitlines()
+        shown = "\n".join(numbered(lines, 0, len(lines)))
+        return MAIN_COPY.format(path=path, lines=len(lines), shown=shown)
 
     def _start_text(self) -> str:
         given = sorted(

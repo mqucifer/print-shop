@@ -12,7 +12,6 @@ import pytest
 
 from print_shop.rounds import tools, transcript
 from print_shop.rounds.session import (
-    COPY_AT,
     CUT_OFF,
     NOT_NOW,
     QUIET,
@@ -469,120 +468,6 @@ def test_a_finished_call_keeps_its_reasoning(tmp_path: Path) -> None:
     session(tmp_path, model).go()
     kept = next(m for m in model.bodies[1]["messages"] if m["role"] == "assistant")
     assert kept["reasoning_content"] == "done thinking"
-
-
-# One current copy of each file
-
-
-SCRIPT = "a = 1\nb = 2\nc = 3\n"
-
-
-def edited(tmp_path: Path, *more: Any) -> tuple[Session, Scripted]:
-    model = Scripted(
-        [tool("write", path="make.py", content=SCRIPT)],
-        [tool("edit", path="make.py", old="b = 2", new="b = 20")],
-        [tool("edit", path="make.py", old="c = 3", new="c = 30\nd = 4")],
-        [tool("run", path="make.py")],
-        *more,
-        [tool("blocked", reason="x")],
-    )
-    s = session(tmp_path, model)
-    assert s.go().name == "blocked"
-    return s, model
-
-
-def file_text(s: Session) -> str:
-    return json.dumps(s.messages)
-
-
-def test_compaction_keeps_one_current_copy_of_an_edited_file(tmp_path: Path) -> None:
-    s, _ = edited(tmp_path)
-    s.compact()
-    write = s.messages[2]["tool_calls"][0]["function"]["arguments"]
-    assert json.loads(write)["content"].startswith("(compacted: ")
-    for i in (4, 6):
-        args = json.loads(s.messages[i]["tool_calls"][0]["function"]["arguments"])
-        assert args["old"].startswith("(compacted: ") and args["new"].startswith("(compacted: ")
-    first_reply = s.messages[5]["content"]
-    assert first_reply == "(compacted: edit: edit did it)"
-    last_reply = s.messages[7]["content"]
-    found = COPY_AT.search(last_reply)
-    assert found is not None and found.group(1) == "make.py"
-    assert last_reply[found.end() :] == ("    1| a = 1\n    2| b = 20\n    3| c = 30\n    4| d = 4")
-    assert file_text(s).count("a = 1") == 1, "one copy"
-    assert transcript.conversation(s.events) == s.messages
-
-
-def test_a_later_edit_starts_from_the_copy_and_the_old_copy_goes(tmp_path: Path) -> None:
-    s, model = edited(tmp_path)
-    s.compact()
-    model.turns = [
-        [tool("edit", path="make.py", old="a = 1", new="a = 10")],
-        [tool("x")],
-        [tool("blocked", reason="x")],
-    ]
-    assert s.go().name == "blocked"
-    s.compact()
-    copies = [
-        m["content"]
-        for m in s.messages
-        if m["role"] == "tool" and COPY_AT.search(str(m["content"]))
-    ]
-    assert len(copies) == 1
-    assert copies[0].endswith("    1| a = 10\n    2| b = 20\n    3| c = 30\n    4| d = 4")
-    assert s.messages[7]["content"] == "(compacted: edit: edit did it)"
-
-
-def test_an_edit_in_the_newest_turn_keeps_the_text_and_its_edits_whole(tmp_path: Path) -> None:
-    model = Scripted(
-        [tool("write", path="make.py", content=SCRIPT)],
-        [tool("edit", path="make.py", old="b = 2", new="b = 20")],
-    )
-    s = session(tmp_path, model, calls=2)
-    assert s.go().name == "call_cap"
-    s.compact()
-    assert SCRIPT in json.loads(s.messages[2]["tool_calls"][0]["function"]["arguments"])["content"]
-    assert not any(COPY_AT.search(str(m.get("content"))) for m in s.messages)
-
-
-def test_a_copy_that_cant_be_rebuilt_keeps_the_text_and_its_edits_whole(tmp_path: Path) -> None:
-    # The second edit's lines aren't in the text the conversation has: a run changed the file.
-    model = Scripted(
-        [tool("write", path="make.py", content=SCRIPT)],
-        [tool("edit", path="make.py", old="b = 2", new="b = 20")],
-        [tool("edit", path="make.py", old="e = 5", new="e = 50")],
-        [tool("x")],
-        [tool("blocked", reason="x")],
-    )
-    s = session(tmp_path, model)
-    s.go()
-    s.compact()
-    assert not any(COPY_AT.search(str(m.get("content"))) for m in s.messages)
-    args = json.loads(s.messages[6]["tool_calls"][0]["function"]["arguments"])
-    assert args["new"] == "e = 50", "as before: the text and every edit since stay whole"
-
-
-def test_a_whole_read_is_a_files_text_to_edit_from(tmp_path: Path) -> None:
-    class Reads(Desk):
-        def call(self, name: Any, raw: Any) -> Judged:
-            if name != "read":
-                return super().call(name, raw)
-            lines = SCRIPT.splitlines()
-            shown = "\n".join(f"{n:5}| {line}" for n, line in enumerate(lines, 1))
-            reply = f"`make.py`, lines 1-3 of 3:\n{shown}"
-            return Judged("read", "ok", reply, detail={"whole": True})
-
-    model = Scripted(
-        [tool("read", path="make.py")],
-        [tool("edit", path="make.py", old="b = 2", new="b = 20")],
-        [tool("x")],
-        [tool("blocked", reason="x")],
-    )
-    s = session(tmp_path, model, Reads())
-    s.go()
-    s.compact()
-    assert s.messages[3]["content"].startswith("(compacted: read: ")
-    assert s.messages[5]["content"].endswith("    1| a = 1\n    2| b = 20\n    3| c = 3")
 
 
 # A compaction's note isn't a file's text

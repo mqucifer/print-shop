@@ -2,11 +2,10 @@
 """A run of the local model in rounds on the bench. `docs/rounds.md` says what it does.
 
 scripts/rounds.py start NAME --request FILE [--reference FILE]... [--right FILE]
-                  [--trim-reasoning] [--start-lessons-chars N]    intake, then rounds; a right
-                  [--assembly-run]                                answer is the scenario's ranges;
-                  [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     the trim is an eval arm's, off;
-                  [--effort off|low|high|xhigh]
-                                                                  the start's lessons fit N
+                  [--trim-reasoning | --trim-reasoning-at N]      intake, then rounds; a right
+                  [--start-lessons-chars N] [--assembly-run]      answer is the scenario's ranges;
+                  [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     the trim is off unless given;
+                  [--effort off|low|high|xhigh]                   the start's lessons fit N
                                                                   characters, 6000 unless given;
                                                                   an assembly run puts the given
                                                                   parts together, making none;
@@ -18,7 +17,8 @@ scripts/rounds.py start NAME --request FILE [--reference FILE]... [--right FILE]
                                                                   body, in place of the alias's
 scripts/rounds.py resume NAME [--note FILE] [--from WHO] [--reopen-needs] [--assembly-run]
                   [--glass-lips [FRAME=]FULL,LEAST,MINVIS]...     go on after a stop; an effort
-                  [--effort off|low|high|xhigh]                   holds from here on
+                  [--effort off|low|high|xhigh]                   holds from here on, and so
+                  [--trim-reasoning-at N]                         does a trim, 0 off
 scripts/rounds.py resume NAME --approve --by WHO [--note FILE] [--study-limits FILE]
                                                                   a person's yes, a settings
                                                                   study queued of each part
@@ -127,6 +127,13 @@ EFFORT = (
     "the reasoning effort sent in each call's body, in place of the alias's, which LiteLLM lets "
     "it beat. The run's record says it. At a resume it holds from here on; with none, the run "
     "goes on at whatever it had"
+)
+
+#: Said of `--trim-reasoning-at`, at `start` and at `resume` (mqucifer/print-shop#527).
+TRIM_REASONING_AT = (
+    f"past reasoning over N tokens keeps only the last {TRIM_KEEP} turns', in one step, so the "
+    "prefix cache misses once. Off unless given; at a resume it holds from here on, and 0 turns "
+    "it off. The 527 study suggests 80000 for a design run's trial"
 )
 
 
@@ -470,12 +477,14 @@ def main() -> int:
     start.add_argument(
         "--right", type=Path, help="the scenario's right answer, as ranges: kept from the model"
     )
-    start.add_argument(
+    trim = start.add_mutually_exclusive_group()
+    trim.add_argument(
         "--trim-reasoning",
         action="store_true",
         help=f"an eval's arm: past reasoning over {TRIM_AT:,} tokens keeps only the last "
         f"{TRIM_KEEP} turns', in one step, for the whole run. Off unless given",
     )
+    trim.add_argument("--trim-reasoning-at", type=int, metavar="N", help=TRIM_REASONING_AT)
     start.add_argument(
         "--start-lessons-chars",
         type=int,
@@ -506,6 +515,7 @@ def main() -> int:
         help=GLASS_LIPS,
     )
     resume.add_argument("--effort", choices=EFFORTS, help=EFFORT)
+    resume.add_argument("--trim-reasoning-at", type=int, metavar="N", help=TRIM_REASONING_AT)
     resume.add_argument("--note", type=Path)
     resume.add_argument(
         "--from",
@@ -666,6 +676,15 @@ def main() -> int:
                     "--effort goes with a resume that goes on: an approval or a close sets none, "
                     "and its after-action review goes at the run's own"
                 )
+            if (
+                args.command == "resume"
+                and args.trim_reasoning_at is not None
+                and (args.approve or args.close)
+            ):
+                raise Refused(
+                    "--trim-reasoning-at goes with a resume that goes on: an approval or a close "
+                    "sets none"
+                )
             if args.command == "resume" and args.approve:
                 note = args.note.read_text(encoding="utf-8") if args.note else ""
                 ending = Run.load(folder, _no_model).approve(args.by, note)
@@ -708,9 +727,11 @@ def main() -> int:
                         scores.load_right(args.right)
                     except scores.NotRight as exc:
                         raise Refused(str(exc)) from exc
+                trim_at = TRIM_AT if args.trim_reasoning else (args.trim_reasoning_at or 0)
+                if trim_at < 0:
+                    raise Refused("--trim-reasoning-at is a count of tokens")
                 limits = Limits(
-                    trim_reasoning_at=TRIM_AT if args.trim_reasoning else 0,
-                    start_lessons_chars=args.start_lessons_chars,
+                    trim_reasoning_at=trim_at, start_lessons_chars=args.start_lessons_chars
                 )
                 run = Run.start(
                     root,
@@ -745,6 +766,8 @@ def main() -> int:
                     run.set_glass_lips(args.glass_lips, args.by or args.note_from)
                 if args.effort:
                     run.set_effort(args.effort, args.by or args.note_from)
+                if args.trim_reasoning_at is not None:
+                    run.set_trim_reasoning(args.trim_reasoning_at, args.by or args.note_from)
                 if args.send_back:
                     told = run.send_back(args.by, note, args.reopen_needs, args.fresh)
                 else:

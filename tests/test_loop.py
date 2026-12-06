@@ -300,7 +300,12 @@ def test_the_index_shows_the_harnesss_record_and_peoples_words_at_their_calls(
     run._note("The light has to pass\nthrough every pane.", "sponsor")
     run.session.compact()
     run.session._record(
-        "compacted", estimated=130_000, estimated_after=40_000, prompt_before=1000, before_call=9
+        "compacted",
+        estimated=130_000,
+        estimated_after=40_000,
+        prompt_before=1000,
+        before_call=9,
+        **run.session.rebuilt,
     )
     shown = "\n".join(after_action.index(run.ledger, "r"))
     assert "2: edit\n   a failed edit: edit.closest" in shown
@@ -310,13 +315,14 @@ def test_the_index_shows_the_harnesss_record_and_peoples_words_at_their_calls(
         "[said 1] before call 9, note from sponsor:\n    > The light has to pass\n"
         "    > through every pane."
     ) in shown
+    # Compaction rebuilds from the record now (mqucifer/print-shop#527): it drops turns, and
+    # shrinks no reply in place.
     assert (
-        "(before call 9: compaction at about 130,000 tokens: 5 tool replies shrunk to a line "
-        "(bench 3, edit 1, write 1); the reasoning of 6 turns dropped; 2 `write` or `edit` texts "
-        "made a note)"
-    ) in shown, "a whole read stays, and call 7's reasoning went at once, cut off at the limit"
+        "(before call 9: compaction at about 130,000 tokens: rebuilt from the record: 5 turns "
+        "dropped, the newest 3 kept whole; the reasoning of 6 turns dropped)"
+    ) in shown, "call 7's reasoning went at once, cut off at the limit"
     cut = rows(run.ledger, "SELECT said FROM timeline WHERE kind='compaction'")[0]["said"]
-    assert json.loads(cut)["replies_shrunk"] == {"bench": 3, "edit": 1, "write": 1}
+    assert json.loads(cut) == {"turns_dropped": 5, "turns_kept": 3, "reasoning_dropped": 6}
     assert [r["why"] for r in rows(run.ledger, "SELECT why FROM refusals")] == ["edit.closest"]
 
 
