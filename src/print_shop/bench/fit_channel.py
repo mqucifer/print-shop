@@ -300,6 +300,17 @@ def _end(
         end.update(side=None, faces_up=False)
         report.line(f"{at}: {name} has no side to lie on, so which way it faces isn't read")
         return end
+    if len(side) != 2 or side[1] not in AXES:
+        # A face off an axis, named by its normal (mqucifer/print-shop#521).
+        end.update(side=side, faces_up=False)
+        report.line(f"{at}: {name} is laid on a tilted face, {side}, so which way it faces "
+                    "isn't read")
+        wrong.append(
+            f"in {name}, which way it opens isn't read: {name} is laid on a tilted face, {side}, "
+            "and a tilted side is read only by `fit-bed`'s fit. Lay it on a face square to an "
+            "axis to read its channel"
+        )
+        return end
     up = up_of(assembly, name, side)
     faces = float(gap["toward"] @ up) > 1 - UP
     end.update(side=side, faces_up=faces)

@@ -52,11 +52,14 @@ AXIS_NAMES = {"x": 0, "y": 1, "z": 2}
 
 
 def facing(normal: np.ndarray) -> str:
-    """The way a normal faces: `+z` within `AXIS_TOL` of an axis, else its three figures."""
+    """The way a normal faces: `+z` within `AXIS_TOL` of an axis, an angle, else its three
+    figures. It was held to 1 less its cosine within `AXIS_TOL`, which let a face 2.6° off an
+    axis read as facing it (mqucifer/print-shop#521): a radial end face 2° off x was then
+    sought in the plane x was at its middle, and found in none."""
     for name, k in AXIS_NAMES.items():
-        if abs(abs(normal[k]) - 1.0) <= AXIS_TOL:
+        if abs(normal[k]) >= math.cos(AXIS_TOL):
             return f"{'+' if normal[k] > 0 else '-'}{name}"
-    return "(" + ", ".join(f"{v:.3f}" for v in normal) + ")"
+    return "(" + ", ".join(f"{round(float(v), 3) + 0.0:.3f}" for v in normal) + ")"
 
 
 def _at(p: Any, places: int = 4) -> list[float]:
