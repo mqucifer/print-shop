@@ -428,8 +428,9 @@ class State:
     # left open. Each part-file write until then is answered naming them (mqucifer/print-shop#525).
     needs_unsent: dict[str, Any] | None = None
     # The call each check's same-verdict count starts after (mqucifer/print-shop#525): the last
-    # `blocked`, or the last resume or send-back, which go on from any stop. An ask sent, its
-    # questions and a set-aside are read from the ledger and the asides.
+    # `blocked`, or the last word from a person, a resume with answers, a pick or a note, a
+    # send-back or a tweak (`_spoken`). An ask sent, its questions and a set-aside are read from
+    # the ledger and the asides.
     checks_from: int = 0
     # Each part approved again since the last stop for approval, by its file: its line as the
     # model was told it.
@@ -1127,6 +1128,8 @@ class Run:
         if note.strip():
             self._note(note.strip(), note_from)
             arrived.append(("note", note_from))
+        if arrived:
+            self._spoken()
         told.append(self._set_beside())
         told.append(self._facts_beside(arrived))
         # How the run holds each fault of a fix-first's list, and any it took the place of
@@ -1345,6 +1348,13 @@ class Run:
             self.work, facts.RECORD, facts.record(self._facts(), self.state.facts_changed)
         )
 
+    def _spoken(self) -> None:
+        """A person's word has come, a pick, answers, a note, a send-back or a tweak: each
+        check's same-verdict count starts again (mqucifer/print-shop#525). A resume with nothing
+        new, after a crash or a limit, doesn't: restarted often, a run would never have to
+        ask."""
+        self.state.checks_from = self.session.requests
+
     def _go_on(self) -> None:
         """A new process's part of the run, under the code it's running on."""
         commit, dirty = repository_version()
@@ -1355,9 +1365,6 @@ class Run:
         # (mqucifer/print-shop#417). A send-back of an approved part didn't, and was ended
         # before its first call by its whole history of compactions (mqucifer/print-shop#453).
         self.state.progress_at = self.session.requests
-        # A person has spoken: each check's same-verdict count starts again
-        # (mqucifer/print-shop#525).
-        self.state.checks_from = self.session.requests
         self.session._record("resumed", commit=self.state.harness[-1])
         self.ledger.run_resumed(self.state.name)
         kept = self._facts()
@@ -1790,6 +1797,7 @@ class Run:
         if ending == APPROVED:
             self._withdraw(n, by, note.strip(), sent)
         self._go_on()
+        self._spoken()
         if fresh:
             # Before the note is kept, so the new conversation has it once: as the message
             # after its start.
@@ -1946,6 +1954,7 @@ class Run:
             script=script,
         )
         self._go_on()
+        self._spoken()
         self.session._record(
             "tweak", n=n, by=by, approval=approval, regions=[one.plain() for one in regions]
         )
@@ -2755,7 +2764,7 @@ class Run:
         elif asked and asked == since_call:
             since = f"since you last asked, at call {asked}"
         elif went_on:
-            since = f"since the run last stopped and went on, at call {went_on}"
+            since = f"since a person last spoke or the run ended `blocked`, at call {went_on}"
         elif runs:
             since = "without passing as a need checks it"
         else:

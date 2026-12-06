@@ -342,18 +342,26 @@ def test_a_blocked_ending_starts_the_count_again(tmp_path: Path) -> None:
     assert run.bench_refused(WALL.split()) is None
 
 
-def test_a_resume_starts_the_count_again(tmp_path: Path) -> None:
+def test_a_silent_resume_keeps_the_count_and_one_with_a_note_starts_it_again(
+    tmp_path: Path,
+) -> None:
+    """A resume after a crash or a limit brings nothing new: restarted often, a run would never
+    have to ask."""
     run = started(tmp_path, *walls(4), answers=("FAIL",) * 4, limits=Limits(calls=4))
     assert run.drive().name == "call_cap"
     refused = run.bench_refused(WALL.split())
     assert refused is not None and "without passing" in refused.reply
+    silent = Run.load(run.folder, Scripted([tool("blocked", reason="x")]), sleep=lambda _: None)
+    silent.resume()
+    assert silent.state.checks_from == 0
+    assert silent.bench_refused(WALL.split()) is not None
     back = Run.load(run.folder, Scripted([tool("blocked", reason="x")]), sleep=lambda _: None)
     back.resume(note="Go on.", note_from="sponsor")
     assert back.bench_refused(WALL.split()) is None
     four_failed(back, WALL.split(), 5)
     again_refused = back.bench_refused(WALL.split())
     assert again_refused is not None
-    assert "since the run last stopped and went on, at call 4" in again_refused.reply
+    assert "since a person last spoke or the run ended `blocked`, at call 4" in again_refused.reply
 
 
 def test_a_send_back_starts_the_count_again(tmp_path: Path) -> None:
