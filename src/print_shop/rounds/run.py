@@ -2692,6 +2692,124 @@ class Run:
             return None
         return {"said": "\n\n".join(lines), "detail": detail, "lead": lead}
 
+    def bench_refused(self, argv: list[str]) -> Judged | None:
+        """A bench command not run: its check has failed `Limits.same_verdict` times with the
+        same verdict since it last passed as a need checks it, and since the run last asked a
+        person, an ask sent or its questions, or set it aside (mqucifer/print-shop#525). On a
+        design run one check failed many times running, nudged each time, and the run never
+        asked. The refusal names the check, its tries and the way on: `ask`, or `set_aside`
+        where it can take the check. It changes what the model does next, never what a check
+        reads: `done` reads each need as ever."""
+        check = nudge.check_of(argv)
+        if (
+            not check[0]
+            or nudge.command_of(check) in holding.ON_THE_WAY
+            or unprintable.on_given(argv)
+        ):
+            return None
+        wanted = self._wanted()
+        asked = self._last_asked_call()
+        aside = max(
+            (
+                int(a["at_call"])
+                for a in self.state.asides
+                if (str(a.get("command")), tuple(a.get("files") or ())) == check
+            ),
+            default=0,
+        )
+        after = self.limits.same_verdict
+        tries = nudge.same_verdict(self._judged_tries(), check, wanted, max(asked, aside), after)
+        if not tries:
+            return None
+        runs = nudge.wanted_for(check, wanted)
+        if aside and aside >= asked:
+            since = f"since you set it aside at call {aside}"
+        elif asked:
+            since = f"since you last asked, at call {asked}"
+        elif runs:
+            since = "without passing as a need checks it"
+        else:
+            since = "without passing"
+        ask = (
+            "`ask`, showing what you have and what these tries read, and asking for what you "
+            "need, then `send_ask`"
+        )
+        held = [h for h in self._holding() if h.check == check and not h.needs]
+        if runs:
+            named = ", ".join(f"`{w.need}`" for w in runs)
+            way = (
+                f"{ask}. `set_aside` can't take it, as {named} runs it and `done` reads it. If it "
+                "can't be done, end with `blocked`, saying what's missing."
+            )
+        elif held:
+            way = (
+                f"{ask}; or, if it doesn't apply to the part, `set_aside` it with why, for the "
+                "person at the next stop. If it can't be done, end with `blocked`, saying what's "
+                "missing."
+            )
+        else:
+            way = f"{ask}; or, if it can't be done, end with `blocked`, saying what's missing."
+        reply = nudge.same_verdict_said(check, tries, wanted, since, way)
+        detail = {
+            "same_verdict": {
+                "command": check[0],
+                "files": list(check[1]),
+                "verdict": nudge.verdict_of(tries[-1]),
+                "calls": [one.at_call for one in tries],
+                "after": after,
+                "since": max(asked, aside),
+                "needs": [w.need for w in runs],
+            }
+        }
+        return Judged("bench", "failed", reply, "same_verdict", detail=detail)
+
+    def _last_asked_call(self) -> int:
+        """The call the run last asked a person at, an ask sent or its questions, or 0."""
+        found = 0
+        for table in ("picks", "questions"):
+            rows = self.ledger.rows(
+                f"SELECT MAX(at_call) AS at FROM {table} WHERE run=?", self.state.name
+            )
+            found = max(found, int(rows[0]["at"] or 0) if rows else 0)
+        return found
+
+    def _judged_tries(self) -> list[nudge.Try]:
+        """Every bench call, oldest first, a need's own command read against its need: one that
+        meets it, a verdict its need declares passing among them, is a pass whatever its exit,
+        and one that doesn't is a failure (mqucifer/print-shop#525)."""
+        wanted = self._needs_now()
+        found: list[nudge.Try] = []
+        for row in self.ledger.rows(
+            "SELECT at_call, argv, exit, verdict, why, numbers FROM bench_calls WHERE run=? "
+            "ORDER BY id",
+            self.state.name,
+        ):
+            argv = json.loads(row["argv"])
+            code, verdict, why = int(row["exit"]), row["verdict"], row["why"]
+            for need in wanted:
+                if (
+                    code == nudge.USAGE
+                    or need.by != "bench"
+                    or not need.command
+                    or nudge.differences(argv, need.argv())
+                    or nudge.check_of(need.argv()) != nudge.check_of(argv)
+                ):
+                    continue
+                record = {
+                    "verdict": str(verdict or ""),
+                    "why": str(why or ""),
+                    "numbers": json.loads(row["numbers"]) if row["numbers"] else {},
+                }
+                reading = needs.judge(need, code, f"verdict: {verdict}: {why}", record)
+                if reading.passed:
+                    code = 0
+                elif code == 0:
+                    code, verdict = 1, f"{verdict or 'OK'}, short of `{need.id}`"
+                    why = reading.why or why
+                break
+            found.append(nudge.Try(int(row["at_call"]), argv, code, verdict, why))
+        return found
+
     def script_benched(self, calls: list[dict[str, Any]]) -> None:
         """Each bench command the model's own script ran, kept in the ledger as a bench call at
         that `run`'s call, marked `via` `run` (mqucifer/print-shop#161). On the first eval with

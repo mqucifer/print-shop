@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from print_shop.rounds.session import ACT_NEXT, Session
+from print_shop.rounds import nudge
+from print_shop.rounds.needs import Need
+from print_shop.rounds.session import ACT_NEXT, Limits, Session
 from tests.rounds_fakes import Scripted, tool
 from tests.test_asking import CIRCLING, DRAFTING, THINKING, Desk, Killed, cut, events, rebuilds
 from tests.test_asking import session as a_session
+from tests.test_holding import replies, settled, started
 
 # 1. A cut-off turn is followed by an action
 
@@ -146,3 +150,175 @@ def test_the_index_row_names_the_cut_it_was_refused_after(tmp_path: Path) -> Non
     rows = run.ledger.rows("SELECT at_call, said FROM timeline WHERE kind='asked'")
     assert [json.loads(r["said"]).get("after_cut") for r in rows] == [None, 1]
 
+
+
+# 2. The same check failing the same way is asked about before it runs again
+
+WALL = "wall pane.step references/frame.step --hole 1,2,3"
+
+
+def walls(n: int, *figures: str) -> list[Any]:
+    """`n` tries of the wall check, each at the next figure, or with none past them."""
+    return [
+        tool("bench", command=f"{WALL} --min-wall {figures[i]}" if i < len(figures) else WALL)
+        for i in range(n)
+    ]
+
+
+def ran_walls(run: Any) -> int:
+    return sum(1 for argv in run.box.asked if argv[0] == "wall")
+
+
+def test_a_check_failing_the_same_way_4_times_isnt_run_again_until_asked(tmp_path: Path) -> None:
+    run = started(
+        tmp_path,
+        *walls(5, "2", "1.5", "1", "0.5", "0.4"),
+        tool("bench", command="info pane.step"),
+        answers=("FAIL", "FAIL", "FAIL", "FAIL", "OK"),
+    )
+    assert run.drive().name == "blocked"
+    told = replies(run)
+    assert [t["outcome"] for t in told[:4]] == ["ok"] * 4
+    refused = told[4]
+    assert (refused["outcome"], refused["why"]) == ("failed", "same_verdict")
+    assert ran_walls(run) == 4, "the fifth isn't run"
+    said = refused["reply"]
+    assert said.startswith(
+        "Not run: `wall` on `pane.step`, `references/frame.step` has failed 4 times with the same "
+        "verdict, FAIL, without passing, whatever its other arguments:"
+    )
+    assert "- call 1, `--hole 1,2,3 --min-wall 2`, the first try: FAIL" in said
+    assert "- call 4, `--min-wall 0.5` (first try: `--min-wall 2`): FAIL" in said
+    assert "`ask`, showing what you have" in said and "`set_aside` it with why" in said
+    assert "`blocked`" in said
+    assert refused["detail"]["same_verdict"] == {
+        "command": "wall",
+        "files": ["pane.step", "references/frame.step"],
+        "verdict": "FAIL",
+        "calls": [1, 2, 3, 4],
+        "after": 4,
+        "since": 0,
+        "needs": [],
+    }
+    assert told[5]["outcome"] == "ok", "every other check runs"
+
+
+def test_tries_with_other_verdicts_between_dont_count_toward_it(tmp_path: Path) -> None:
+    run = started(
+        tmp_path,
+        *walls(7),
+        answers=("FAIL", "DISAGREE", "FAIL", "DISAGREE", "FAIL", "FAIL"),
+    )
+    assert run.drive().name == "blocked"
+    told = replies(run)
+    assert [t["outcome"] for t in told[:7]] == ["ok"] * 6 + ["failed"]
+    assert told[6]["detail"]["same_verdict"]["calls"] == [1, 3, 5, 6]
+
+
+def test_no_answer_four_times_is_the_same_verdict_and_only_ask_lets_it_run(
+    tmp_path: Path,
+) -> None:
+    """A disagreement isn't held, so `set_aside` can't take it: the way on is to ask."""
+    run = started(tmp_path, *walls(5), answers=("DISAGREE",) * 4)
+    assert run.drive().name == "blocked"
+    said = replies(run)[4]["reply"]
+    assert "with the same verdict, DISAGREE" in said
+    assert "set_aside" not in said
+
+
+def test_a_set_aside_lets_it_run_and_the_count_starts_from_it(tmp_path: Path) -> None:
+    run = started(
+        tmp_path,
+        *walls(4),
+        tool("set_aside", check=WALL, why="The hole is cut after printing."),
+        *walls(5),
+        answers=("FAIL",) * 8,
+    )
+    assert run.drive().name == "blocked"
+    told = replies(run)
+    assert told[4]["outcome"] == "ok"
+    assert [t["outcome"] for t in told[5:9]] == ["ok"] * 4
+    assert told[9]["why"] == "same_verdict"
+    assert "since you set it aside at call 5" in told[9]["reply"]
+    assert told[9]["detail"]["same_verdict"]["calls"] == [6, 7, 8, 9]
+
+
+def test_a_pass_as_the_need_checks_it_starts_the_count_again_and_one_at_other_figures_doesnt(
+    tmp_path: Path,
+) -> None:
+    need = Need("walls", "the walls hold", "chosen", "bench", command=f"{WALL} --min-wall 1.2")
+    run = started(
+        tmp_path,
+        *walls(3, "1.2", "1.2", "1.2"),
+        tool("bench", command=f"{WALL} --min-wall 1.2"),
+        *walls(3, "0.5", "1.2", "1.2"),
+        tool("bench", command=f"{WALL} --min-wall 0.3"),
+        tool("bench", command=f"{WALL} --min-wall 1.2"),
+        tool("bench", command=f"{WALL} --min-wall 1.2"),
+        answers=("FAIL", "FAIL", "FAIL", "OK", "OK", "FAIL", "FAIL", "FAIL", "FAIL"),
+    )
+    settled(run, need)
+    assert run.drive().name == "blocked"
+    told = replies(run)
+    # The pass at call 4 is the need's: the count starts again. The pass at 0.5 isn't.
+    assert [t["outcome"] for t in told[:9]] == ["ok"] * 9
+    refused = told[9]
+    assert refused["why"] == "same_verdict"
+    assert refused["detail"]["same_verdict"]["calls"] == [6, 7, 8, 9]
+    assert refused["detail"]["same_verdict"]["needs"] == ["walls"]
+    # A try at other figures reads the same need, so it counts.
+    assert "- call 8, `--min-wall 0.3`" in refused["reply"]
+    assert "`set_aside` can't take it, as `walls` runs it and `done` reads it" in refused["reply"]
+    assert "without passing as a need checks it" in refused["reply"]
+
+
+def test_a_verdict_its_need_declares_passing_is_a_pass(tmp_path: Path) -> None:
+    """A part meant to come out reads `NOT HELD`, the bench's exit 1: its need's own command
+    passing isn't a failure, however many times it's read."""
+    slide = "clearance pane.step references/frame.step --slide +z"
+    need = Need(
+        "out", "the pane lifts out", "chosen", "bench", command=slide, verdicts=["NOT HELD"]
+    )
+    run = started(
+        tmp_path, *[tool("bench", command=slide)] * 5, answers=("NOT HELD",) * 5
+    )
+    settled(run, need)
+    assert run.drive().name == "blocked"
+    assert [t["outcome"] for t in replies(run)[:5]] == ["ok"] * 5
+
+
+def test_an_ask_sent_since_lets_it_run(tmp_path: Path) -> None:
+    run = started(tmp_path, *walls(4), answers=("FAIL",) * 4)
+    assert run.drive().name == "blocked"
+    argv = WALL.split()
+    refused = run.bench_refused(argv)
+    assert refused is not None and refused.why == "same_verdict"
+    run.ledger.asked(run.state.name, 1, 1, None, "Which wall?", [], "", 5)
+    assert run.bench_refused(argv) is None
+
+
+def test_the_count_leaves_out_wrong_commands_and_passes_at_other_settings() -> None:
+    def tried(n: int, lip: str, code: int, verdict: str) -> nudge.Try:
+        return nudge.Try(n, ["wall", "a.step", "--min-wall", lip], code, verdict)
+
+    need = "wall a.step --min-wall 1.2"
+    wanted = [nudge.Wanted("w", need, need.split())]
+    check = ("wall", ("a.step",))
+    tries = [
+        tried(1, "1.2", 1, "FAIL"),
+        tried(2, "0.5", 0, "OK"),
+        tried(3, "1.2", 3, ""),
+        tried(4, "1.2", 1, "FAIL"),
+        tried(5, "1", 1, "FAIL"),
+    ]
+    assert nudge.same_verdict(tries, check, wanted, 0, 4) == []
+    more = [*tries, tried(6, "1.2", 1, "FAIL")]
+    assert [t.at_call for t in nudge.same_verdict(more, check, wanted, 0, 4)] == [1, 4, 5, 6]
+    assert nudge.same_verdict(more, check, wanted, 1, 4) == [], "since an ask at call 1"
+    assert nudge.same_verdict(more, check, wanted, 0, 0) == [], "0 is never"
+    passed = [*more[:2], tried(3, "1.2", 0, "OK"), *more[3:]]
+    assert nudge.same_verdict(passed, check, wanted, 0, 4) == [], "a pass as the need checks it"
+
+
+def test_the_limit_is_recorded_on_the_run() -> None:
+    assert Limits().recorded()["same_verdict"] == 4

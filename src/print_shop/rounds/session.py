@@ -249,6 +249,12 @@ class Limits:
     # (mqucifer/print-shop#417). On a design run `done` was refused the same way several times
     # running, each refusal's next steps lost to the compaction after it.
     done_stuck: int = 3
+    # Failed tries of one bench check with the same verdict before it runs again only after an
+    # `ask` sent or its `set_aside` (mqucifer/print-shop#525): the nudge's own 4 (`nudge.AFTER`),
+    # from which it has said to ask. A check that has failed the same way that often has given
+    # its answer; on a design run one went on many times past it, nudged each time, never asked
+    # about. 0 is never.
+    same_verdict: int = 4
     # This many compactions in a row with no progress between them end the run `thrashing`: the
     # context, not the steps, is what runs out. A rate alone would end good runs: on the
     # operator's count, many past runs, approved ones among them, compacted often while they
