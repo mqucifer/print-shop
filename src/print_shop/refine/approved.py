@@ -153,7 +153,8 @@ def read(folder: Path, ledger: DesignLedger) -> Approved:
         raise Refused(
             f"{name}'s `done` declared files printed as one object ({named}): that group is "
             "sliced as one object with several materials, and the pass can't do that yet (a "
-            "multi-material job is a backlog item, `slicer/orca.py`). The design is approved on "
+            "multi-material job is a backlog item, mqucifer/print-shop#533 and `slicer/orca.py`). "
+            "The design is approved on "
             "the bench; the print settings are a person's"
         )
     groups: list[Group] = []

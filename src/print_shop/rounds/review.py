@@ -66,7 +66,8 @@ def _bounds(overlap: dict[str, Any], files: list[str]) -> str:
 #: (mqucifer/print-shop#531): it would slice the files apart, by colour.
 AS_ONE_UNSLICED = (
     "The refinement pass can't slice several materials as one object yet (a multi-material job "
-    "is a backlog item, `slicer/orca.py`), so it refuses this run: the design is approved on the "
+    "is a backlog item, mqucifer/print-shop#533 and `slicer/orca.py`), so it refuses this run: "
+    "the design is approved on the "
     "bench, and the print settings are a person's."
 )
 
