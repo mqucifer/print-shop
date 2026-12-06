@@ -6,14 +6,16 @@ Docker, and no model. BESO itself, on the MBB beam and a cantilever, is in
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from print_shop.bench import cli, host, optimise
-from print_shop.bench.report import NoAnswer
+from print_shop.bench.report import NoAnswer, Report
 
 
 def parse(*words: str) -> object:
@@ -240,3 +242,21 @@ def test_no_need_is_checked_by_optimise() -> None:
     assert any("`optimise` is a reference for a design round, never a part" in w for w in wrong)
     need = needs.Need(id="n", what="x", source="chosen", by="bench", command="optimise b.json")
     assert not needs.readable(need), "and a need's check that names it isn't run"
+
+
+def test_a_tpu_part_is_refused_as_it_has_no_figure_for_a_pressure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """optimise reads the peak stress against the tensile yield and interlayer adhesion
+    `assembly.PRESS` takes from PETG's sheet; TPU's sheet has no yield, so it has neither
+    figure, and a TPU part is refused before anything is meshed (mqucifer/print-shop#524)."""
+    (tmp_path / "skin.step").write_text("")
+    path = tmp_path / "skin.json"
+    path.write_text(json.dumps({"parts": [{"name": "skin", "file": "skin.step", "layers": "z",
+                                           "material": "tpu"}]}))  # fmt: skip
+    monkeypatch.setattr(optimise, "freecad", lambda command: (None, None))
+    args = SimpleNamespace(assembly=str(path), weight=1.0, at=[(0.0, 0.0, 0.0)], over=5.0,
+                           up=None)  # fmt: skip
+    with pytest.raises(NoAnswer, match="the part skin is tpu, which has no figure for a "
+                       "pressure: optimise reads the peak stress against"):
+        optimise._optimise(args, Report("optimise", []))

@@ -112,24 +112,42 @@ def test_a_material_names_where_its_limits_are_from() -> None:
     assert "Prusament PETG's datasheet" in petg.source
 
 
-def test_tpu_names_its_datasheet_and_says_its_limit_is_the_bench_s_own() -> None:
-    """Prusament TPU 95A's datasheet (version 1.0, 29-05-2025) gives no small-strain modulus,
-    no Poisson's ratio, no yield and no fatigue figure (mqucifer/print-shop#524): its stiffness
-    is the sheet's modulus at 100% elongation, its Poisson's ratio a named paper's, and its
-    limit the bench's own, said as that. It has no figure for a pressure, and isn't read as
-    printed."""
+def test_tpu_names_its_datasheet_and_is_never_judged() -> None:
+    """Prusament TPU 95A's datasheet (version 1.0, 29-05-2025) gives no small-strain modulus
+    and no Poisson's ratio (mqucifer/print-shop#524): its stiffness is the sheet's modulus at
+    100% elongation, and its Poisson's ratio a named paper's, for a named, softer grade. It has
+    no limit: TPU is never judged, its strain information only (the Sponsor, 2026-12-06). It has
+    no figure for a pressure, and isn't read as printed."""
     tpu = assembly.MATERIALS["tpu"]
-    assert (tpu.modulus_mpa, tpu.poisson, tpu.across_pct, tpu.along_pct) == (8.9, 0.45, 10, 10)
+    assert (tpu.modulus_mpa, tpu.poisson, tpu.across_pct, tpu.along_pct) == (8.9, 0.45, None,
+                                                                             None)
     for said in ("Prusament TPU 95A's datasheet", "version 1.0, 29-05-2025",
                  "modulus at 100% elongation", "Xu and Juang", "Polymers 13:1498",
-                 "no fatigue figure and no yield", "the bench's own, 10%",
-                 "9.5 ± 0.2 MPa of interlayer adhesion"):  # fmt: skip
+                 "NinjaFlex 85A, a softer grade", "never judged, and has no limit"):  # fmt: skip
         assert said in tpu.source, said
+    assert "10%" not in tpu.source
     assert tpu.density_g_cm3 == 1.25 and '"Density [g/cm3] 1.25", by ISO 1183' in (
         tpu.density_source)
-    assert not tpu.pressed and not tpu.as_printed
+    assert not tpu.judged and not tpu.pressed and not tpu.as_printed
+    with pytest.raises(NoAnswer, match="tpu is never judged, and has no limit to read against"):
+        tpu.across  # noqa: B018
     petg = assembly.MATERIALS["petg"]
-    assert petg.pressed and petg.as_printed, "PETG reads as it did"
+    assert petg.judged and petg.pressed and petg.as_printed, "PETG reads as it did"
+    assert (petg.across, petg.along) == (1.0, 5.1)
+
+
+def test_a_tpu_part_is_never_judged_and_judge_can_t_name_it(tmp_path: Path) -> None:
+    """The verdict is the PETG parts' alone: a TPU part is read and said, never judged, and
+    `--judge` naming one is refused (mqucifer/print-shop#524)."""
+    parts = [{"name": "core", "file": "a.step", "layers": "z"},
+             {"name": "skin", "file": "b.step", "at": [0, 0, 10], "layers": "z",
+              "material": "tpu"}]  # fmt: skip
+    read = assembly.read(written(tmp_path, parts=parts,
+                                 joints=[{"between": ["core", "skin"], "bonded": True}]))
+    assert load.judged_parts(read, None) == {"core"}
+    assert load.judged_parts(read, ["core"]) == {"core"}
+    with pytest.raises(NoAnswer, match="--judge skin: skin is tpu, which is never judged"):
+        load.judged_parts(read, ["skin"])
 
 
 def test_a_pair_printed_together_is_bonded_true_and_takes_nothing_else(tmp_path: Path) -> None:
@@ -155,7 +173,11 @@ def test_a_pair_printed_together_is_bonded_true_and_takes_nothing_else(tmp_path:
             assembly.read(written(tmp_path, joints=[joint]))
     twice = [{"between": ["a", "b"], "bonded": True}, {"between": ["b", "a"], "kind": "touching"}]
     with pytest.raises(NoAnswer, match="given twice"):
-        assembly.read(written(tmp_path, joints=twice))
+        assembly.read(written(tmp_path, parts=parts, joints=twice))
+    # Two PETG parts can't be marked printed together: nothing at the joint would be judged.
+    with pytest.raises(NoAnswer, match="both are petg: parts of one material printed as one "
+                       "are drawn as one part"):
+        assembly.read(written(tmp_path, joints=[{"between": ["a", "b"], "bonded": True}]))
 
 
 def test_a_tpu_part_under_a_bolt_or_read_as_printed_is_refused_before_anything_is_solved(
@@ -2423,3 +2445,63 @@ def test_why_load_s_own_factor_isn_t_used_passes_through_its_step() -> None:
     with pytest.raises(NoAnswer, match="^load stopped load's own factor: ValueError: x"), \
             load.step("load's own factor"):  # fmt: skip
         raise ValueError("x")
+
+
+def test_where_two_materials_meet_each_part_is_read_by_its_own_elements() -> None:
+    """mqucifer/print-shop#524: CalculiX's strain at a node is the mean of every element there,
+    and where a PETG core meets a TPU skin the strain across the faces jumps, so that mean is
+    neither's. Two ten-node elements share a face, one of each material, each strained its own
+    way and moving as one along the face: at the face's six nodes each part reads its own
+    element's strain, and away from it CalculiX's, as before. Both of one material, it's
+    CalculiX's everywhere."""
+    corners = np.array([[0.0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]])
+    points = list(corners)
+    rows: dict[tuple[int, int], int] = {}
+
+    def wired(four: list[int]) -> list[int]:
+        found = list(four)
+        for i, j in MIDS:
+            key = tuple(sorted((four[i], four[j])))
+            if key not in rows:
+                rows[key] = len(points)  # type: ignore[index]
+                points.append((corners[four[i]] + corners[four[j]]) / 2)
+            found.append(rows[key])  # type: ignore[index]
+        return found
+
+    wiring = np.array([wired([0, 1, 2, 3]), wired([4, 1, 2, 3])])
+    places = np.array(points)
+    # Each element's own way of straining, the same on the face x + y + z = 1 they share.
+    grown = np.array([[0.010, 0.002, 0], [0, -0.004, 0.001], [0.003, 0, 0.006]])
+    across = np.array([0.02, -0.01, 0.005])
+    normal = np.ones(3)
+    first = places @ grown.T
+    second = first + np.outer(places @ normal - 1, across)
+    on_face = np.isclose(places @ normal, 1)
+    moved = np.where((places @ normal <= 1 + 1e-9)[:, None], first, second)
+    own = [(grown + grown.T) / 2, (grown + np.outer(across, normal)
+                                   + (grown + np.outer(across, normal)).T) / 2]
+    calculix = np.array([(own[0] + own[1]) / 2 if face else own[0] if p @ normal < 1 else own[1]
+                         for p, face in zip(places, on_face, strict=True)])  # fmt: skip
+
+    def model(skin: str) -> Any:
+        parts = tuple(
+            assembly.PartAt(name, f"{name}.step", (0, 0, 0), (), assembly.MATERIALS[kind], "z")
+            for name, kind in (("core", "petg"), ("skin", skin)))  # fmt: skip
+        read = load._Model.__new__(load._Model)
+        read.assembly = assembly.Assembly("a.json", parts, (), ())
+        read.points, read.moved, read.printed = places, moved, None
+        read.strain, read._wiring = calculix, wiring
+        read.balance_owned = np.array([[True, False], [False, True]])
+        return read
+
+    two = model("tpu")
+    for k in range(2):
+        mine = np.unique(wiring[k])
+        read = two._strain_of(two.assembly.parts[k], mine)
+        shared = on_face[mine]
+        assert shared.sum() == 6, "the face's three corners and three mid-side nodes"
+        assert read[shared] == pytest.approx(np.broadcast_to(own[k], read[shared].shape))
+        assert read[~shared] == pytest.approx(calculix[mine][~shared]), "as before"
+    one = model("petg")
+    mine = np.unique(wiring[1])
+    assert one._strain_of(one.assembly.parts[1], mine) == pytest.approx(calculix[mine])

@@ -21,7 +21,8 @@ A part pushed together across its layers isn't pulled apart, so only a pull coun
 
 **Parts of more than one material** (mqucifer/print-shop#524), as a PETG core with a TPU skin
 printed onto it, `"bonded": true`, are one body still, each part's elements its own material's
-stiffness in CalculiX's input and in the nodes' balance, and each part held to its own limits.
+stiffness in CalculiX's input and in the nodes' balance. TPU is never judged: its strain is
+said as information, and the verdict is the PETG parts' (the Sponsor, 2026-12-06).
 Where two materials meet, a part is read from its own elements' strain at the nodes there, not
 CalculiX's mean of both sides. A TPU part has no figure for a pressure and no infill test, so
 it isn't read under a bolt, in a dovetail or as printed (`materials_read`).
@@ -3985,6 +3986,7 @@ class _Model:
         rows = sorted(
             {self.row[n] for f in self.joint_faces[joint.name] for n in self._face_nodes(f)}
         )
+        soft = self._soft_at(joint, rows) if joint.kind == PRINTED_TOGETHER else {}
         name = joint.between[0]
         carried = self.within[name][rows] - self.outside[name][rows]
         force = carried.sum(axis=0)
@@ -4008,6 +4010,7 @@ class _Model:
             "pushed_n": push,
             "outline": outline,
             "faces": list(self.joint_faces[joint.name]),
+            "soft_at_faces": soft,
             # Each triangle of the faces: its centre, its way out of the first part, its area
             # and which face it's on.
             "pieces": (
@@ -4017,6 +4020,22 @@ class _Model:
                 np.array(of_face),
             ),
         }
+
+    def _soft_at(self, joint: Joint, rows: list[int]) -> dict[str, dict[str, Any]]:
+        """A pair printed together's part of a material never judged, as TPU
+        (mqucifer/print-shop#524): its largest stretch any way at the faces it's printed onto,
+        and where, from its own elements' strain there (`_strain_of`), as information."""
+        found = {}
+        for name in joint.between:
+            part = self.assembly.part(name)
+            if part.material.judged or not rows:
+                continue
+            strain = self._strain_of(part, np.asarray(rows))
+            stretch = np.abs(np.linalg.eigvalsh(strain)).max(axis=1)
+            most = int(stretch.argmax())
+            found[name] = {"stretch_pct": 100 * float(stretch[most]),
+                           "at": _list(self.points[rows[most]], 3)}
+        return found
 
     def loads_read(self) -> list[dict[str, Any]]:
         found = []
@@ -6397,10 +6416,7 @@ def _run(
                 continue
             across.append((name + ("'s skin" if one.get("printed") else ""), one))
             across += [(f"{name}'s core in {c['cell']}", c) for c in one.get("cores", [])]
-        # Of parts of more than one material, the nearest its own limit
-        # (mqucifer/print-shop#524).
-        worst = max(across, key=lambda p: p[1]["across_layers_pct"] / (
-            p[1].get("across_limit_pct") or 1.0 if _mixed(assembly) else 1.0))
+        worst = max(across, key=lambda p: p[1]["across_layers_pct"])
         under = (
             f"lifted by {args.lift}, with {1000 * args.weight:.1f} g hanging from it,"
             if args.lift is not None
@@ -6638,10 +6654,19 @@ def judged_parts(assembly: Assembly, judge: list[str] | None) -> set[str]:
         NoAnswer: Naming one that isn't a part of it.
     """
     names = [p.name for p in assembly.parts]
+    # A part of a material that's never judged, as TPU, is read and said, never judged (the
+    # Sponsor's decision on mqucifer/print-shop#524).
+    held = [p.name for p in assembly.parts if p.material.judged]
     if not judge:
-        return set(names)
+        return set(held)
     if unknown := [n for n in judge if n not in names]:
         raise NoAnswer(f"--judge {', '.join(unknown)}: the parts are {', '.join(names)}")
+    if soft := [n for n in judge if n not in held]:
+        raise NoAnswer(
+            f"--judge {', '.join(soft)}: "
+            + ", ".join(f"{n} is {assembly.part(n).material.name}" for n in soft)
+            + ", which is never judged: its strain is said as information only"
+        )
     return set(judge)
 
 
@@ -6739,6 +6764,11 @@ def _parts(
         way = "(" + ", ".join(f"{v:g}" for v in np.round(one["layers"], 3)) + ")"
         lies = one["stretch_from_layers_deg"]
         skin = "'s skin, its walls and shells," if one.get("printed") else ""
+        if one["across_limit_pct"] is None:
+            # Never judged, as TPU (the Sponsor's decision on mqucifer/print-shop#524): its
+            # strain, and where, as information.
+            _soft_said(report, name, one, other, way)
+            continue
         report.line(
             f"the part {name}{skin} ({one['material']}, its layers stacked along {way}): pulled "
             f"across its layers by {one['across_layers_pct']:.3f}% at most, at "
@@ -6797,6 +6827,25 @@ def _parts(
         if len(fails) > failed and name in cornered:
             cornered.remove(name)
         whose.since((name,), disagreed, failed, apart, fails)
+
+
+def _soft_said(report: Report, name: str, one: dict[str, Any], other: dict[str, Any],
+               way: str) -> None:
+    """A part of a material that's never judged, as TPU (mqucifer/print-shop#524): its strain
+    and where it peaks, as information only, never against a limit."""
+    lies = one["stretch_from_layers_deg"]
+    report.line(
+        f"the part {name} ({one['material']}, its layers stacked along {way}), never judged: "
+        f"its strain is information only. Pulled across its layers by "
+        f"{one['across_layers_pct']:.3f}% at most, at {_xyz(one['across_at'])}; its largest "
+        f"stretch any way a {one['stretch_is']} of {one['stretch_pct']:.3f}%, at "
+        f"{_xyz(one['stretch_at'])}, {lies:.0f}° out of its layers' plane, as "
+        f"parts.{name}.stretch_pct"
+    )
+    report.second(
+        f"the part {name} on the coarser mesh, never judged: {other['across_layers_pct']:.3f}% "
+        f"across its layers and {other['stretch_pct']:.3f}% any way"
+    )
 
 
 def _core(
@@ -7069,18 +7118,18 @@ def _joint(
     elif joint.kind == "touching":
         _touching(joint, args, report, one, read, force, fails)
     elif joint.kind == PRINTED_TOGETHER:
-        # Printed together in one job (mqucifer/print-shop#524): one body, as a part's own
-        # layers are, so nothing of it is judged as a joint; each part's strain is, against its
-        # own material, where they meet as anywhere.
         one["printed"] = True
-        first, second = (assembly.part(n).material for n in joint.between)
+        # One body, and its bond never judged (the Sponsor's decision on
+        # mqucifer/print-shop#524): no source says what a print bond between two materials
+        # holds. The soft part's stretch at the faces is said, as information.
+        one["soft_at_faces"] = read["soft_at_faces"]
         report.line(
-            "  it's printed together, `bonded`: one body, each part its own material, so what "
-            "it carries isn't a joint's to hold, and each part's strain where they meet is "
-            "read against its own material's limits"
-            + (f". Neither datasheet says what the bond between {first.name} and "
-               f"{second.name} holds of its own: it's read as each side's own layers are"
-               if first != second else "")
+            "  it's printed together, `bonded`: one body, each part its own material. The bond "
+            "itself isn't judged, as no datasheet says what it holds"
+            + "".join(f"; {name}, never judged, is stretched by {s['stretch_pct']:.3f}% at "
+                      f"most at the faces it's printed onto, at {_xyz(s['at'])}"
+                      for name, s in read["soft_at_faces"].items())
+            + f", as joints.{joint.name}.soft_at_faces"
         )
     elif joint.kind == "bonded":
         # Glue is a second hold only, and no glue line in printed plastic has a sourced
@@ -7443,10 +7492,10 @@ def _through(
                     f"from the bolt's axis and held there, under the bolt's pull and shear "
                     f"({fine['elements']} elements of at most {fine['mesh_mm']:g} mm): pulled "
                     f"across its layers by {fine['across_layers_pct']:.3f}% at most, at "
-                    f"{_xyz(fine['across_at'])}, against {part.material.across_pct:g}%; its "
+                    f"{_xyz(fine['across_at'])}, against {part.material.across:g}%; its "
                     f"largest stretch any way is a {fine['stretch_is']} of "
                     f"{fine['stretch_pct']:.3f}%, at {_xyz(fine['stretch_at'])}, against "
-                    f"{part.material.along_pct:g}%"
+                    f"{part.material.along:g}%"
                 )
                 report.second(
                     f"the plastic round {where} on a mesh of at most {rough['mesh_mm']:g} mm: "
@@ -7456,9 +7505,9 @@ def _through(
                     f"({_share(rough['stretch_pct'], fine['stretch_pct'])} apart)"
                 )
                 for key, most_pct, what, at in (
-                    ("across_layers_pct", part.material.across_pct, "pulled across its layers",
+                    ("across_layers_pct", part.material.across, "pulled across its layers",
                      "across_at"),
-                    ("stretch_pct", part.material.along_pct, "stretched", "stretch_at"),
+                    ("stretch_pct", part.material.along, "stretched", "stretch_at"),
                 ):  # fmt: skip
                     value = fine[key]
                     shares.append(
@@ -7811,9 +7860,9 @@ def _dovetail(
             f"({', '.join(fine['cut_on'])}), under the faces' pushes ({fine['elements']} "
             f"elements of at most {fine['mesh_mm']:g} mm): pulled across its layers by "
             f"{fine['across_layers_pct']:.3f}% at most, at {_xyz(fine['across_at'])}, against "
-            f"{part.material.across_pct:g}%; its largest stretch any way is a "
+            f"{part.material.across:g}%; its largest stretch any way is a "
             f"{fine['stretch_is']} of {fine['stretch_pct']:.3f}%, at "
-            f"{_xyz(fine['stretch_at'])}, against {part.material.along_pct:g}%, as "
+            f"{_xyz(fine['stretch_at'])}, against {part.material.along:g}%, as "
             f"joints.{name}.{key}"
         )
         report.second(
@@ -7858,8 +7907,8 @@ def _strained(
 ) -> None:
     """A piece of a part solved by itself on two meshes, against its material's limits."""
     for key, most, what, at in (
-        ("across_layers_pct", part.material.across_pct, "pulled across its layers", "across_at"),
-        ("stretch_pct", part.material.along_pct, "stretched", "stretch_at"),
+        ("across_layers_pct", part.material.across, "pulled across its layers", "across_at"),
+        ("stretch_pct", part.material.along, "stretched", "stretch_at"),
     ):
         value = fine[key]
         shares.append((value / most, f"{short}, {what} by {value:.3f}% of {most:g}%"))
@@ -7945,9 +7994,9 @@ def _latch(
         f"  its tab, {fine['thickness_mm']:.2f} mm thick at its root, held there with that "
         f"pull on its hook ({fine['elements']} elements of at most {fine['mesh_mm']:g} mm): "
         f"pulled across its layers by {fine['across_layers_pct']:.3f}% at most, at "
-        f"{_xyz(fine['across_at'])}, against {on.material.across_pct:g}%; its largest stretch "
+        f"{_xyz(fine['across_at'])}, against {on.material.across:g}%; its largest stretch "
         f"any way is a {fine['stretch_is']} of {fine['stretch_pct']:.3f}%, at "
-        f"{_xyz(fine['stretch_at'])}, against {on.material.along_pct:g}%, as "
+        f"{_xyz(fine['stretch_at'])}, against {on.material.along:g}%, as "
         f"joints.{name}.latch.tab"
     )
     report.second(

@@ -290,7 +290,7 @@ def tapered_skin(down: bool) -> Part.Shape:
 
 def sandwich(out: Path, wall: Rows) -> None:
     """A stiff core with a soft skin on both faces, printed together; the same with the skins
-    only touching it; and with nothing said between them."""
+    only touching it; with nothing said between them; and the core alone."""
     save(box((0, 0, 0), (BEAM_L, BEAM_W, SANDWICH_CORE)), out / "sandwich-core.step")
     save(tapered_skin(down=True), out / "sandwich-under.step")
     save(tapered_skin(down=False), out / "sandwich-over.step")
@@ -306,6 +306,8 @@ def sandwich(out: Path, wall: Rows) -> None:
     assembly(out / "sandwich-touching.json", parts,
              [{"between": p, "kind": "touching"} for p in pairs], wall)  # fmt: skip
     assembly(out / "sandwich-unnamed.json", parts, held=wall)
+    # The core alone, held and loaded as the bar is: the PETG part with no skin.
+    assembly(out / "sandwich-bare.json", parts[:1], held=wall)
 
 
 #: The through-bolted plates (mqucifer/print-shop#168), as the tests' arithmetic reads them.

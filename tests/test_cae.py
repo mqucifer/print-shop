@@ -766,18 +766,33 @@ def test_a_core_and_its_skins_printed_together_bend_as_the_transformed_section_s
     cae: Any,
 ) -> None:
     """A stiff PETG core between two soft TPU skins, each pair `"bonded": true`, held at one
-    end with 1 kg on the other: one body, each part its own material. The loaded place moves as
-    the transformed section bends, within the one-piece beam's tolerance. Each skin's largest
-    stretch is on its outer face, on its taper, and is M·y/(E·I) there, y its outer face's
-    distance from the bar's middle, within 5%: both meshes read it alike. The core's, at the
-    root, is the formula's within the one-piece beam's 10%. Each part is read against its own
-    material's limits, and the joints say they're printed together."""
+    end with 1 kg on the other: one body, each part its own material. The verdict is the PETG
+    core's alone, against PETG's limits: TPU is never judged, and its strain is said as
+    information (the Sponsor, 2026-12-06), as is its stretch where it's printed onto the core;
+    the bond isn't judged.
+
+    Bonded, the skins change the core's reading: the end moves less than the core alone does,
+    by the share the transformed section gives, 1.0% (`sandwich_moves` against the core's own),
+    within 0.4%; loose, they'd take nothing off it. The loaded place moves as the transformed
+    section bends, within the one-piece beam's 6%. Each skin's largest stretch is on its outer
+    face, on its taper, and is M·y/(E·I) there, y its outer face's distance from the bar's
+    middle, within 5%: both meshes read it alike, and on its own it would carry none. The core
+    peaks at its root, where the skins aren't, at the formula's within the one-piece beam's
+    10%, as it does alone: that corner of the hold reads higher on each finer mesh, so the two
+    peaks aren't compared. `test_where_two_materials_meet_each_part_is_read_by_its_own_
+    elements` reads each side's own strain where they meet."""
     answer = cae("load", "load/sandwich.json", "--weight", "1", *END)
+    bare = cae("load", "load/sandwich-bare.json", "--weight", "1", *END)
     assert answer.verdict == "OK" and answer.code == 0, answer.text
+    assert bare.verdict == "OK", bare.text
     at = answer.numbers["loads"][0]["middle"][0]
     assert at == pytest.approx(BAR_L, abs=0.01)
     assert answer.numbers["moves_mm"] == pytest.approx(sandwich_moves(G, at), rel=0.06)
     # Read as all PETG it would move under a quarter as far, and as all TPU, 37 times as far.
+    alone = G * at**3 / (3 * MODULUS * BEAM_W * CORE_T**3 / 12)
+    share = answer.numbers["moves_mm"] / bare.numbers["moves_mm"]
+    assert share == pytest.approx(sandwich_moves(G, at) / alone, abs=0.004)
+    assert share < 0.995, "loose, the skins would take nothing off"
     over, under, core = (answer.numbers["parts"][n] for n in ("over", "under", "core"))
     for skin, face in ((over, CORE_T + 2 * SKIN_T), (under, 0.0)):
         assert skin["material"] == "tpu"
@@ -789,19 +804,28 @@ def test_a_core_and_its_skins_printed_together_bend_as_the_transformed_section_s
         beam = 100 * G * (at - x) * out / sandwich_stiffness(x)
         assert skin["stretch_pct"] == pytest.approx(beam, rel=0.05)
         assert skin["stretch_from_layers_deg"] < 10, "along its length"
-        assert (skin["across_limit_pct"], skin["stretch_limit_pct"]) == (10.0, 10.0)
+        assert (skin["across_limit_pct"], skin["stretch_limit_pct"]) == (None, None)
     assert over["stretch_is"] == "pull" and under["stretch_is"] == "push"
     assert core["material"] == "petg"
-    root = 100 * G * at * (CORE_T / 2) / sandwich_stiffness(0)
-    assert core["stretch_pct"] == pytest.approx(root, rel=0.1)
-    assert core["stretch_at"][0] < 5, "at the root"
+    for read, stiffness in ((core, sandwich_stiffness(0)),
+                            (bare.numbers["parts"]["core"], MODULUS * BEAM_W * CORE_T**3 / 12)):
+        assert read["stretch_pct"] == pytest.approx(
+            100 * G * at * (CORE_T / 2) / stiffness, rel=0.1)
+        assert read["stretch_at"][0] < 5, "at the root"
     assert (core["across_limit_pct"], core["stretch_limit_pct"]) == (1.0, 5.1)
-    for pair in ("core+under", "core+over"):
+    for pair, skin in (("core+under", "under"), ("core+over", "over")):
         joint = answer.numbers["joints"][pair]
         assert joint["kind"] == "printed" and joint["printed"] is True
         assert "glue_unread" not in joint
+        at_faces = joint["soft_at_faces"][skin]
+        assert 0 < at_faces["stretch_pct"] < answer.numbers["parts"][skin]["stretch_pct"]
     assert "it's printed together, `bonded`: one body" in answer.text
-    assert "Neither datasheet says what the bond between petg and tpu holds" in answer.text
+    assert "The bond itself isn't judged, as no datasheet says what it holds" in answer.text
+    assert "the part under (tpu, its layers stacked along (0, 0, 1)), never judged" in (
+        answer.text)
+    why = answer.record["why"]
+    assert why.startswith("under 1 kg every part judged, core, is within its material's limits")
+    assert "in core" in why and "under" not in why.removeprefix("under 1 kg")
     assert "Prusament TPU 95A's datasheet" in answer.text and "Prusament PETG's" in answer.text
     assert "core petg at 1500 MPa, under tpu at 8.9 MPa" in answer.text
     assert reports.unlike("load", answer.numbers) == []
