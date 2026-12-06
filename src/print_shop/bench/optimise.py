@@ -624,6 +624,12 @@ def _optimise(args: Any, report: Report) -> None:
                 f"or -{AXES[axis]}"
             )
     material = part.material
+    if not material.pressed:
+        # TPU's sheet has neither figure (mqucifer/print-shop#524).
+        raise NoAnswer(
+            f"the part {part.name} is {material.name}: its datasheet gives no tensile yield, as "
+            "a rubber has none, to read the peak stress against. Read it with `load`"
+        )
     # The two figures `assembly.PRESS` takes from the same sheet, here read as what they are: a
     # pull in the layers' plane against the tensile yield printed flat, and a pull across the
     # layers against the interlayer adhesion, each at its low end.

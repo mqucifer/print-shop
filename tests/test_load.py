@@ -112,6 +112,76 @@ def test_a_material_names_where_its_limits_are_from() -> None:
     assert "Prusament PETG's datasheet" in petg.source
 
 
+def test_tpu_names_its_datasheet_and_says_its_limit_is_the_bench_s_own() -> None:
+    """Prusament TPU 95A's datasheet (version 1.0, 29-05-2025) gives no small-strain modulus,
+    no Poisson's ratio, no yield and no fatigue figure (mqucifer/print-shop#524): its stiffness
+    is the sheet's modulus at 100% elongation, its Poisson's ratio a named paper's, and its
+    limit the bench's own, said as that. It has no figure for a pressure, and isn't read as
+    printed."""
+    tpu = assembly.MATERIALS["tpu"]
+    assert (tpu.modulus_mpa, tpu.poisson, tpu.across_pct, tpu.along_pct) == (8.9, 0.45, 10, 10)
+    for said in ("Prusament TPU 95A's datasheet", "version 1.0, 29-05-2025",
+                 "modulus at 100% elongation", "Xu and Juang", "Polymers 13:1498",
+                 "no fatigue figure and no yield", "the bench's own, 10%",
+                 "9.5 ± 0.2 MPa of interlayer adhesion"):  # fmt: skip
+        assert said in tpu.source, said
+    assert tpu.density_g_cm3 == 1.25 and '"Density [g/cm3] 1.25", by ISO 1183' in (
+        tpu.density_source)
+    assert not tpu.pressed and not tpu.as_printed
+    petg = assembly.MATERIALS["petg"]
+    assert petg.pressed and petg.as_printed, "PETG reads as it did"
+
+
+def test_a_pair_printed_together_is_bonded_true_and_takes_nothing_else(tmp_path: Path) -> None:
+    """`"bonded": true` on a pair, with no kind, is two parts printed in one job: one body
+    (mqucifer/print-shop#524). A TPU part is read, as `fit-bed` reads it too. A glued joint is
+    still `"kind": "bonded"`, and the pair can't be both."""
+    parts = [{"name": "a", "file": "a.step", "layers": "z", "material": "petg"},
+             {"name": "b", "file": "b.step", "at": [0, 0, 10], "layers": "z",
+              "material": "tpu"}]  # fmt: skip
+    read = assembly.read(written(tmp_path, parts=parts,
+                                 joints=[{"between": ["a", "b"], "bonded": True}]))  # fmt: skip
+    assert read.part("b").material.name == "tpu"
+    assert read.joints[0].kind == assembly.PRINTED_TOGETHER == "printed"
+    glued = assembly.read(written(tmp_path, joints=[{"between": ["a", "b"], "kind": "bonded"}]))
+    assert glued.joints[0].kind == "bonded"
+    for joint, said in (
+        ({"between": ["a", "b"], "bonded": True, "kind": "bonded"}, "not kind"),
+        ({"between": ["a", "b"], "bonded": "yes"}, "not 'yes'"),
+        ({"between": ["a", "b"], "bonded": False}, "not False"),
+        ({"between": ["a", "b"], "kind": "printed"}, "is one of bolted, bonded"),
+    ):
+        with pytest.raises(NoAnswer, match=said):
+            assembly.read(written(tmp_path, joints=[joint]))
+    twice = [{"between": ["a", "b"], "bonded": True}, {"between": ["b", "a"], "kind": "touching"}]
+    with pytest.raises(NoAnswer, match="given twice"):
+        assembly.read(written(tmp_path, joints=twice))
+
+
+def test_a_tpu_part_under_a_bolt_or_read_as_printed_is_refused_before_anything_is_solved(
+    tmp_path: Path,
+) -> None:
+    """TPU's sheet has no figure for it pressed, nor a yield to stand in, so a TPU part in a
+    bolted, through or dovetail joint isn't read; and its infill has no published test, so it
+    isn't read as printed (mqucifer/print-shop#524). Printed together with PETG, it's read."""
+    tpu: list[dict[str, Any]] = [
+        {"name": "a", "file": "a.step", "layers": "z", "material": "tpu"},
+        {"name": "b", "file": "b.step", "at": [60, 0, 0], "layers": "z"},
+    ]
+    bolted = assembly.read(written(tmp_path, parts=tpu))
+    with pytest.raises(NoAnswer, match="the part a is tpu, and the joint a\\+b presses on it"):
+        load.materials_read(bolted)
+    printed = {"walls": 2, "line_width": 0.45, "top": 5, "bottom": 3, "infill": 20,
+               "pattern": "grid", "infill_angle": 0, "layer_height": 0.2}  # fmt: skip
+    as_printed = [{**tpu[0], "print": printed}, tpu[1]]
+    one_body = [{"between": ["a", "b"], "bonded": True}]
+    with pytest.raises(NoAnswer, match="rigid plastics' infill"):
+        load.materials_read(assembly.read(written(tmp_path, parts=as_printed, joints=one_body)))
+    load.materials_read(assembly.read(written(tmp_path, parts=tpu, joints=one_body)))
+    # PETG under a bolt, printed or not, is read as it was.
+    load.materials_read(assembly.read(written(tmp_path)))
+
+
 @pytest.mark.parametrize(
     ("changed", "said"),
     [

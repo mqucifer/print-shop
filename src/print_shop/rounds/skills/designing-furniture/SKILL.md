@@ -96,6 +96,7 @@ Each part is its own STEP file, one solid. Write the assembly file beside them, 
 - `at` moves a part to where it sits, after each `turn` about the origin's axes, in degrees. A part drawn where it sits needs neither.
 - `layers` is the axis of the part's own file that points up on the bed. It turns with the part, so a leg drawn lying along x and printed that way has `"layers": "z"` however it's turned in the assembly.
 - `held` is where it stands, `standing` on a plane, free to slide, or `fixed` to it, as a bracket is to a wall. With none it stands on its lowest level.
+- `material` is `petg` unless given, or `tpu`. Two parts printed together in one job, as a PETG core with a TPU skin printed onto it, are one body: name the pair `{"between": ["core", "skin"], "bonded": true}`, with no `kind`, and `load` reads each part against its own material. A TPU part isn't read under a bolt, in a dovetail or with a `print`.
 - A `dovetail` joint's `slides`, and a latch's `arm` and `root`, are in the assembly's coordinates, where the parts sit, not a part's own file's. A latch given `"frame": "part"` has its `arm` and `root` in its tab's part's own file instead, and turns and moves with that part: name it that way on a part placed turned, such as a leg at 45° at a table's corner.
 
 ### 6. Each bench check
