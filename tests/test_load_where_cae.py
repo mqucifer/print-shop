@@ -130,9 +130,13 @@ def test_a_curved_mesh_wired_wrong_reads_straight_sided_where_it_s_checked_early
                              "--parts")  # fmt: skip
     assert record["verdict"] == "OK" and code == 0, record["why"]
     assert "its elements second-order with straight sides" in record["text"], record["text"]
-    assert re.search(r"gmsh's curved mesh, at most 4 mm, has \d+ element\(s\) without six "
-                     r"mid-side nodes of their own, each on its own side; the faces nearest them"
-                     r"[^:]*: \d+ nearest bar's cylindrical face", record["text"]), record["text"]
+    # Two passes' reply says why a mesh went straight on its coarser mesh's line; each mesh's
+    # step says whether it did.
+    assert re.search(r"gmsh's curved mesh, at most [\d.]+ mm, has \d+ element\(s\) without "
+                     r"six mid-side nodes of their own, each on its own side; the faces nearest "
+                     r"them[^:]*: \d+ nearest bar's cylindrical face \d+ of radius 2 mm",
+                     record["text"]), record["text"]  # fmt: skip
+    assert any(s["straight"] for s in record["numbers"]["steps"]), record["numbers"]["steps"]
     code, record, steps = forced(work, "wrong-curved-at:20,0.7,9.3", "rounded/rounded.json", *TOP)
     assert record["verdict"] == "NO ANSWER" and code == 2, record["why"]
     why = record["why"]
