@@ -102,8 +102,8 @@ def test_the_strain_a_core_takes_is_the_tests_yield_over_their_modulus_at_the_le
     assert infill.strain_share("grid") == pytest.approx(share)
     grid = core("grid", 30)
     assert grid.along_pct == pytest.approx(100 * share * 47 / 1500)
-    assert grid.across_pct == pytest.approx(share * PETG.across_pct)
-    assert grid.along_pct < PETG.along_pct and grid.across_pct < PETG.across_pct
+    assert grid.across_pct == pytest.approx(share * PETG.across)
+    assert grid.along_pct < PETG.along and grid.across_pct < PETG.across
     # The line patterns take grid's, as the nearest tested: the same straight lines.
     for pattern in ("rectilinear", "zigzag", "line", "crosshatch", "alignedrectilinear"):
         assert core(pattern, 30).strain_share == infill.strain_share("grid")
@@ -375,7 +375,7 @@ def test_a_core_under_its_first_row_or_with_no_row_stays_unchecked() -> None:
     (`test_a_pattern_or_density_no_test_reads_is_refused`). Gyroid's rows start at 20%, so at
     10 and 15% it's unchecked; triangles and zigzag have no rows, so at 15% they're unchecked
     too."""
-    low = infill.Core("rectilinear", 5.0, 0.0, PETG.modulus_mpa, PETG.poisson, PETG.across_pct)
+    low = infill.Core("rectilinear", 5.0, 0.0, PETG.modulus_mpa, PETG.poisson, PETG.across)
     said = low.said()
     assert infill.standing("rectilinear", 5) == "unchecked" and infill.below("rectilinear", 5) \
         is None

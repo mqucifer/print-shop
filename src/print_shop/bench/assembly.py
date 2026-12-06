@@ -33,6 +33,10 @@ whoever designs the parts (`docs/bench.md` has it in full):
   `root`, as `bend` takes an arm. It takes nothing else: glue channels are the parts' own
   shape, and no field gives glue a figure. `touching` is held by nothing: it can push, and
   can't pull.
+- **A pair printed together** (mqucifer/print-shop#524), in one job, as a PETG core with a TPU
+  skin printed onto it, is `{"between": ["core", "skin"], "bonded": true}`, with no `kind`:
+  one printed body, each part its own `material`, of two materials. Its bond isn't judged,
+  and nor is TPU (`load`). Parts that only touch stay two, each joint read by its kind.
 - **`held`** is where the assembly stands or is fixed: the flat faces in a plane, `standing` on
   it (held along the plane's axis only, free to slide) or `fixed` to it. With none, it stands on
   its lowest level.
@@ -60,6 +64,9 @@ from .report import NoAnswer
 
 AXES = ("x", "y", "z")
 KINDS = ("bonded", "bolted", "through", "dovetail", "touching")
+#: A pair printed together, given as `"bonded": true` and no kind (mqucifer/print-shop#524):
+#: one body, each part its own material.
+PRINTED_TOGETHER = "printed"
 #: The ways a dovetail's tail can slide in: along one of the assembly's axes.
 WAYS = ("+x", "-x", "+y", "-y", "+z", "-z")
 HOW = ("standing", "fixed")
@@ -73,9 +80,10 @@ class Material:
     #: Its stiffness, in MPa, and Poisson's ratio.
     modulus_mpa: float
     poisson: float
-    #: The most strain it takes pulled across its layers, and any way in their plane, in percent.
-    across_pct: float
-    along_pct: float
+    #: The most strain it takes pulled across its layers, and any way in their plane, in percent:
+    #: None for a material that's never judged, as TPU isn't (mqucifer/print-shop#524).
+    across_pct: float | None
+    along_pct: float | None
     source: str
     #: The most pressure it takes under a washer, a nut or a bolt's shank, in MPa: pressed
     #: across its layers, and pressed along them. `PRESS` says where each is from.
@@ -85,6 +93,37 @@ class Material:
     #: Its density, in g/cm³, which gives a solid part its weight, and where it's from.
     density_g_cm3: float = 0.0
     density_source: str = ""
+    #: Whether a part of it can be read as printed (`print`, mqucifer/print-shop#337): its core
+    #: is read by published tests of rigid plastics' infill (`infill.py`), which say nothing of
+    #: a rubber's (mqucifer/print-shop#524).
+    as_printed: bool = True
+
+    @property
+    def across(self) -> float:
+        """Its limit across its layers, where it's judged: a read that holds a part to it isn't
+        asked of a material that's never judged (mqucifer/print-shop#524)."""
+        if self.across_pct is None:
+            raise NoAnswer(f"{self.name} is never judged, and has no limit to read against")
+        return self.across_pct
+
+    @property
+    def along(self) -> float:
+        """Its limit in its layers' plane, where it's judged, as `across` is."""
+        if self.along_pct is None:
+            raise NoAnswer(f"{self.name} is never judged, and has no limit to read against")
+        return self.along_pct
+
+    @property
+    def judged(self) -> bool:
+        """Whether a part of it is held to limits: never a soft one's, as TPU's, whose strain is
+        said as information only (the Sponsor's decision on mqucifer/print-shop#524)."""
+        return self.across_pct is not None and self.along_pct is not None
+
+    @property
+    def pressed(self) -> bool:
+        """Whether it has a figure for a pressure, under a washer, a nut or a bolt's shank, or
+        on a dovetail's faces: a part of a material with none isn't read in such a joint."""
+        return bool(self.press_source)
 
     def press(self, way: np.ndarray, layers: np.ndarray) -> tuple[float, str]:
         """The most pressure it takes pushed along `way`, with its layers stacked along
@@ -128,6 +167,39 @@ DENSITY = (
     "Prusament PETG's datasheet (Prusa Polymers, version 1.1, 16-02-2022), \"Typical material "
     "properties\": \"Density [g/cm3] 1.27\", by ISO 1183",
 )
+#: Prusament TPU 95A's datasheet (Prusa Polymers, version 1.0, last update 29-05-2025), the
+#: shop's TPU beside its Prusament PETG (mqucifer/print-shop#524). `docs/bench.md` has each
+#: figure, and the sheet is kept with the proofs. **It's never judged** (the Sponsor,
+#: 2026-12-06): a soft skin changes how a PETG part bonded to it reads, and its own strain is
+#: said as information, with no limit, never a verdict.
+#:
+#: - **Its stiffness.** The sheet has no tensile modulus at small strain. A printed specimen's
+#:   only stiffness on it is "Modulus at 100 % Elongation [MPa] 8.9 ± 0.2" (ISO 37), its
+#:   stress at 100% over that strain, and that's taken as its modulus. A TPU's curve is
+#:   steeper at its start than that, so it's read softer than it is: in a part bonded to it, it
+#:   carries less and the stiffer part more, the careful side for the PETG.
+#: - **Poisson's ratio**, which the sheet doesn't give: 0.45, Xu and Juang's for printed
+#:   NinjaFlex 85A, a softer grade than the shop's 95A, "0.45 ± 0.005 in the first loading,
+#:   then increases to 0.48 ± 0.005 in the first unloading" (*Polymers* 13:1498, 2021,
+#:   doi:10.3390/polym13091498).
+#: - **No pressure:** the sheet has no figure for it pressed, nor a yield to stand in, so a
+#:   TPU part isn't read under a bolt or in a dovetail (`Material.pressed`).
+TPU = (
+    8.9,
+    0.45,
+    None,
+    None,
+    "Prusament TPU 95A's datasheet (Prusa Polymers, version 1.0, 29-05-2025): its stiffness "
+    "the sheet's modulus at 100% elongation, 8.9 MPa, as it gives none at small strain; and "
+    "Poisson's ratio 0.45, which the sheet doesn't give, from Xu and Juang's printed "
+    "NinjaFlex 85A, a softer grade (Polymers 13:1498, 2021). It's never judged, and has no "
+    "limit: its strain is information only (the Sponsor, 2026-12-06)",
+)
+TPU_DENSITY = (
+    1.25,
+    "Prusament TPU 95A's datasheet (Prusa Polymers, version 1.0, 29-05-2025), \"Typical "
+    "material properties\": \"Density [g/cm3] 1.25\", by ISO 1183",
+)
 MATERIALS = {
     "petg": Material(
         "petg",
@@ -140,7 +212,14 @@ MATERIALS = {
         "layers, and 5.1% at yield in their plane",
         *PRESS,
         *DENSITY,
-    )
+    ),
+    "tpu": Material(
+        "tpu",
+        *TPU,
+        density_g_cm3=TPU_DENSITY[0],
+        density_source=TPU_DENSITY[1],
+        as_printed=False,
+    ),
 }
 
 
@@ -589,6 +668,18 @@ def _joint(entry: Any, names: list[str], one_sided: bool = False) -> Joint:
         )
     if first == second:
         raise NoAnswer(f"a joint is between two parts, not {first} and itself")
+    if "bonded" in entry and entry.get("kind") != "dovetail":
+        # Two parts printed together, in one job, as a PETG core with a TPU skin printed onto
+        # it: one body (mqucifer/print-shop#524). A dovetail refuses it as its own extra field.
+        extra = sorted(set(entry) - {"between", "bonded"})
+        if entry["bonded"] is not True or extra:
+            raise NoAnswer(
+                f"the pair {first}+{second} gives `bonded`: a pair printed together in one job "
+                'is {"between": [...], "bonded": true}, one body, and takes nothing else'
+                + (f", not {', '.join(extra)}" if extra else f", not {entry['bonded']!r}")
+                + ". A glued joint is `\"kind\": \"bonded\"`"
+            )
+        return Joint((first, second), PRINTED_TOGETHER)
     kind = _one_of(entry.get("kind"), KINDS, f"the joint {first}+{second}'s `kind`")
     if kind == "through":
         return _through(entry, first, second)
@@ -870,5 +961,19 @@ def read(path: str, one_sided: bool = False) -> Assembly:
     again = next((j.name for j in joints if pairs.count(frozenset(j.between)) > 1), None)
     if again:
         raise NoAnswer(f"the joint {again} is given twice: one joint between two parts")
+    by_name = {p.name: p for p in parts}
+    for joint in joints:
+        if joint.kind != PRINTED_TOGETHER:
+            continue
+        one, other = (by_name[n].material for n in joint.between)
+        if one == other:
+            # Else any joint could be marked printed together, and nothing at it judged: a glued
+            # one at UNREAD or a touching one at FAIL read OK (the operator's review of
+            # mqucifer/print-shop#524).
+            raise NoAnswer(
+                f"the pair {joint.name} is printed together, `bonded`, and both are "
+                f"{one.name}: parts of one material printed as one are drawn as one part. A "
+                "pair printed together is of two materials"
+            )
     held = tuple(_held(entry, names) for entry in data.get("held", ()))
     return Assembly(path, parts, joints, held)

@@ -4277,6 +4277,7 @@ class Run:
         if not wrong and not trying:
             wrong = needs.numbers_wrong(found) + needs.verdicts_wrong(found)
             wrong += needs.echoes_wrong(found)
+            wrong += needs.unjudged_wrong(found, self._judged_of)
         if not wrong and form is not None and not trying:
             wrong = forms.held(found, form) + figures.wrong(found, form)
             wrong += figures.echoed(found, form)
@@ -4680,6 +4681,19 @@ class Run:
         if wrong:
             return Judged("needs", "failed", "\n".join(lines), "misses", detail=detail)
         return Judged("needs", "ok", "\n".join(lines), detail=detail)
+
+    def _judged_of(self, path: str) -> dict[str, bool] | None:
+        """Each part of the assembly file at `path` in the run's work, and whether `load`
+        judges it: a TPU part never is (mqucifer/print-shop#524). None where it can't be read
+        yet; the need is judged by `load`'s own `numbers.judged` then."""
+        from print_shop.bench import assembly
+        from print_shop.bench.report import NoAnswer
+
+        try:
+            read = assembly.read(str(self.work / path))
+        except (NoAnswer, OSError, ValueError):
+            return None
+        return {p.name: p.material.judged for p in read.parts}
 
     def _usable(self, found: list[Need]) -> list[str]:
         """Whether each bench need's command can be read at all, by the bench's own parser."""

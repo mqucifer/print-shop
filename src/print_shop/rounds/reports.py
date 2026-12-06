@@ -433,7 +433,8 @@ REPORTS: dict[str, tuple[str, ...]] = {
         "force_n",
         "held",
         "joints",
-        # With --judge, the parts the verdict is (mqucifer/print-shop#497).
+        # The parts the verdict is: every judged one, or with --judge those named
+        # (mqucifer/print-shop#497); never a TPU part (mqucifer/print-shop#524).
         "judged",
         # The part the assembly is lifted by, where that's the load case
         # (mqucifer/print-shop#170).

@@ -713,4 +713,4 @@ def core(settings: Settings, material: Any) -> Core:
             "part's `print`, and it's read solid"
         )
     return Core(pattern, float(density), float(settings.infill_angle), material.modulus_mpa,
-                material.poisson, material.across_pct)
+                material.poisson, material.across)
