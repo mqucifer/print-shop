@@ -16,6 +16,7 @@ import json
 import math
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -867,8 +868,56 @@ def way_in_blocked(need: Need, verdict: str, record: dict[str, Any]) -> str:
     )
 
 
+def unjudged(need: Need, judged: Any) -> str:
+    """Why a need on a part's figure can't be judged, where that part isn't one `load` judges
+    (`numbers.judged`): a TPU part's strain is information only (the Sponsor's decision on
+    mqucifer/print-shop#524). Empty where it can, or where nothing says."""
+    path = need.number.split(".")
+    if path[0] == "joints" and "soft_at_faces" in path:
+        # A printed pair's soft part's stretch at the faces it's printed onto: TPU's, always.
+        return (
+            f"`{need.number}` is a TPU part's stretch where it's printed onto another, which "
+            "`load` never judges: a TPU part's strain is information only (the Sponsor, "
+            "2026-12-06), so no need holds it. Hold the PETG part's figures, or its verdict"
+        )
+    if len(path) < 3 or path[0] != "parts" or not isinstance(judged, list | dict):
+        return ""
+    if path[1] in judged:
+        return ""
+    return (
+        f"`{need.number}` is the part {path[1]}'s, which `load` never judges: a TPU part's "
+        "strain is information only (the Sponsor, 2026-12-06), so no need holds it. Hold the "
+        "PETG part's figures, or its verdict"
+    )
+
+
+def unjudged_wrong(found: list[Need], judged_of: Callable[[str], dict[str, bool] | None]
+                   ) -> list[str]:
+    """Each bench need, as it's settled, on a figure of a part `load` never judges: by the
+    assembly file its command names, `judged_of` giving each part's name and whether it's
+    judged, or None where it can't be read yet (mqucifer/print-shop#524)."""
+    wrong = []
+    for need in found:
+        try:
+            words = need.argv()
+        except ValueError:
+            continue
+        if need.by != "bench" or len(words) < 2 or words[0] != "load":
+            continue
+        parts = judged_of(words[1])
+        why = unjudged(need, None if parts is None
+                       else [name for name, judged in parts.items() if judged])  # fmt: skip
+        if why:
+            wrong.append(f"the need {need.id!r}: {why}")
+    return wrong
+
+
 def _judge_number(need: Need, reading: Reading, record: dict[str, Any]) -> Reading:
     numbers = record.get("numbers") or {}
+    why = unjudged(need, numbers.get("judged"))
+    if why:
+        reading.why = why
+        return reading
     try:
         raw = number_at(numbers, need.number)
     except LookupError:

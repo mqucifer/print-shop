@@ -11,6 +11,8 @@ into: the band of skirt under that window has to pass over the hook, 0.8 - 0.2 =
 `load/` (mqucifer/print-shop#156): a beam 120 x 20 x 10 along x, whole and as two halves that
 meet at x 60; a block 20 x 20 x 20 on a slab 60 x 60 x 10; and a small table, a top 100 x 100 x 6
 on four legs 10 x 10 x 60, with an assembly file for each way they're joined, held and printed.
+And a sandwich bar (mqucifer/print-shop#524), a PETG core 6 mm thick with a TPU skin 2 mm thick
+tapering onto its top and bottom, printed together or only touching.
 
 `through/` (mqucifer/print-shop#168): a plate 100 x 40 x 8 held at both ends, and a plate
 60 x 40 on it, each with a 5.5 mm hole, joined by one M5 through-bolt: pulled straight up off
@@ -263,6 +265,49 @@ def loads() -> None:
     lying = [dict(p) for p in table]
     lying[1] = {**lying[1], "layers": "x"}
     assembly(out / "table-lying.json", lying, joints)
+    sandwich(out, wall)
+
+
+#: The sandwich bar (mqucifer/print-shop#524): a PETG core 120 x 20 x 6 along x, held at x 0,
+#: and a TPU skin 2 mm thick on its top and on its bottom from x 15 to its end, rising from
+#: nothing at x 15 to its full thickness at x 35. A skin's square end, or one held at the wall,
+#: is a corner of two materials whose strain rises with every finer mesh; a taper this shallow
+#: has none, so the skin's outer face reads as a beam's.
+SANDWICH_CORE, SANDWICH_SKIN, SANDWICH_FROM, SANDWICH_RAMP = 6.0, 2.0, 15.0, 20.0
+
+
+def tapered_skin(down: bool) -> Part.Shape:
+    """A skin in its own axes, its flat face the one bonded to the core: at z 0 on the top
+    skin, which rises from it, and at its full thickness on the bottom one, which falls from
+    it."""
+    full = SANDWICH_FROM + SANDWICH_RAMP
+    flat, far = (SANDWICH_SKIN, 0.0) if down else (0.0, SANDWICH_SKIN)
+    corners = [(SANDWICH_FROM, flat), (full, far), (BEAM_L, far), (BEAM_L, flat),
+               (SANDWICH_FROM, flat)]  # fmt: skip
+    wire = Part.makePolygon([App.Vector(x, 0, z) for x, z in corners])
+    return Part.Face(wire).extrude(App.Vector(0, BEAM_W, 0))
+
+
+def sandwich(out: Path, wall: Rows) -> None:
+    """A stiff core with a soft skin on both faces, printed together; the same with the skins
+    only touching it; with nothing said between them; and the core alone."""
+    save(box((0, 0, 0), (BEAM_L, BEAM_W, SANDWICH_CORE)), out / "sandwich-core.step")
+    save(tapered_skin(down=True), out / "sandwich-under.step")
+    save(tapered_skin(down=False), out / "sandwich-over.step")
+    parts: Rows = [
+        {"name": "core", "file": "sandwich-core.step", "at": [0, 0, SANDWICH_SKIN],
+         "material": "petg", "layers": "z"},
+        {"name": "under", "file": "sandwich-under.step", "material": "tpu", "layers": "z"},
+        {"name": "over", "file": "sandwich-over.step",
+         "at": [0, 0, SANDWICH_SKIN + SANDWICH_CORE], "material": "tpu", "layers": "z"},
+    ]  # fmt: skip
+    pairs = (["core", "under"], ["core", "over"])
+    assembly(out / "sandwich.json", parts, [{"between": p, "bonded": True} for p in pairs], wall)
+    assembly(out / "sandwich-touching.json", parts,
+             [{"between": p, "kind": "touching"} for p in pairs], wall)  # fmt: skip
+    assembly(out / "sandwich-unnamed.json", parts, held=wall)
+    # The core alone, held and loaded as the bar is: the PETG part with no skin.
+    assembly(out / "sandwich-bare.json", parts[:1], held=wall)
 
 
 #: The through-bolted plates (mqucifer/print-shop#168), as the tests' arithmetic reads them.
