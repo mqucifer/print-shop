@@ -602,10 +602,10 @@ def specs(toolset: Toolset = toolsets.EVERY) -> list[dict[str, Any]]:
                 "groups": {
                     "type": "array",
                     "description": "The ways the part prints, each named without spaces, with "
-                    'files of `part`: [{"name": "two-parts", "files": ["frame_base.step", '
-                    '"cap.step"], "about": "how it prints"}, {"name": "one-frame", "files": '
-                    '["frame.step"], "about": "with the pause"}]. Files of `part` in no group '
-                    "print with every group, as panes do. Optional: one group of all of `part`.",
+                    'files of `part`: [{"name": "two", "files": ["core.step", "cap.step"], '
+                    '"about": "how it prints", "together": {"core.step": "PETG", "cap.step": '
+                    '"TPU"}}]. `together`: printed as one object, in two materials. Files in no '
+                    "group print with every group. Optional: one group of all of `part`.",
                     "items": {"type": "object"},
                 },
             },

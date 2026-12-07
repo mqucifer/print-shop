@@ -62,6 +62,38 @@ def _bounds(overlap: dict[str, Any], files: list[str]) -> str:
     return f"{size} mm (x, y, z), from {low} to {high}, by OCCT's box of each file"
 
 
+#: Why a group printed as one object has no print settings from the refinement pass
+#: (mqucifer/print-shop#531): it would slice the files apart, by colour.
+AS_ONE_UNSLICED = (
+    "The slicer can't yet take a declared group as one object with several materials, so "
+    "neither the refinement pass nor a settings study runs on this run (mqucifer/print-shop#533, "
+    "`slicer/orca.py`): the design is approved on the bench, and the print settings are a "
+    "person's."
+)
+
+
+def as_one(group: dict[str, Any]) -> str:
+    """A group's files printed as one object, said for the person who prints it, or nothing."""
+    together = group.get("together") or {}
+    if not together:
+        return ""
+    files = ", ".join(f"`{Path(f).name}` in {m}" for f, m in together.items())
+    return (
+        f"**Print these as one object, in one job, each file where it sits:** {files}, as "
+        f"`done` declared. {AS_ONE_UNSLICED}"
+    )
+
+
+def as_one_said(groups: list[dict[str, Any]]) -> list[str]:
+    """Each group printed as one object, under its heading, for the stop for approval."""
+    found = [(g["name"], as_one(g)) for g in groups if g.get("together")]
+    if not found:
+        return []
+    lines = ["## Printed as one object", ""]
+    lines += [f"- The group `{name}`: {said}" for name, said in found]
+    return [*lines, ""]
+
+
 def write(
     out: Path,
     *,
@@ -120,10 +152,16 @@ def write(
         for name, target in renamed.items():
             (out / folder / target).write_bytes(paths.read_bytes_inside(judged, name))
             files[target] = paths.content_hash(name, (out / folder / target).read_bytes())
-        held["groups"].append({"folder": folder, "name": group["name"], "files": files})
+        entry: dict[str, Any] = {"folder": folder, "name": group["name"], "files": files}
+        if group.get("together"):
+            # For the pass, which can't print it so (mqucifer/print-shop#531).
+            entry["together"] = {Path(f).name: m for f, m in group["together"].items()}
+        held["groups"].append(entry)
         lines += [f"## {folder}", ""]
         if group.get("about"):
             lines += [f"{group['about']} (the model's words)", ""]
+        if group.get("together"):
+            lines += [as_one(group), ""]
         for name in group["files"]:
             look = looks.get(name)
             said = f": {look['label']}, {look['colour']}" if look else ""

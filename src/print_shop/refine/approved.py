@@ -146,6 +146,18 @@ def read(folder: Path, ledger: DesignLedger) -> Approved:
     shared: dict[str, str] = review.get("shared") or {}
     renamed_from = {v: k for k, v in shared.items()}
     base = folder / "approvals" / str(approval) / "review"
+    as_one = [g for g in review.get("groups") or [] if g.get("together")]
+    if as_one:
+        # The slicer takes a group's files apart, each its own object (mqucifer/print-shop#531):
+        # the refinement pass and a settings study both read it here.
+        named = ", ".join(f"`{g['folder']}`" for g in as_one)
+        raise Refused(
+            f"{name}'s `done` declared files printed as one object ({named}): the slicer can't "
+            "yet take a declared group as one object with several materials, so neither the "
+            "refinement pass nor a settings study runs on it (mqucifer/print-shop#533, "
+            "`slicer/orca.py`). The design is approved on the bench; the print settings are a "
+            "person's"
+        )
     groups: list[Group] = []
     for group in review.get("groups") or []:
         files: list[File] = []
