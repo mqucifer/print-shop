@@ -281,7 +281,10 @@ def benched(
         *[[tool("bench", command=c)] for c in commands],
         [tool("blocked", reason="Out of turns.")],
     )
-    run = stained_glass(Run.start(root, "r", "A block.", [], model, sleep=lambda _: None))
+    # The nudge alone: a check failing the same way isn't refused here (mqucifer/print-shop#525,
+    # `tests/test_loops.py`).
+    alone = Limits(same_verdict=0)
+    run = stained_glass(Run.start(root, "r", "A block.", [], model, alone, sleep=lambda _: None))
     if settled is not None:
         run.state.needs = needs.dump(
             [

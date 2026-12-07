@@ -36,6 +36,11 @@ long call, which this doesn't reach.
 `AFTER` is from the design runs' records (`~/print-shop/proofs/m18-close/streaks.json`): of 41 runs
 of failures of one check in a row, 35 were 3 or fewer, and the 6 of 4 or more include both of
 `suncatcher-2`'s loops. It's a line in a reply, never a limit: nothing is cut.
+
+**The same verdict, then ask** (mqucifer/print-shop#525). What holds a check back is apart from the
+nudge: once its tries have failed with one verdict `Limits.same_verdict` times, since it last
+passed as a need checks it and since the run last asked or set it aside, it isn't run until it
+does (`same_verdict`, `same_verdict_said`, and `Run.bench_refused`).
 """
 
 from __future__ import annotations
@@ -325,10 +330,19 @@ def said(check: Check, tries: list[Try], wanted: list[Wanted]) -> str:
     command, files = check
     on = f" on {', '.join(f'`{f}`' for f in files)}" if files else ""
     since = "without passing as a need checks it" if wanted_for(check, wanted) else "in a row"
-    first = tries[0]
     lines = [
         f"`{command}`{on} has failed {failures(tries)} times {since}, whatever its other arguments:"
     ]
+    lines += _try_lines(tries)
+    lines.append(prompt.STUCK)
+    return "\n".join(lines)
+
+
+def _try_lines(tries: list[Try]) -> list[str]:
+    """A line a try: its call, the arguments that differ from the first try, and the start of
+    what the bench said."""
+    first = tries[0]
+    lines = []
     for one in tries:
         if one is first:
             given = " ".join(
@@ -349,7 +363,59 @@ def said(check: Check, tries: list[Try], wanted: list[Wanted]) -> str:
         why = (one.why or "").strip().replace("\n", " ")
         why = why if len(why) <= WHY_CHARS else f"{why[:WHY_CHARS]}…"
         lines.append(f"- call {one.at_call}, {how}: {outcome}" + (f": {why}" if why else ""))
-    lines.append(prompt.STUCK)
+    return lines
+
+
+# The same check, the same verdict, then ask (mqucifer/print-shop#525)
+
+def verdict_of(one: Try) -> str:
+    """A try's verdict as the count reads it: the bench's, or its exit where it gave none."""
+    return one.verdict or f"exit {one.exit}"
+
+
+def same_verdict(
+    earlier: list[Try], check: Check, wanted: list[Wanted], since: int, after: int
+) -> list[Try]:
+    """The tries of this check that failed with one verdict, oldest first, once `after` of them
+    have (`Limits.same_verdict`, mqucifer/print-shop#525): since it last passed as a need checks
+    it, and since call `since`, an ask sent or the check set aside. Empty if no verdict has
+    reached it, and always where `after` is 0. `earlier` is every bench call, oldest
+    first. A try is the check's whatever its other arguments, as the nudge counts it: one with
+    other figures reads the same need. A wrong command isn't a try, and a pass at other settings
+    isn't a failure."""
+    found: list[Try] = []
+    for one in reversed(earlier):
+        if one.at_call <= since:
+            break
+        if check_of(one.argv) != check or one.exit == USAGE:
+            continue
+        if one.exit == 0:
+            if as_a_need(one.argv, wanted):
+                break
+            continue
+        found.append(one)
+    counted: dict[str, list[Try]] = {}
+    for one in reversed(found):
+        counted.setdefault(verdict_of(one), []).append(one)
+    reached = [tries for tries in counted.values() if after > 0 and len(tries) >= after]
+    return max(reached, key=lambda tries: tries[-1].at_call) if reached else []
+
+
+def same_verdict_said(
+    check: Check, tries: list[Try], wanted: list[Wanted], since: str, way: str
+) -> str:
+    """The refusal of a check that has failed `Limits.same_verdict` times the same way: the
+    check, its tries and the way on. `since` says what the count is from, and `way` what lets it
+    run."""
+    command, files = check
+    on = f" on {', '.join(f'`{f}`' for f in files)}" if files else ""
+    lines = [
+        f"Not run: `{command}`{on} has failed {len(tries)} times with the same verdict, "
+        f"{verdict_of(tries[-1])}, {since}, whatever its other arguments:",
+        *_try_lines(tries),
+        f"Another try won't read differently, so it doesn't run until you've asked: {way} Every "
+        "other check runs as before.",
+    ]
     return "\n".join(lines)
 
 

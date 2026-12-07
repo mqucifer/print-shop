@@ -796,6 +796,7 @@ class Desk(Protocol):
     def bench_said(
         self, argv: list[str], ran: Ran, record: dict[str, Any] | None
     ) -> dict[str, Any] | None: ...
+    def bench_refused(self, argv: list[str]) -> Judged | None: ...
     def script_benched(self, calls: list[dict[str, Any]]) -> None: ...
     def standing_said(self) -> str: ...
     def failing_said(self) -> str: ...
@@ -1520,7 +1521,7 @@ class WorkTools:
         argv = argv[1:] if argv[:1] == ["bench"] else argv
         if not argv:
             return self._failed("bench", "not_a_command", "`command` names a bench command.")
-        refused = self._not_in_toolset(argv[0])
+        refused = self._not_in_toolset(argv[0]) or self.desk.bench_refused(argv)
         if refused is not None:
             return refused
         done = self.box.bench(argv)

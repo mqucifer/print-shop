@@ -12,7 +12,10 @@ Three classes, each fixed where its trigger is:
 - **A contradiction nobody points out.** A note that reopens the needs sets every settled need
   beside it, and `needs` is refused until each is marked kept or changed against the note
   (`beside`, `unmarked`). Until `needs` is taken, each `bench` and `run` reply and each
-  compaction's note leads with `REOPENED`.
+  compaction's note leads with `REOPENED`. Any reopening of settled needs, a note's, a pick's
+  fix-first or a `none` at the plan, names the needs it left open at each part-file write, in
+  place of `REOPENED` there, until `needs` is taken or a stop goes out (`unsent`,
+  mqucifer/print-shop#525).
 - **A check that passes the fault.** A need expecting `INTERFERE` against a given part is refused
   (`overlaps`): an overlap with a bought part can't hold it. It stands only once a person says yes
   at an `ask` that showed the overlap, as the harness read it.
@@ -180,6 +183,48 @@ def beside(
         "`run` reply leads with a line saying so. If the note leaves you unsure what it wants, "
         "`ask`.",
     ]
+    return "\n".join(lines)
+
+
+def _reads(need: Need) -> list[str]:
+    """The files a need reads: a bench need's command's, a bed need's file."""
+    if need.by == "bench":
+        try:
+            return [_plain(f) for f in need.files()]
+        except ValueError:
+            return []
+    return [_plain(need.file)] if need.file else []
+
+
+def unsent(left: list[Need], written: list[str], whence: str, at_call: int, marked: bool) -> str:
+    """What a reply leads with when its call wrote a part file and a reopening's needs haven't
+    been sent again (mqucifer/print-shop#525): the files written, and each need left open, with
+    those that read a file just written first. On a design run a fix-first reopened the needs,
+    the files changed, and the needs never went again: at the next stop several described the
+    files as they had been, a piece by its old index and a need on a file the part had moved off.
+    `marked` is a note's reopening, whose needs are each marked against it."""
+    files = ", ".join(f"`{f}`" for f in written)
+    wrote = set(written)
+    lines = [
+        f"You wrote {files}. The needs reopened at call {at_call}, by {whence}, aren't sent "
+        "again yet, so at the next stop they'd describe the files as they were before:"
+    ]
+    first = [n for n in left if wrote & set(_reads(n))]
+    for need in [*first, *[n for n in left if n not in first]]:
+        line = f'- `{need.id}`: "{need.what}", {_check(need)}'
+        hit = [f for f in _reads(need) if f in wrote]
+        if hit:
+            line += f"; it reads {', '.join(f'`{f}`' for f in hit)}, which this call wrote"
+        lines.append(line + ".")
+    how = (
+        ", each marked kept or changed against the note in `against_note`"
+        if marked
+        else ", changed where the files moved on and as it was where it still holds"
+    )
+    lines.append(
+        f"Read each against the files as they now are, and send `needs` with the whole list{how}. "
+        "This is said at each part-file write until `needs` is taken or a stop goes out."
+    )
     return "\n".join(lines)
 
 

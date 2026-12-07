@@ -134,6 +134,9 @@ class Desk:
     def bench_said(self, argv: list[str], ran: Ran, record: dict[str, Any] | None) -> None:
         self.bench.append(argv)
 
+    def bench_refused(self, argv: list[str]) -> None:
+        return None
+
     def script_benched(self, calls: list[dict[str, Any]]) -> None:
         self.bench += [one["argv"] for one in calls]
 

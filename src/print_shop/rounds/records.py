@@ -296,6 +296,10 @@ class Recorder:
             # was told to write (mqucifer/print-shop#99).
             said["script"] = bool(event.get("script"))
             said["kept"] = event["kept"]
+        if event.get("after_cut"):
+            # Refused, as a cut-off before it wasn't followed by an action
+            # (mqucifer/print-shop#525): the cut call's number.
+            said["after_cut"] = event["after_cut"]
         name = "what_is_missing"
         if event.get("only"):
             name = "ask_only"

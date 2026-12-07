@@ -423,6 +423,15 @@ class State:
     # approved again, until the stop for approval: one-off relays every compaction's note gives
     # again, since a compaction drops the turn they came in (mqucifer/print-shop#527).
     reopen_said: str | None = None
+    # A reopening of the settled needs, by a note, a pick's fix-first or a `none` at the plan,
+    # until `needs` is taken or a stop goes out: what reopened them, the call, and the needs it
+    # left open. Each part-file write until then is answered naming them (mqucifer/print-shop#525).
+    needs_unsent: dict[str, Any] | None = None
+    # The call each check's same-verdict count starts after (mqucifer/print-shop#525): the last
+    # `blocked`, or the last word from a person, a resume with answers, a pick or a note, a
+    # send-back or a tweak (`_spoken`). An ask sent, its questions and a set-aside are read from
+    # the ledger and the asides.
+    checks_from: int = 0
     # Each part approved again since the last stop for approval, by its file: its line as the
     # model was told it.
     reapproved_lines: dict[str, str] = field(default_factory=dict)
@@ -1119,6 +1128,8 @@ class Run:
         if note.strip():
             self._note(note.strip(), note_from)
             arrived.append(("note", note_from))
+        if arrived:
+            self._spoken()
         told.append(self._set_beside())
         told.append(self._facts_beside(arrived))
         # How the run holds each fault of a fix-first's list, and any it took the place of
@@ -1164,6 +1175,7 @@ class Run:
             )
         self._relay("reopen_needs", who, said)
         self.state.reopen_said = said
+        self._left_unsent(whence if noted else f"{from_words(who)}'s reopening")
         if noted and self.state.needs_version:
             self.state.reopened = {
                 "by": who,
@@ -1175,6 +1187,19 @@ class Run:
                 "shown": False,
             }
         return told
+
+    def _left_unsent(self, whence: str) -> None:
+        """A reopening of settled needs, kept until `needs` is taken or a stop goes out, so each
+        part-file write meanwhile names the needs it left open (mqucifer/print-shop#525). On a
+        design run a fix-first reopened the needs, the files changed, and the needs never went
+        again: at the next stop they described the files as they had been."""
+        if not self.state.needs_version:
+            return
+        self.state.needs_unsent = {
+            "whence": whence,
+            "at_call": self.session.requests + 1,
+            "needs": [n.id for n in self._needs()],
+        }
 
     def _set_beside(self) -> str:
         """After a note that reopened the needs, each settled need set beside it, and `needs`
@@ -1322,6 +1347,13 @@ class Run:
         paths.write_inside(
             self.work, facts.RECORD, facts.record(self._facts(), self.state.facts_changed)
         )
+
+    def _spoken(self) -> None:
+        """A person's word has come, a pick, answers, a note, a send-back or a tweak: each
+        check's same-verdict count starts again (mqucifer/print-shop#525). A resume with nothing
+        new, after a crash or a limit, doesn't: restarted often, a run would never have to
+        ask."""
+        self.state.checks_from = self.session.requests
 
     def _go_on(self) -> None:
         """A new process's part of the run, under the code it's running on."""
@@ -1765,6 +1797,7 @@ class Run:
         if ending == APPROVED:
             self._withdraw(n, by, note.strip(), sent)
         self._go_on()
+        self._spoken()
         if fresh:
             # Before the note is kept, so the new conversation has it once: as the message
             # after its start.
@@ -1921,6 +1954,7 @@ class Run:
             script=script,
         )
         self._go_on()
+        self._spoken()
         self.session._record(
             "tweak", n=n, by=by, approval=approval, regions=[one.plain() for one in regions]
         )
@@ -2239,6 +2273,7 @@ class Run:
             if line.id == forms.PLAN and not self.state.needs_open and not reopening:
                 self.state.needs_open = True
                 self.session._record("needs_reopened", by=by, at_ask=ask, why="plan_none")
+                self._left_unsent("the `none` at the plan")
                 fixed = [f"`{n.id}`" for n in self._needs() if n.fixed]
                 said += (
                     " The plan shows the needs, so they're open again: if the reason is about one, "
@@ -2692,6 +2727,134 @@ class Run:
             return None
         return {"said": "\n\n".join(lines), "detail": detail, "lead": lead}
 
+    def bench_refused(self, argv: list[str]) -> Judged | None:
+        """A bench command not run: its check has failed `Limits.same_verdict` times with the
+        same verdict since it last passed as a need checks it, and since the run last asked a
+        person, an ask sent or its questions, or set it aside (mqucifer/print-shop#525). On a
+        design run one check failed many times running, nudged each time, and the run never
+        asked. The refusal names the check, its tries and the way on: `ask`, or `set_aside`
+        where it can take the check. It changes what the model does next, never what a check
+        reads: `done` reads each need as ever."""
+        check = nudge.check_of(argv)
+        if (
+            not check[0]
+            or nudge.command_of(check) in holding.ON_THE_WAY
+            or unprintable.on_given(argv)
+        ):
+            return None
+        wanted = self._wanted()
+        asked = self._last_asked_call()
+        aside = max(
+            (
+                int(a["at_call"])
+                for a in self.state.asides
+                if (str(a.get("command")), tuple(a.get("files") or ())) == check
+            ),
+            default=0,
+        )
+        after = self.limits.same_verdict
+        went_on = self.state.checks_from
+        since_call = max(asked, aside, went_on)
+        tries = nudge.same_verdict(self._judged_tries(), check, wanted, since_call, after)
+        if not tries:
+            return None
+        runs = nudge.wanted_for(check, wanted)
+        if aside and aside == since_call:
+            since = f"since you set it aside at call {aside}"
+        elif asked and asked == since_call:
+            since = f"since you last asked, at call {asked}"
+        elif went_on:
+            since = f"since a person last spoke or the run ended `blocked`, at call {went_on}"
+        elif runs:
+            since = "without passing as a need checks it"
+        else:
+            since = "without passing"
+        ask = (
+            "`ask`, showing what you have and what these tries read, and asking for what you "
+            "need, then `send_ask`"
+        )
+        held = [h for h in self._holding() if h.check == check and not h.needs]
+        if runs:
+            named = ", ".join(f"`{w.need}`" for w in runs)
+            way = (
+                f"{ask}. `set_aside` can't take it, as {named} runs it and `done` reads it. If it "
+                "can't be done, end with `blocked`, saying what's missing."
+            )
+        elif held:
+            way = (
+                f"{ask}; or, if it doesn't apply to the part, `set_aside` it with why, for the "
+                "person at the next stop. If it can't be done, end with `blocked`, saying what's "
+                "missing."
+            )
+        else:
+            way = f"{ask}; or, if it can't be done, end with `blocked`, saying what's missing."
+        reply = nudge.same_verdict_said(check, tries, wanted, since, way)
+        detail = {
+            "same_verdict": {
+                "command": check[0],
+                "files": list(check[1]),
+                "verdict": nudge.verdict_of(tries[-1]),
+                "calls": [one.at_call for one in tries],
+                "after": after,
+                "since": since_call,
+                "needs": [w.need for w in runs],
+            }
+        }
+        return Judged("bench", "failed", reply, "same_verdict", detail=detail)
+
+    def _last_asked_call(self) -> int:
+        """The call the run last asked a person at, an ask sent or its questions, or 0."""
+        found = 0
+        for table in ("picks", "questions"):
+            rows = self.ledger.rows(
+                f"SELECT MAX(at_call) AS at FROM {table} WHERE run=?", self.state.name
+            )
+            found = max(found, int(rows[0]["at"] or 0) if rows else 0)
+        return found
+
+    def _judged_tries(self) -> list[nudge.Try]:
+        """The model's own bench calls, oldest first, a need's own command read against its need:
+        one that meets it, a verdict its need declares passing among them, is a pass whatever its
+        exit, and one that doesn't is a failure (mqucifer/print-shop#525). A try at other figures
+        whose verdict its need declares passing isn't a failure either. A command the model's
+        script ran isn't a try here: one `run` sweeping figures would spend the count before the
+        check was benched once by hand."""
+        wanted = self._needs_now()
+        found: list[nudge.Try] = []
+        for row in self.ledger.rows(
+            "SELECT at_call, argv, exit, verdict, why, numbers FROM bench_calls WHERE run=? "
+            "AND (via IS NULL OR via != 'run') ORDER BY id",
+            self.state.name,
+        ):
+            argv = json.loads(row["argv"])
+            code, verdict, why = int(row["exit"]), row["verdict"], row["why"]
+            for need in wanted:
+                if (
+                    code == nudge.USAGE
+                    or need.by != "bench"
+                    or not need.command
+                    or nudge.check_of(need.argv()) != nudge.check_of(argv)
+                ):
+                    continue
+                if nudge.differences(argv, need.argv()):
+                    if code != 0 and verdict and verdict in need.verdicts:
+                        code = 0  # its need's verdict, at other figures: not a failure
+                    continue
+                record = {
+                    "verdict": str(verdict or ""),
+                    "why": str(why or ""),
+                    "numbers": json.loads(row["numbers"]) if row["numbers"] else {},
+                }
+                reading = needs.judge(need, code, f"verdict: {verdict}: {why}", record)
+                if reading.passed:
+                    code = 0
+                elif code == 0:
+                    code, verdict = 1, f"{verdict or 'OK'}, short of `{need.id}`"
+                    why = reading.why or why
+                break
+            found.append(nudge.Try(int(row["at_call"]), argv, code, verdict, why))
+        return found
+
     def script_benched(self, calls: list[dict[str, Any]]) -> None:
         """Each bench command the model's own script ran, kept in the ledger as a bench call at
         that `run`'s call, marked `via` `run` (mqucifer/print-shop#161). On the first eval with
@@ -3023,7 +3186,7 @@ class Run:
         leads with what comes next, until `needs` is settled (mqucifer/print-shop#92). Session
         calls it through `lead`. It also marks the call's progress, for `thrashing`
         (mqucifer/print-shop#417)."""
-        self.progress(name)
+        written = self.progress(name)
         lines: list[str] = []
         said: dict[str, Any] = {}
         more: dict[str, Any] = {}
@@ -3044,7 +3207,14 @@ class Run:
         if needless is not None:
             lines.append(needless[0])
             more["assembly_needs"] = needless[1]
-        if self.state.reopened and (name == "bench" or ran):
+        # A write, not a check: a `bench` reads the part, and anything it finds new it found,
+        # not wrote.
+        unsent = self._unsent_said(written if name in ("write", "edit", "run") else [])
+        if unsent is not None:
+            # Said once a part-file write, in place of `REOPENED` (mqucifer/print-shop#525).
+            lines.append(unsent[0])
+            said["unsent"] = unsent[1]
+        elif self.state.reopened and (name == "bench" or ran):
             lines.append(stuck.REOPENED)
             said["reopened"] = True
         if name == "bench" or ran:
@@ -3069,6 +3239,25 @@ class Run:
             reply="\n".join(lines) + "\n\n" + reply,
             detail={**judged.detail, **more},
         )
+
+    def _unsent_said(self, written: list[str]) -> tuple[str, dict[str, Any]] | None:
+        """What a reply leads with when its call wrote a part file while a reopening's needs
+        aren't sent again (mqucifer/print-shop#525), and its detail. None otherwise."""
+        unsent = self.state.needs_unsent
+        if not unsent or not written:
+            return None
+        ids = list(unsent.get("needs") or [])
+        left = [n for n in self._needs() if n.id in ids]
+        if not left:
+            return None
+        text = stuck.unsent(
+            left,
+            written,
+            str(unsent.get("whence") or "the reopening"),
+            int(unsent.get("at_call") or 0),
+            bool(self.state.reopened),
+        )
+        return text, {"needs": [n.id for n in left], "written": written}
 
     def stage_open(self) -> tuple[tuple[str, ...], str]:
         """What the ask-only lock leaves open at this stage, besides the asking tools and its one
@@ -3207,7 +3396,7 @@ class Run:
         named one, or each JSON file shaped as one (`assembled.in_work`)."""
         return assembled.in_work(self.work, self.state.assembly, self._assemblies_seen)
 
-    def progress(self, name: Any) -> None:
+    def progress(self, name: Any) -> list[str]:
         """Whether the call just made made progress, for `thrashing`: a part file written (by
         what it holds, read after each `write`, `edit`, `run` and `bench`), a need settled or
         changed, or a stop sent. An assembly run's part is its assembly file, so for one an
@@ -3215,9 +3404,11 @@ class Run:
         design run rewrote its assembly files between compactions and was ended `thrashing`, as
         only a STEP, STL or BREP file counted. Re-reading files, listing and restating aren't
         progress. `done` with new arguments is marked in `done`, and a resume in `resume`. Lead
-        calls it after every tool."""
+        calls it after every tool. It gives the part files this call wrote: the model's own
+        geometry, outside `references/`, whose contents changed."""
         n = self.session.requests
         moved = False
+        parts: list[str] = []
         key = json.dumps(
             [self.state.needs, self.state.asks, self.state.questions, self.state.approvals],
             sort_keys=True,
@@ -3231,6 +3422,11 @@ class Run:
             seen = descriptions.seen(before, now, n)
             if seen != before:
                 self.state.progress_files = seen
+                parts = sorted(
+                    name
+                    for name, one in seen.items()
+                    if one[0] is not None and one[1] == n and not name.startswith("references/")
+                )
                 moved = moved or any(one[1] == n for one in seen.values())
             # Tracked on every run, so a run that becomes an assembly run by its breakdown
             # doesn't count its assembly file as new; progress only on an assembly run's.
@@ -3244,6 +3440,7 @@ class Run:
         if moved and self.state.progress_at != n:
             self.state.progress_at = n
             self.save()
+        return parts
 
     # `done`'s last refusal, kept across compaction (mqucifer/print-shop#417)
 
@@ -4172,6 +4369,7 @@ class Run:
         (folder / f"{n}.md").write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
         self.ledger.question(self.state.name, n, text, self.session.requests)
         self.state.stop = {"kind": "questions", "n": n}
+        self.state.needs_unsent = None
         self.state.said.append(f"You asked the Sponsor:\n\n{text}")
         self.save()
         # Who answers isn't known until they do: a stand-in's answers say so, and the reply
@@ -4347,6 +4545,7 @@ class Run:
         self._needs_described(found)
         self.state.fixed_open = None
         self.state.reopened = None
+        self.state.needs_unsent = None
         if self.state.stage == "intake":
             self.state.stage = "rounds"
             self._start_round()
@@ -6117,6 +6316,7 @@ class Run:
                 self.state.round,
             )
         self.state.stop = {"kind": MET, "n": n}
+        self.state.needs_unsent = None
         self.save()
         reply += (
             "\n\nThe run stops here for approval: a person sees the sheet and your closing words. "
@@ -6354,6 +6554,11 @@ class Run:
 
     def blocked(self, args: dict[str, Any]) -> Judged:
         reason = args["reason"]
+        # A stop: it ends what a reopening's reminder and each check's count were holding
+        # (mqucifer/print-shop#525).
+        self.state.needs_unsent = None
+        self.state.checks_from = self.session.requests
+        self.save()
         return Judged("blocked", "ok", "", ending=Ending("blocked", {"reason": reason}))
 
     def ask(self, args: dict[str, Any]) -> Judged:
@@ -7218,6 +7423,7 @@ class Run:
         self.state.draft = None
         self.state.unsent = None
         self.state.stop = {"kind": "ask", "n": n}
+        self.state.needs_unsent = None
         self.save()
         reply = (
             "The sheet has gone out with what you said of it, to the Sponsor or someone standing "
