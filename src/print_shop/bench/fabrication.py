@@ -61,6 +61,12 @@ PLAIN = 1e-3
 INTO = 1e-5
 #: A layer's mid-height within this of a level face is on it, in mm.
 TIE = 1e-4
+#: A face this near level (the z of its unit normal) is near level: a section plane among such
+#: faces cuts a surface that undulates through it (mqucifer/print-shop#536).
+NEAR_LEVEL = 0.985
+#: How far either side `thin` sections again, as a share of a layer, where a layer's plane lies
+#: among near-level faces and its section reads something thin.
+NEAR_SHARE = 0.25
 #: A pane with more points than this is written as a mesh only.
 STEP_POINTS = 800
 
@@ -494,6 +500,53 @@ PLACES_SAID = 10
 PLACES_READ = 200
 
 
+def _near_level_faces(mesh: trimesh.Trimesh) -> np.ndarray:
+    """The near-level faces' lowest and highest z, (n, 2), sorted by the lowest."""
+    normals = np.asarray(mesh.face_normals)
+    pick = np.abs(normals[:, 2]) >= NEAR_LEVEL
+    zs = np.asarray(mesh.triangles)[pick][:, :, 2]
+    found = np.column_stack([zs.min(axis=1), zs.max(axis=1)])
+    return found[np.argsort(found[:, 0])]
+
+
+def _among(near: np.ndarray, z: float, offset: float) -> bool:
+    """Whether a near-level face reaches within `offset` of height z."""
+    upto = int(np.searchsorted(near[:, 0], z + offset, side="right"))
+    return bool(upto and (near[:upto, 1] >= z - offset).any())
+
+
+def _reads_thin(section: Any, lost: Any, nozzle: float, least: float) -> bool:
+    """Whether a section reads anything thin: a piece the nozzle's opening takes of at least
+    `least` mm², or a piece of the section that vanishes whole."""
+    if any(not p.is_empty and p.area >= least for p in getattr(lost, "geoms", [lost])):
+        return True
+    return any(
+        poly.area >= 1e-4 and _opened(poly, nozzle - ARITHMETIC).is_empty for poly in section.geoms
+    )
+
+
+def _thinner(
+    built: Any, z: float, offset: float, bounds: tuple[float, float], nozzle: float
+) -> tuple[Any, Any, Any, float]:
+    """A layer's section read a little below and a little above height z, inside the part's
+    heights: the one the nozzle's opening takes more of, (section, opened, lost, its height)."""
+    low, high = bounds
+    best: tuple[Any, Any, Any, float] | None = None
+    for at in (z - offset, z + offset):
+        if not low < at < high:
+            continue
+        section = slice_at(built, at)
+        opened = _opened(section, nozzle - ARITHMETIC)
+        lost = section.difference(opened)
+        if best is None or lost.area > best[2].area:
+            best = (section, opened, lost, at)
+    if best is None:
+        section = slice_at(built, z)
+        opened = _opened(section, nozzle - ARITHMETIC)
+        return section, opened, section.difference(opened), z
+    return best
+
+
 def _thin_places(
     rows: list[dict[str, Any]],
     width_of: dict[int, float],
@@ -708,12 +761,21 @@ def run_thin(args: Any, report: Report) -> None:
     least = round(nozzle**2 / 2, 4)
     tips_by_layer = []
     piece_of: dict[int, tuple[float, Any]] = {}
+    near = _near_level_faces(mesh)
+    offset = NEAR_SHARE * layer
     for z in heights:
         section = slice_at(built, float(z))
-        tips_by_layer.append(_tips(section, nozzle))
         # Opened by the nozzle less arithmetic's noise: a wall exactly the nozzle's width stays.
         opened = _opened(section, nozzle - ARITHMETIC)
         lost = section.difference(opened)
+        read = float(z)
+        if _reads_thin(section, lost, nozzle, least) and _among(near, float(z), offset):
+            # A plane among near-level faces cuts a surface that undulates through it, and its
+            # section is islands and slits of that surface: it isn't trusted. Sectioned again a
+            # little below and a little above, the thinner reading stands, so nothing at least
+            # that tall is missed (mqucifer/print-shop#536).
+            section, opened, lost, read = _thinner(built, float(z), offset, (low, high), nozzle)
+        tips_by_layer.append(_tips(section, nozzle))
         pieces = list(getattr(lost, "geoms", [lost]))
         lost_mm3 += float(lost.area) * step
         for poly in section.geoms:
@@ -730,15 +792,16 @@ def run_thin(args: Any, report: Report) -> None:
         for piece in pieces:
             if not piece.is_empty and piece.area >= least:
                 c = piece.representative_point()
-                thin_rows.append(
-                    {
-                        "z": round(float(z), 3),
-                        "x": round(c.x, 3),
-                        "y": round(c.y, 3),
-                        "mm2": round(float(piece.area), 3),
-                        "box": [round(float(v), 3) for v in piece.bounds],
-                    }
-                )
+                row = {
+                    "z": round(float(z), 3),
+                    "x": round(c.x, 3),
+                    "y": round(c.y, 3),
+                    "mm2": round(float(piece.area), 3),
+                    "box": [round(float(v), 3) for v in piece.bounds],
+                }
+                if read != float(z):
+                    row["read_z"] = round(read, 4)
+                thin_rows.append(row)
                 piece_of[id(thin_rows[-1])] = (float(z), piece)
     report.fact("layers_read", f"{count} at {step:.3f} mm" + sampled)
     report.fact(
@@ -748,7 +811,8 @@ def run_thin(args: Any, report: Report) -> None:
     # Second method 1: rays across each thin spot the sections found. A small one they find
     # wide is a cusp where a curve meets a flat, which opening by the nozzle nibbles: it isn't a
     # thin spot, and is noted. A large one they find wide is a real difference between methods.
-    measured = [_across(built, r["x"], r["y"], r["z"], length) for r in thin_rows[:50]]
+    measured = [_across(built, r["x"], r["y"], r.get("read_z", r["z"]), length)
+                for r in thin_rows[:50]]  # fmt: skip
     wide = [r for r, w in zip(thin_rows, measured, strict=False) if w >= nozzle + 2 * FINE[0]]
     cusps = [r for r in wide if r["mm2"] < nozzle**2]
     if cusps:

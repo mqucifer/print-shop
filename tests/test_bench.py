@@ -11,7 +11,7 @@ import json
 import math
 import re
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1243,6 +1243,66 @@ def test_several_bodies_fail_when_a_need_asks_for_one(bench: Any) -> None:
     assert "2 separate bodies, and one was asked for" in asked.text
     assert "OCCT has 2 solid(s)" in asked.text, "the second method"
     assert bench("thin", "one-body.step", "--one-body").verdict == "OK"
+
+
+def _heightfield(z: np.ndarray, cell: float) -> trimesh.Trimesh:
+    """Heights (rows from +y down) as a closed solid on z = 0: its top, upright sides and a
+    flat bottom."""
+    rows, cols = z.shape
+    jj, ii = np.meshgrid(np.arange(cols), np.arange(rows))
+    top = np.column_stack([(jj * cell).ravel(), ((rows - 1 - ii) * cell).ravel(), z.ravel()])
+    at = np.arange(rows * cols).reshape(rows, cols)
+    nw, ne = at[:-1, :-1].ravel(), at[:-1, 1:].ravel()
+    sw, se = at[1:, :-1].ravel(), at[1:, 1:].ravel()
+    faces = [np.column_stack([sw, se, ne]), np.column_stack([sw, ne, nw])]
+    loop = np.concatenate([at[-1, :], at[-2::-1, -1], at[0, -2::-1], at[1:-1, 0]])
+    low = top[loop].copy()
+    low[:, 2] = 0.0
+    below = rows * cols + np.arange(len(loop))
+    after = np.roll(np.arange(len(loop)), -1)
+    faces += [np.column_stack([below, below[after], loop[after]]),
+              np.column_stack([below, loop[after], loop])]  # fmt: skip
+    middle = rows * cols + len(loop)
+    faces.append(np.column_stack([np.full(len(loop), middle), below[after], below]))
+    vertices = np.vstack([top, low, [[(cols - 1) * cell / 2, (rows - 1) * cell / 2, 0.0]]])
+    return trimesh.Trimesh(vertices, np.vstack(faces), process=False)
+
+
+def _on_a_layer(
+    bench: Any, name: str, heights: Callable[[np.ndarray, np.ndarray], np.ndarray]
+) -> Answer:
+    """`thin` on a 20 mm square of heights at 0.1 mm, with a pillar 4 mm tall in a corner: 20
+    layers of 0.2 mm, their mid-heights 0.1, 0.3, ... 2.1, ... 3.7, 3.9."""
+    n = 201
+    x = np.arange(n) * 0.1
+    xx, yy = np.meshgrid(x, x)
+    shape = np.where((xx > 15) & (yy > 15), 4.0, heights(xx, yy))
+    _heightfield(shape, 0.1).export(bench.work / name)
+    answer: Answer = bench("thin", name)
+    return answer
+
+
+def test_a_thick_near_level_floor_on_a_layer_plane_isnt_read_as_thin(bench: Any) -> None:
+    """A slab 2.1 mm thick whose top undulates 0.01 mm either way, on a layer's mid-height: the
+    plane cuts its top into islands and slits, which read as thin, by sections and by level rays
+    alike. Sectioned again a little below and above, the slab reads whole (mqucifer/print-shop#536)."""
+    answer = _on_a_layer(bench, "near-level-floor.stl", lambda x, y: 2.1 + 0.01 * np.sin(
+        2 * np.pi * x / 0.7) * np.sin(2 * np.pi * y / 0.9))
+    assert answer.verdict == "OK", answer.text
+    assert answer.numbers["thin_spots"] == 0
+
+
+def test_a_thin_wall_whose_top_is_on_a_layer_plane_still_fails(bench: Any) -> None:
+    """A wall 0.25 mm thick standing 1.7 mm on a 2 mm slab, its level top on a layer's
+    mid-height: that layer is read again a little below and above, and the thinner reading,
+    the wall's, stands."""
+    answer = _on_a_layer(bench, "thin-wall-on-layer.stl",
+                         lambda x, y: np.where(np.abs(x - 10) < 0.13, 3.7, 2.0))  # fmt: skip
+    assert answer.verdict == "FAIL", answer.text
+    rows = answer.numbers["thin_at"]
+    assert any(abs(r["z"] - 3.7) < 1e-6 for r in rows), rows
+    assert any(r.get("read_z") == pytest.approx(3.65) for r in rows), rows
+    assert answer.numbers["thin_places"][0]["width_mm"] < 0.4
 
 
 def test_a_wall_thinner_than_the_nozzle_is_caught_two_ways(bench: Any) -> None:
