@@ -1285,7 +1285,8 @@ def _on_a_layer(
 def test_a_thick_near_level_floor_on_a_layer_plane_isnt_read_as_thin(bench: Any) -> None:
     """A slab 2.1 mm thick whose top undulates 0.01 mm either way, on a layer's mid-height: the
     plane cuts its top into islands and slits, which read as thin, by sections and by level rays
-    alike. Sectioned again a little below and above, the slab reads whole (mqucifer/print-shop#536)."""
+    alike. Sectioned again a little below and above, the slab reads whole
+    (mqucifer/print-shop#536)."""
     answer = _on_a_layer(bench, "near-level-floor.stl", lambda x, y: 2.1 + 0.01 * np.sin(
         2 * np.pi * x / 0.7) * np.sin(2 * np.pi * y / 0.9))
     assert answer.verdict == "OK", answer.text
